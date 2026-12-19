@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64"><Configuration>Debug</Configuration><Platform>x64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <VCProjectVersion>17.0</VCProjectVersion>
+    <ProjectGuid>{A3C7E2D1-5B9F-4C6A-8E21-7D4F0B3A9C12}</ProjectGuid>
+    <RootNamespace>LanCameraVirtualCameraTests</RootNamespace>
+    <WindowsTargetPlatformVersion>10.0.26100.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <PlatformToolset>v143</PlatformToolset>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <Import Project="..\..\src\native\LanCamera.Native.props" />
+  <PropertyGroup>
+    <TargetName>LanCamera.VirtualCamera.Tests</TargetName>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <AdditionalIncludeDirectories>$(LcmRoot)src\LanCamera.VirtualCamera;$(LcmRoot)tests\LanCamera.Media.Tests;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <Link>
+      <SubSystem>Console</SubSystem>
+      <AdditionalDependencies>$(OutDir)LanCamera.Media.lib;mfplat.lib;mfuuid.lib;ole32.lib;oleaut32.lib;advapi32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <!-- The DLL under test is loaded with LoadLibrary (not linked); Media.dll is linked for the registration API. -->
+    <ProjectReference Include="..\..\src\LanCamera.Media\LanCamera.Media.vcxproj"><Project>{6F1D5C2A-3B44-4E8B-9C1A-2D7E0A1B5C01}</Project></ProjectReference>
+    <ProjectReference Include="..\..\src\LanCamera.VirtualCamera\LanCamera.VirtualCamera.vcxproj"><Project>{A3C7E2D1-5B9F-4C6A-8E21-7D4F0B3A9C11}</Project><LinkLibraryDependencies>false</LinkLibraryDependencies></ProjectReference>
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="..\..\src\native\include\*.h" />
+    <ClInclude Include="..\..\src\native\shared\*.h" />
+    <ClInclude Include="*.h" />
+    <ClCompile Include="..\..\src\native\shared\*.cpp" />
+    <ClCompile Include="*.cpp" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+</Project>

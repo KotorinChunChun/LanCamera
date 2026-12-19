@@ -43,7 +43,8 @@ if ($Clean) {
 $nativeProjects = @(
     'src/LanCamera.Media/LanCamera.Media.vcxproj',
     'src/LanCamera.VirtualCamera/LanCamera.VirtualCamera.vcxproj',
-    'tests/LanCamera.Media.Tests/LanCamera.Media.Tests.vcxproj'
+    'tests/LanCamera.Media.Tests/LanCamera.Media.Tests.vcxproj',
+    'tests/LanCamera.VirtualCamera.Tests/LanCamera.VirtualCamera.Tests.vcxproj'
 ) | Where-Object { Test-Path (Join-Path $root $_) }
 
 if (-not $ManagedOnly) {
@@ -55,6 +56,10 @@ if (-not $ManagedOnly) {
     $nativeTest = Join-Path $root ".build/$Tag/native/$Configuration/LanCamera.Media.Tests.exe"
     if (-not $NoTest -and (Test-Path $nativeTest)) {
         Invoke-Step 'native tests' { & $nativeTest }
+    }
+    $vcamTest = Join-Path $root ".build/$Tag/native/$Configuration/LanCamera.VirtualCamera.Tests.exe"
+    if (-not $NoTest -and (Test-Path $vcamTest)) {
+        Invoke-Step 'virtual camera tests' { & $vcamTest }
     }
 }
 
