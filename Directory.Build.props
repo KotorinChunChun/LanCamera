@@ -1,0 +1,29 @@
+<Project>
+  <PropertyGroup>
+    <Version>0.0.1</Version>
+    <AssemblyVersion>0.0.1.0</AssemblyVersion>
+    <FileVersion>0.0.1.0</FileVersion>
+    <Company>KotorinChunChun</Company>
+    <Product>LanCamera</Product>
+    <Copyright>Copyright (c) 2026 KotorinChunChun. MIT License.</Copyright>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <AnalysisLevel>latest-recommended</AnalysisLevel>
+    <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
+    <RuntimeIdentifier Condition="'$(OutputType)' == 'Exe' or '$(OutputType)' == 'WinExe'">win-x64</RuntimeIdentifier>
+    <SelfContained>false</SelfContained>
+    <InvariantGlobalization>false</InvariantGlobalization>
+    <SatelliteResourceLanguages>ja</SatelliteResourceLanguages>
+    <!-- CA1707 (underscores in test names), CA1848/CA1873 (LoggerMessage perf) are noise for this codebase -->
+    <NoWarn>$(NoWarn);CA1707;CA1848;CA1873;CA2007;CA1031;CA1515;CA1062;CA1303;CA1305;CA1307;CA1309;CA1310;CA1311;CA1304;CA1716;CA1819;CA1002;CA1003;CA1051;CA1034;CA1508</NoWarn>
+  </PropertyGroup>
+  <PropertyGroup>
+    <LcmBuildTag Condition="'$(LcmBuildTag)' == ''">main</LcmBuildTag>
+    <LcmNativeDir>$(MSBuildThisFileDirectory).build\$(LcmBuildTag)\native\$(Configuration)\</LcmNativeDir>
+  </PropertyGroup>
+</Project>

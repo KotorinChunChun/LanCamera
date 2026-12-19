@@ -1,0 +1,13 @@
+bin/
+obj/
+.vs/
+*.user
+.artifacts/
+.build/
+.scratch/
+TestResults/
+*.aps
+*.ipch
+*.VC.db
+*.VC.opendb
+.dotnet-cli/

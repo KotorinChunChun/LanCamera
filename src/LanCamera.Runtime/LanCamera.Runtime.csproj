@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <ProjectReference Include="..\LanCamera.Core\LanCamera.Core.csproj" />
+    <ProjectReference Include="..\LanCamera.Transport\LanCamera.Transport.csproj" />
+    <ProjectReference Include="..\LanCamera.Broker.Client\LanCamera.Broker.Client.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <None Include="$(LcmNativeDir)LanCamera.Media.dll" Link="LanCamera.Media.dll" CopyToOutputDirectory="PreserveNewest" Condition="Exists('$(LcmNativeDir)LanCamera.Media.dll')" />
+    <None Include="$(LcmNativeDir)LanCamera.Media.pdb" Link="LanCamera.Media.pdb" CopyToOutputDirectory="PreserveNewest" Condition="Exists('$(LcmNativeDir)LanCamera.Media.pdb')" />
+    <None Include="$(LcmNativeDir)LanCamera.VirtualCamera.dll" Link="LanCamera.VirtualCamera.dll" CopyToOutputDirectory="PreserveNewest" Condition="Exists('$(LcmNativeDir)LanCamera.VirtualCamera.dll')" />
+  </ItemGroup>
+</Project>
