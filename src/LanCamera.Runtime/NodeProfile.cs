@@ -1,0 +1,113 @@
+using System.Net;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using LanCamera.Core;
+
+namespace LanCamera.Runtime;
+
+public enum NodeRole
+{
+    Sender,
+    Receiver,
+    Both,
+}
+
+public enum OperatingMode
+{
+    /// <summary>Dedicated PC: auto-start, capture prepared in advance.</summary>
+    Dedicated,
+    /// <summary>Shared business PC: tray resident, capture only while in use.</summary>
+    Shared,
+}
+
+public sealed record BrokerSettings
+{
+    public bool Enabled { get; init; }
+    public string? Url { get; init; }
+    /// <summary>DER certificate file to pin (test profiles); null = OS certificate validation.</summary>
+    public string? PinnedCertificatePath { get; init; }
+}
+
+public sealed record PeerEndpoint(string DeviceId, string Host, int Port);
+
+/// <summary>
+/// Settings of one logical terminal. Each A/B/C test terminal has its own data directory, keys, ports,
+/// IPC channel and settings (security doc 1). A test profile is confined to loopback.
+/// </summary>
+public sealed record NodeProfile
+{
+    public string Name { get; init; } = "LanCamera";
+    public NodeRole Role { get; init; } = NodeRole.Both;
+    public OperatingMode Mode { get; init; } = OperatingMode.Shared;
+    /// <summary>Loopback-only test profile: binds and connects only to 127.0.0.1/::1, no discovery, no external broker.</summary>
+    public bool TestProfile { get; init; }
+    public int ControlPort { get; init; } = 47600;
+    public int MediaPort { get; init; } = 47601;
+    public int RemotePort { get; init; } = 47602;
+    public bool DiscoveryEnabled { get; init; } = true;
+    public bool RemoteControlEnabled { get; init; }
+    public bool PhysicalCamerasEnabled { get; init; } = true;
+    public List<string> AllowedCameraKeys { get; init; } = [];
+    public List<TestSourceSettings> TestSources { get; init; } = [];
+    /// <summary>Virtual camera channel for program output (only one node per PC should use "LanCamera").</summary>
+    public string? OutputChannel { get; init; } = "LanCamera";
+    public bool RegisterVirtualCamera { get; init; } = true;
+    public string DefaultQuality { get; init; } = QualityProfile.P1080.Name;
+    public int ReceiveBudgetKbps { get; init; } = 20000;
+    public List<PeerEndpoint> ManualPeers { get; init; } = [];
+    public BrokerSettings Broker { get; init; } = new();
+    public List<string> Subscriptions { get; init; } = [];
+
+    [JsonIgnore]
+    public IPAddress BindAddress => TestProfile ? IPAddress.Loopback : IPAddress.Any;
+
+    public static readonly JsonSerializerOptions Json = new()
+    {
+        WriteIndented = true,
+        Converters = { new JsonStringEnumConverter() },
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+    };
+
+    public static NodeProfile LoadOrCreate(string path, Func<NodeProfile> factory)
+    {
+        ArgumentNullException.ThrowIfNull(factory);
+        if (File.Exists(path))
+        {
+            try
+            {
+                var p = JsonSerializer.Deserialize<NodeProfile>(File.ReadAllText(path), Json);
+                if (p is not null) return p.Validate();
+            }
+            catch (JsonException ex)
+            {
+                RuntimeLog.Error("profile is broken, using defaults", ex);
+                File.Copy(path, path + ".broken", true);
+            }
+        }
+        var created = factory().Validate();
+        created.Save(path);
+        return created;
+    }
+
+    public void Save(string path) => AtomicFile.WriteAllText(path, JsonSerializer.Serialize(this, Json));
+
+    /// <summary>Enforces the loopback confinement of test profiles.</summary>
+    public NodeProfile Validate()
+    {
+        if (!TestProfile) return this;
+        if (Broker.Enabled && Broker.Url is { } url)
+        {
+            var host = new Uri(url).Host;
+            if (!(host is "127.0.0.1" or "::1" or "[::1]" or "localhost"))
+                throw new InvalidOperationException("test profile broker must be loopback");
+        }
+        foreach (var p in ManualPeers)
+        {
+            if (!(IPAddress.TryParse(p.Host, out var a) && IPAddress.IsLoopback(a)))
+                throw new InvalidOperationException("test profile peers must be loopback addresses");
+        }
+        return this with { DiscoveryEnabled = false };
+    }
+}
+
+public sealed record TestSourceSettings(int Index, int Width, int Height, int Fps, string Label);

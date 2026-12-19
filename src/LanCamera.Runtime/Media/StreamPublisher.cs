@@ -1,0 +1,291 @@
+using System.Diagnostics;
+using LanCamera.Core;
+using LanCamera.Runtime.Native;
+
+namespace LanCamera.Runtime.Media;
+
+/// <summary>Receives encoded access units (one per subscriber; each subscriber encrypts separately).</summary>
+public interface IPacketSink
+{
+    string SinkId { get; }
+    void Send(EncodedPacket packet);
+}
+
+/// <summary>
+/// Encodes one local source at one quality and fans the compressed result out to all subscribers with that
+/// quality (design 4: 同一の映像・画質では圧縮結果を再利用し、配信先ごとに暗号化).
+/// Runs on its own thread with a newest-frame-wins mailbox so a slow encoder drops frames instead of
+/// accumulating latency. Before every encode the source is re-checked against the send policy and the frame's
+/// provenance flags (security doc 2: 配信直前).
+/// </summary>
+public sealed class StreamPublisher : IDisposable
+{
+    private readonly LocalSource _source;
+    private readonly Func<SendDecision> _policyCheck;
+    private readonly object _gate = new();
+    private readonly Dictionary<string, IPacketSink> _sinks = [];
+    private readonly AutoResetEvent _wake = new(false);
+    private readonly CancellationTokenSource _cts = new();
+    private readonly Thread _thread;
+    private readonly IDisposable _lease;
+    private readonly RollingStats _encodeMs = new();
+    private VideoFrame? _pending;
+    private H264Encoder? _encoder;
+    private FrameScaler? _scaler;
+    private volatile bool _keyframeRequested = true;
+    private int _bitrateKbps;
+    private long _lastKeyframeRequest;
+
+    public StreamPublisher(LocalSource source, QualityProfile quality, Func<SendDecision> policyCheck)
+    {
+        _source = source;
+        Quality = quality;
+        _bitrateKbps = quality.BitrateKbps;
+        _policyCheck = policyCheck;
+        _source.FrameArrived += OnFrame;
+        _lease = source.Acquire();
+        _thread = new Thread(Run) { IsBackground = true, Name = $"encode {source.Key} {quality.Name}", Priority = ThreadPriority.AboveNormal };
+        _thread.Start();
+    }
+
+    public QualityProfile Quality { get; }
+    public string SourceKey => _source.Key;
+    public long FramesEncoded { get; private set; }
+    public long FramesDropped { get; private set; }
+    public long FramesRefused { get; private set; }
+    public long PolicyStops { get; private set; }
+    public CodecDescription? Codec => _encoder?.Description;
+    public bool? ScalerGpu => _scaler?.IsGpu;
+    public (double P50, double P95, double Max, int Count) EncodeTimes => _encodeMs.Summary();
+    public string? LastError { get; private set; }
+
+    public int SinkCount
+    {
+        get { lock (_gate) return _sinks.Count; }
+    }
+
+    public void AddSink(IPacketSink sink)
+    {
+        ArgumentNullException.ThrowIfNull(sink);
+        lock (_gate) _sinks[sink.SinkId] = sink;
+        RequestKeyframe(); // new subscriber needs an IDR immediately
+    }
+
+    public bool RemoveSink(string sinkId)
+    {
+        lock (_gate) return _sinks.Remove(sinkId);
+    }
+
+    public void RequestKeyframe()
+    {
+        // Rate limit: many subscribers may ask at once.
+        var now = Stopwatch.GetTimestamp();
+        if (Stopwatch.GetElapsedTime(Interlocked.Read(ref _lastKeyframeRequest), now) < TimeSpan.FromMilliseconds(100)) return;
+        Interlocked.Exchange(ref _lastKeyframeRequest, now);
+        _keyframeRequested = true;
+    }
+
+    public void SetBitrate(int kbps)
+    {
+        kbps = Math.Clamp(kbps, 300, Quality.BitrateKbps * 2);
+        if (Interlocked.Exchange(ref _bitrateKbps, kbps) == kbps) return;
+        try { _encoder?.SetBitrate(kbps); } catch (NativeMediaException ex) { LastError = ex.Message; }
+    }
+
+    private void OnFrame(LocalSource s, VideoFrame frame)
+    {
+        if (SinkCount == 0) return;
+        var mine = frame.AddRef();
+        VideoFrame? old;
+        lock (_gate)
+        {
+            old = _pending;
+            _pending = mine;
+        }
+        if (old is not null)
+        {
+            old.Dispose();
+            FramesDropped++;
+        }
+        _wake.Set();
+    }
+
+    private void Run()
+    {
+        var ct = _cts.Token;
+        while (!ct.IsCancellationRequested)
+        {
+            _wake.WaitOne(200);
+            VideoFrame? f;
+            lock (_gate)
+            {
+                f = _pending;
+                _pending = null;
+            }
+            if (f is null) continue;
+            using (f)
+            {
+                try { EncodeOne(f); }
+                catch (NativeMediaException ex)
+                {
+                    LastError = ex.Message;
+                    RuntimeLog.Error($"encode {_source.Key}", ex);
+                    _encoder?.Dispose();
+                    _encoder = null;
+                    _keyframeRequested = true;
+                }
+            }
+        }
+    }
+
+    private void EncodeOne(VideoFrame frame)
+    {
+        // Last line of the loop prevention: policy and provenance checked immediately before sending.
+        var decision = _policyCheck();
+        if (!decision.Allowed)
+        {
+            PolicyStops++;
+            LastError = "policy:" + decision.Reason;
+            return;
+        }
+        if (frame.IsDerived)
+        {
+            FramesRefused++;
+            LastError = "derived-frame-refused";
+            RuntimeLog.Warn($"refused derived frame on {_source.Key}");
+            return;
+        }
+        var sw = Stopwatch.StartNew();
+        var w = Quality.Width;
+        var h = Quality.Height;
+        VideoFrame toEncode = frame;
+        VideoFrame? scaled = null;
+        if (frame.Width != w || frame.Height != h)
+        {
+            _scaler ??= new FrameScaler();
+            scaled = _scaler.Scale(frame, w, h);
+            toEncode = scaled;
+        }
+        try
+        {
+            if (_encoder is null || _encoder.Width != w || _encoder.Height != h)
+            {
+                _encoder?.Dispose();
+                _encoder = new H264Encoder(w, h, Quality.Fps, Volatile.Read(ref _bitrateKbps), Quality.Fps * 2);
+                _encoder.PacketReady += Distribute;
+                _keyframeRequested = true;
+                RuntimeLog.Info($"encoder {_source.Key} {Quality.Name}: {_encoder.Description.Name} hw={_encoder.Description.IsHardware}");
+            }
+            var key = _keyframeRequested;
+            _keyframeRequested = false;
+            if (!_encoder.Encode(toEncode, key))
+            {
+                FramesRefused++;
+                return;
+            }
+            FramesEncoded++;
+        }
+        finally
+        {
+            scaled?.Dispose();
+        }
+        _encodeMs.Add(sw.Elapsed.TotalMilliseconds);
+    }
+
+    private void Distribute(EncodedPacket packet)
+    {
+        IPacketSink[] sinks;
+        lock (_gate) sinks = [.. _sinks.Values];
+        foreach (var s in sinks)
+        {
+            try { s.Send(packet); }
+            catch (Exception ex) when (ex is not OutOfMemoryException) { RuntimeLog.Error($"sink {s.SinkId}", ex); }
+        }
+    }
+
+    public void Dispose()
+    {
+        _source.FrameArrived -= OnFrame;
+        _cts.Cancel();
+        _wake.Set();
+        _thread.Join(2000);
+        _encoder?.Dispose();
+        _scaler?.Dispose();
+        lock (_gate)
+        {
+            _pending?.Dispose();
+            _pending = null;
+            _sinks.Clear();
+        }
+        _lease.Dispose();
+        _wake.Dispose();
+        _cts.Dispose();
+    }
+}
+
+/// <summary>Decodes one received stream into a frame feed (frames carry the DECODED flag and are never sendable).</summary>
+public sealed class RemoteInputFeed : IFrameFeed, IDisposable
+{
+    private readonly LatestFrameSlot _latest = new();
+    private readonly object _gate = new();
+    private readonly RollingStats _latencyMs = new();
+    private H264Decoder? _decoder;
+    private readonly ulong _origin;
+
+    public RemoteInputFeed(InputRef input, ulong origin)
+    {
+        Input = input;
+        _origin = origin;
+    }
+
+    public InputRef Input { get; }
+    public string Key => Input.ToString();
+    public long LastFrameTimestamp => _latest.LastFrameTimestamp;
+    public long FrameCount => _latest.FrameCount;
+    public long DecodeFailures { get; private set; }
+    public CodecDescription? Codec => _decoder?.Description;
+    public (double P50, double P95, double Max, int Count) CaptureToDecodeMs => _latencyMs.Summary();
+
+    /// <summary>Raised when the decoder needs an IDR (start, error, loss).</summary>
+    public event Action? KeyframeNeeded;
+
+    public VideoFrame? AcquireLatest() => _latest.Acquire();
+
+    public void Push(ReadOnlySpan<byte> accessUnit, long capture100ns, long sequence)
+    {
+        lock (_gate)
+        {
+            if (_decoder is null)
+            {
+                _decoder = new H264Decoder(_origin);
+                _decoder.FrameDecoded += f =>
+                {
+                    _latest.Publish(f);
+                    _latencyMs.Add((MediaLibrary.Now100ns() - f.Capture100ns) / 10_000.0);
+                };
+            }
+            if (!_decoder.Decode(accessUnit, capture100ns, sequence) || _decoder.NeedsKeyframe)
+            {
+                DecodeFailures++;
+                KeyframeNeeded?.Invoke();
+            }
+        }
+    }
+
+    /// <summary>Stream ended or interrupted: drop the image so the program shows "接続待ち" instead of a frozen frame.</summary>
+    public void Reset()
+    {
+        lock (_gate)
+        {
+            _decoder?.Dispose();
+            _decoder = null;
+        }
+        _latest.Clear();
+    }
+
+    public void Dispose()
+    {
+        Reset();
+        _latest.Dispose();
+    }
+}
