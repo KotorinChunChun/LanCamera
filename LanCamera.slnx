@@ -5,12 +5,14 @@
     <Project Path="src/LanCamera.Broker/LanCamera.Broker.csproj" />
     <Project Path="src/LanCamera.Cli/LanCamera.Cli.csproj" />
     <Project Path="src/LanCamera.Core/LanCamera.Core.csproj" />
+    <Project Path="src/LanCamera.Remote/LanCamera.Remote.csproj" />
     <Project Path="src/LanCamera.Runtime/LanCamera.Runtime.csproj" />
     <Project Path="src/LanCamera.Transport/LanCamera.Transport.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/LanCamera.Broker.Tests/LanCamera.Broker.Tests.csproj" />
     <Project Path="tests/LanCamera.Core.Tests/LanCamera.Core.Tests.csproj" />
+    <Project Path="tests/LanCamera.Remote.Tests/LanCamera.Remote.Tests.csproj" />
     <Project Path="tests/LanCamera.Runtime.Tests/LanCamera.Runtime.Tests.csproj" />
     <Project Path="tests/LanCamera.Transport.Tests/LanCamera.Transport.Tests.csproj" />
   </Folder>

@@ -1,0 +1,51 @@
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0; padding: 8px; font-size: 16px; line-height: 1.35;
+  font-family: system-ui, -apple-system, "Segoe UI", "Hiragino Sans", "Yu Gothic UI", sans-serif;
+  background: #111; color: #eee;
+}
+[hidden] { display: none !important; }
+.view { display: flex; flex-direction: column; gap: 6px; max-width: 480px; margin: 0 auto; }
+h1 { font-size: 20px; margin: 0 0 2px; overflow-wrap: anywhere; }
+h2 { font-size: 16px; margin: 6px 0 0; color: #aaa; font-weight: normal; }
+p { margin: 0; }
+.hint { color: #ccc; }
+label { color: #aaa; }
+input {
+  font-size: 20px; padding: 10px; border-radius: 6px; border: 1px solid #555; background: #222; color: #fff; width: 100%;
+}
+#code { letter-spacing: 6px; text-align: center; font-size: 24px; }
+button {
+  font: inherit; font-size: 17px; min-height: 48px; padding: 8px 10px; width: 100%;
+  border-radius: 8px; border: 1px solid #555; background: #2a2a2a; color: #eee; text-align: left;
+  touch-action: manipulation;
+}
+button:disabled { opacity: .45; }
+button.primary { background: #2563eb; border-color: #2563eb; text-align: center; }
+.band { display: flex; gap: 8px; align-items: center; padding: 6px 8px; border-radius: 6px; font-size: 16px; overflow-wrap: anywhere; }
+.band .tag { font-weight: bold; flex: none; padding: 1px 6px; border-radius: 4px; }
+.band.pv { background: #0f3d1f; border-left: 6px solid #22c55e; }
+.band.pv .tag { background: #22c55e; color: #000; }
+.band.pg { background: #4a1010; border-left: 6px solid #ef4444; }
+.band.pg .tag { background: #ef4444; color: #fff; }
+.tr { margin-left: auto; flex: none; color: #fbbf24; font-weight: bold; }
+.list { display: flex; flex-direction: column; gap: 6px; }
+.list button { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.list button.inpv { border: 2px solid #22c55e; }
+.list button .st { font-size: 16px; color: #aaa; flex: none; }
+.list button .st.pg { color: #ef4444; font-weight: bold; }
+.list button .st.ng { color: #fbbf24; }
+.take {
+  margin-top: 8px; min-height: 64px; font-size: 22px; font-weight: bold; text-align: center;
+  background: #b91c1c; border-color: #ef4444; color: #fff;
+}
+.cut { text-align: center; }
+.logout { margin-top: 12px; min-height: 44px; text-align: center; background: transparent; color: #aaa; border-color: #444; }
+.logout.armed { color: #fff; border-color: #ef4444; }
+.msg { min-height: 1.35em; color: #fbbf24; }
+.msg.ok { color: #9ca3af; }
+.conn {
+  position: sticky; top: 0; z-index: 10; margin: -8px -8px 6px; padding: 6px 8px;
+  background: #92400e; color: #fff; text-align: center; font-weight: bold;
+}

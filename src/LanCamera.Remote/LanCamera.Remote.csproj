@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\LanCamera.Core\LanCamera.Core.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="wwwroot\index.html" LogicalName="LanCamera.Remote.index.html" />
+    <EmbeddedResource Include="wwwroot\app.js" LogicalName="LanCamera.Remote.app.js" />
+    <EmbeddedResource Include="wwwroot\app.css" LogicalName="LanCamera.Remote.app.css" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="LanCamera.Remote.Tests" />
+  </ItemGroup>
+</Project>

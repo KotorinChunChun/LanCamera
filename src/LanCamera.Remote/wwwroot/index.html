@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>スマホ操作 - LanCamera - v0.0.1</title>
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<div id="conn" class="conn" hidden>再接続中…</div>
+
+<main id="loading" class="view">
+  <p>読み込み中…</p>
+</main>
+
+<main id="pair" class="view" hidden>
+  <h1>端末の登録</h1>
+  <p class="hint">PCに表示された6桁のコードを入力してください。</p>
+  <label for="code">コード</label>
+  <input id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]*">
+  <label for="label">この端末の名前</label>
+  <input id="label" maxlength="32" value="スマホ">
+  <button id="pairBtn" class="primary" type="button">登録</button>
+  <p id="pairMsg" class="msg" role="status"></p>
+</main>
+
+<main id="ctl" class="view" hidden>
+  <h1 id="node"></h1>
+  <div class="band pv"><span class="tag">プレビュー</span><span id="pv"></span></div>
+  <div class="band pg"><span class="tag">本番</span><span id="pg"></span><span id="tr" class="tr" hidden>切替中</span></div>
+  <p id="msg" class="msg" role="status"></p>
+  <h2>カメラ</h2>
+  <div id="inputs" class="list"></div>
+  <h2>シーン</h2>
+  <div id="scenes" class="list"></div>
+  <button id="take" class="take" type="button">本番に反映</button>
+  <button id="cut" class="cut" type="button">カット</button>
+  <button id="logout" class="logout" type="button">この端末の登録を解除</button>
+</main>
+</body>
+</html>
