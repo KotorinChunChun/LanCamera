@@ -18,6 +18,9 @@ internal sealed class SettingsBuilder(MainWindow owner, NodeHost host, StackPane
     private string _peerSig = "";
     private string _camSig = "";
     private PairingWindow? _window;
+    private StackPanel? _browsers;
+    private LanCamera.Remote.RemoteControlHost? _remote;
+    private string _browserSig = "";
 
     private Brush Sub => (Brush)owner.FindResource("SubText");
 
@@ -90,6 +93,28 @@ internal sealed class SettingsBuilder(MainWindow owner, NodeHost host, StackPane
         _cameras = new StackPanel();
         body.Children.Add(_cameras);
 
+        // Phone
+        body.Children.Add(owner.Section("スマホ操作"));
+        var enable = new CheckBox { Content = "スマホからの切替を使う（再起動後に反映）", IsChecked = _node.Profile.RemoteControlEnabled };
+        enable.Click += (_, _) => _node.UpdateProfile(p => p with { RemoteControlEnabled = enable.IsChecked == true });
+        body.Children.Add(enable);
+        if (host.Remote is { } remote)
+        {
+            body.Children.Add(Line($"アドレス: https://<この PC の IP>:{remote.Url?.Port}/　（この PC: {remote.Url}）"));
+            body.Children.Add(Line($"証明書の指紋: {Group(remote.CertificateFingerprint)}　スマホの警告画面で照合してください", sub: true));
+            var code = new TextBlock { FontSize = 28, Margin = new Thickness(8, 4, 0, 4) };
+            var issue = new Button { Content = "スマホを登録（コードを表示・2分）", HorizontalAlignment = HorizontalAlignment.Left };
+            issue.Click += (_, _) =>
+            {
+                var c = remote.OpenPairing(TimeSpan.FromMinutes(2));
+                code.Text = $"コード {c.Code}";
+            };
+            body.Children.Add(new StackPanel { Orientation = Orientation.Horizontal, Children = { issue, code } });
+            _browsers = new StackPanel();
+            _remote = remote;
+            body.Children.Add(_browsers);
+        }
+
         // Output
         body.Children.Add(owner.Section("会議アプリへの出力"));
         body.Children.Add(Line(_node.Profile.OutputChannel is null ? "出力しない" : $"仮想カメラ「LanCamera」（出力 {_node.Composition?.Stats().OutputWidth}×{_node.Composition?.Stats().OutputHeight}）"));
@@ -144,6 +169,24 @@ internal sealed class SettingsBuilder(MainWindow owner, NodeHost host, StackPane
                     Margin = new Thickness(0, 2, 0, 2),
                     Children = { revoke, new TextBlock { Text = $"{p.Name}　{state}", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) } },
                 });
+            }
+        }
+
+        if (_remote is not null && _browsers is not null)
+        {
+            var devs = _remote.Devices;
+            var bsig = string.Join("|", devs.Select(d => d.Id));
+            if (bsig != _browserSig)
+            {
+                _browserSig = bsig;
+                _browsers.Children.Clear();
+                foreach (var d in devs)
+                {
+                    var revoke = new Button { Content = "解除" };
+                    var id = d.Id;
+                    revoke.Click += (_, _) => { _remote.Revoke(id); _browserSig = ""; };
+                    _browsers.Children.Add(new DockPanel { Children = { revoke, new TextBlock { Text = $"{d.Label}　登録 {d.RegisteredAt.LocalDateTime:M/d HH:mm}", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) } } });
+                }
             }
         }
 

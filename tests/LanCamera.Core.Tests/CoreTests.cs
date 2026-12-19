@@ -424,3 +424,78 @@ public class QualityPlannerTests
         Assert.True(plan[A].BitrateKbps >= QualityProfile.P540.BitrateKbps);
     }
 }
+
+public class PathEstimatorTests
+{
+    private static readonly TimeSpan S = TimeSpan.FromSeconds(1);
+
+    [Fact]
+    public void Clean_path_has_no_cap()
+    {
+        var e = new PathEstimator();
+        for (var i = 0; i < 30; i++) Assert.False(e.Update(S, 15000, 0, 40000));
+        Assert.Null(e.CapKbps);
+    }
+
+    [Fact]
+    public void Single_lossy_second_is_ignored_but_sustained_loss_caps_below_received()
+    {
+        var e = new PathEstimator();
+        Assert.False(e.Update(S, 3000, 0.16, 40000));
+        Assert.Null(e.CapKbps);
+        Assert.True(e.Update(S, 3000, 0.16, 40000));
+        Assert.Equal(2400, e.CapKbps);
+    }
+
+    [Fact]
+    public void Severe_loss_caps_immediately_then_holds_before_lowering_again()
+    {
+        var e = new PathEstimator();
+        Assert.True(e.Update(S, 3000, 0.5, 40000));
+        Assert.Equal(2400, e.CapKbps);
+        Assert.False(e.Update(S, 2900, 0.5, 40000)); // hold
+        Assert.False(e.Update(S, 2900, 0.5, 40000));
+        Assert.True(e.Update(S, 2900, 0.5, 40000));
+        Assert.Equal(2320, e.CapKbps);
+    }
+
+    [Fact]
+    public void Random_loss_that_nack_repairs_does_not_cap()
+    {
+        var e = new PathEstimator();
+        for (var i = 0; i < 30; i++) Assert.False(e.Update(S, 12000, 0.10, 40000));
+        Assert.Null(e.CapKbps);
+    }
+
+    [Fact]
+    public void Cap_never_goes_below_floor()
+    {
+        var e = new PathEstimator();
+        for (var i = 0; i < 60; i++) e.Update(S, 100, 0.9, 40000);
+        Assert.Equal(PathEstimator.FloorKbps, e.CapKbps);
+    }
+
+    [Fact]
+    public void Clean_period_relaxes_cap_slowly_and_removes_it_at_budget()
+    {
+        var e = new PathEstimator();
+        e.Update(S, 10000, 0.5, 12000);
+        Assert.Equal(8000, e.CapKbps);
+        for (var i = 0; i < 7; i++) Assert.False(e.Update(S, 8000, 0, 12000));
+        Assert.True(e.Update(S, 8000, 0, 12000));
+        Assert.Equal(10000, e.CapKbps);
+        for (var i = 0; i < 8; i++) e.Update(S, 10000, 0, 12000);
+        Assert.Null(e.CapKbps);
+    }
+
+    [Fact]
+    public void Moderate_loss_resets_clean_timer()
+    {
+        var e = new PathEstimator();
+        e.Update(S, 10000, 0.5, 40000);
+        for (var i = 0; i < 7; i++) e.Update(S, 8000, 0, 40000);
+        e.Update(S, 8000, 0.02, 40000); // light loss: no decrease, but not clean either
+        for (var i = 0; i < 7; i++) Assert.False(e.Update(S, 8000, 0, 40000));
+        Assert.Equal(8000, e.CapKbps);
+    }
+}

@@ -36,6 +36,14 @@ public class WindowPlacementTests
     }
 
     [Fact]
+    public void Spanned_remote_desktop_screen_uses_right_half()
+    {
+        var span = new ScreenInfo("WinDisc", true, new ScreenRect(0, 0, 3200, 1152));
+        var p = WindowPlacementStore.Resolve(null, [span], 1280, 800);
+        Assert.True(p.Left >= 1600 && p.Left + p.Width <= 3200, $"left={p.Left}");
+    }
+
+    [Fact]
     public void Offscreen_saved_position_falls_back_to_secondary()
     {
         var saved = new WindowPlacementData(5000, 3000, 1200, 900, false, null);

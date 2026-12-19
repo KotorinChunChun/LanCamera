@@ -11,7 +11,8 @@ namespace LanCamera.Runtime;
 public sealed class NodeHost : IAsyncDisposable
 {
     private readonly LanCameraNode _node;
-    private IRemoteControlServer? _remote;
+    private LanCamera.Remote.RemoteControlHost? _remote;
+    private RemoteBridge? _bridge;
 
     public NodeHost(LanCameraNode node)
     {
@@ -19,19 +20,27 @@ public sealed class NodeHost : IAsyncDisposable
     }
 
     public LanCameraNode Node => _node;
-    public string? RemoteUrl => _remote?.Url;
-    public IRemoteControlServer? Remote => _remote;
+    public string? RemoteUrl => _remote?.Url?.ToString();
+    public LanCamera.Remote.RemoteControlHost? Remote => _remote;
 
-    /// <summary>Factory for the phone control server (set by the composition root to avoid a hard dependency in tests).</summary>
-    public static Func<LanCameraNode, IRemoteControlServer>? RemoteFactory { get; set; }
-
+    /// <summary>
+    /// Starts the phone control page when enabled. Test profiles bind loopback only (HTTP allowed there for the
+    /// in-app browser check); normal profiles bind the configured address with HTTPS only.
+    /// </summary>
     public async Task StartAsync()
     {
-        if (_node.Profile.RemoteControlEnabled && _node.Switcher is not null && RemoteFactory is not null)
+        if (!_node.Profile.RemoteControlEnabled || _node.Switcher is null) return;
+        _bridge = new RemoteBridge(_node);
+        var test = _node.Profile.TestProfile;
+        _remote = new LanCamera.Remote.RemoteControlHost(_bridge, new LanCamera.Remote.RemoteServerOptions
         {
-            _remote = RemoteFactory(_node);
-            await _remote.StartAsync().ConfigureAwait(false);
-        }
+            DataDirectory = Path.Combine(_node.DataDirectory, "remote"),
+            BindAddress = test ? System.Net.IPAddress.Loopback : _node.Profile.BindAddress,
+            Port = _node.Profile.RemotePort,
+            AllowInsecureLoopbackHttp = test && _node.Profile.RemoteInsecureLoopbackHttp,
+        });
+        await _remote.StartAsync().ConfigureAwait(false);
+        RuntimeLog.Info($"remote control page {_remote.Url}");
     }
 
     public async Task<object?> ExecuteAsync(JsonObject cmd)
@@ -111,6 +120,29 @@ public sealed class NodeHost : IAsyncDisposable
                 return Switch(new TakeCommand(reqId, CommandSource.Api, Transition.Cut));
             case "fade":
                 return Switch(new TakeCommand(reqId, CommandSource.Api, new Transition(TransitionKind.Fade, cmd["ms"]?.GetValue<int>() ?? 500)));
+            case "impair":
+                {
+                    var off = cmd["off"]?.GetValue<bool>() == true;
+                    _node.SetSendImpairment(off ? null : new LanCamera.Transport.ImpairmentOptions
+                    {
+                        LossRate = cmd["loss"]?.GetValue<double>() ?? 0,
+                        Delay = TimeSpan.FromMilliseconds(cmd["delayMs"]?.GetValue<double>() ?? 0),
+                        Jitter = TimeSpan.FromMilliseconds(cmd["jitterMs"]?.GetValue<double>() ?? 0),
+                        BandwidthKbps = cmd["kbps"]?.GetValue<int>() ?? 0,
+                        Blackout = cmd["blackout"]?.GetValue<bool>() == true,
+                    });
+                    return "ok";
+                }
+            case "process":
+                {
+                    using var p = System.Diagnostics.Process.GetCurrentProcess();
+                    return new { workingSetMb = p.WorkingSet64 / 1048576.0, privateMb = p.PrivateMemorySize64 / 1048576.0, handles = p.HandleCount, threads = p.Threads.Count, cpuSeconds = p.TotalProcessorTime.TotalSeconds, gcHeapMb = GC.GetTotalMemory(false) / 1048576.0 };
+                }
+            case "remote-pair":
+                {
+                    var c = _remote?.OpenPairing(TimeSpan.FromSeconds(cmd["seconds"]?.GetValue<int>() ?? 120)) ?? throw new InvalidOperationException("remote control disabled");
+                    return new { code = c.Code, expiresAt = c.ExpiresAt, url = RemoteUrl, fingerprint = _remote.CertificateFingerprint };
+                }
             case "quit":
                 return "quit";
             default:
@@ -167,12 +199,6 @@ public sealed class NodeHost : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         if (_remote is not null) await _remote.DisposeAsync().ConfigureAwait(false);
+        _bridge?.Dispose();
     }
-}
-
-/// <summary>Phone control page server (P7), hosted inside a receiving node.</summary>
-public interface IRemoteControlServer : IAsyncDisposable
-{
-    string? Url { get; }
-    Task StartAsync();
 }

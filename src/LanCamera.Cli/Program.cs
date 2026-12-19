@@ -106,6 +106,7 @@ internal static class Program
             OutputChannel = output is null ? profile.OutputChannel : (output == "none" ? null : output),
             PhysicalCamerasEnabled = !Flag(a, "--no-cameras") && profile.PhysicalCamerasEnabled,
             RemoteControlEnabled = Flag(a, "--remote") || profile.RemoteControlEnabled,
+            RemoteInsecureLoopbackHttp = Flag(a, "--remote-http"),
             Broker = Opt(a, "--broker") is { } url ? new BrokerSettings { Enabled = true, Url = url, PinnedCertificatePath = Opt(a, "--broker-cert") } : profile.Broker,
         };
         profile.Save(profilePath);

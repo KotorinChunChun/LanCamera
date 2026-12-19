@@ -48,7 +48,19 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         {
             Switcher = new Switcher(Switcher.EmptyScene, Scenes, i => Composition?.IsReady(i) ?? false);
             Composition = new CompositionEngine(Switcher, new CompositionOptions { OutputChannel = Profile.OutputChannel });
-            Switcher.StateChanged += _ => ReplanQuality();
+            Switcher.StateChanged += snap =>
+            {
+                // Whatever placed an input in the preview (desktop, hotkey, phone, API), start receiving it now
+                // so the following Take is ready.
+                List<InputRef> next;
+                lock (_gate)
+                {
+                    var missing = snap.Preview.Layers.Select(l => l.Input).Where(i => !_wanted.Contains(i)).Distinct().ToList();
+                    next = missing.Count == 0 ? [] : [.. _wanted, .. missing];
+                }
+                if (next.Count > 0) SetWanted(next);
+                ReplanQuality();
+            };
         }
     }
 
@@ -133,6 +145,26 @@ public sealed partial class LanCameraNode : IAsyncDisposable
             Profile.Save(ProfilePath);
         }
         EnsureLink(deviceId).AddEndpoint(host, port);
+        Changed?.Invoke();
+    }
+
+    /// <summary>Test profile only: impairs this node's outgoing media (loss, delay, jitter, bottleneck, blackout).</summary>
+    public void SetSendImpairment(ImpairmentOptions? options)
+    {
+        if (!Profile.TestProfile) throw new InvalidOperationException("impairment is available only in test profiles");
+        _media!.SendImpairment = options;
+        RuntimeLog.Info($"impairment {(options is null ? "off" : $"loss={options.LossRate:P1} delay={options.Delay.TotalMilliseconds}ms jitter={options.Jitter.TotalMilliseconds}ms bw={options.BandwidthKbps}kbps")}");
+    }
+
+    /// <summary>Changes persisted settings; settings that affect listeners take effect on the next start.</summary>
+    public void UpdateProfile(Func<NodeProfile, NodeProfile> change)
+    {
+        ArgumentNullException.ThrowIfNull(change);
+        lock (_gate)
+        {
+            Profile = change(Profile);
+            Profile.Save(ProfilePath);
+        }
         Changed?.Invoke();
     }
 
@@ -581,8 +613,10 @@ public sealed partial class LanCameraNode : IAsyncDisposable
             return _publishers.Values.Select(p =>
             {
                 var e = p.EncodeTimes;
+                var report = _publications.Values.Where(x => ReferenceEquals(x.Publisher, p)).Select(x => x.LastReport).FirstOrDefault(r => r is not null);
                 return new PublicationView(p.SourceKey, p.Quality.Name, p.SinkCount, p.FramesEncoded, p.FramesDropped, p.FramesRefused,
-                    p.Codec is { } c ? $"{c.Name}{(c.IsHardware ? " (HW)" : "")}" : null, e.P50, p.LastError);
+                    p.Codec is { } c ? $"{c.Name}{(c.IsHardware ? " (HW)" : "")}" : null, e.P50, p.LastError,
+                    p.BitrateKbps, report?.FractionLost ?? 0, (report?.ReceivedBitrateBps ?? 0) / 1000.0);
             }).ToList();
         }
     }
@@ -676,6 +710,41 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         foreach (var r in list) _ = r.EnsureSubscribedAsync();
     }
 
+    private readonly Dictionary<string, PathEstimator> _paths = [];
+
+    /// <summary>Per peer: raw loss and received rate over the last interval feed a <see cref="PathEstimator"/>.</summary>
+    private void UpdatePathEstimates(List<RemoteInput> remote, TimeSpan elapsed)
+    {
+        var changed = false;
+        foreach (var g in remote.GroupBy(r => r.Input.DeviceId))
+        {
+            double bytes = 0, packets = 0, lost = 0;
+            foreach (var r in g)
+            {
+                if (r.ReceiverStats is not { } st) continue;
+                var prev = r.LastSample;
+                r.LastSample = (r.Generation, st.BytesReceived, st.PacketsReceived, st.PacketsLost);
+                if (prev.Generation != r.Generation || st.BytesReceived < prev.Bytes) continue;
+                bytes += st.BytesReceived - prev.Bytes;
+                packets += st.PacketsReceived - prev.Packets;
+                lost += st.PacketsLost - prev.Lost;
+            }
+            if (packets + lost <= 0) continue;
+            PathEstimator est;
+            lock (_gate)
+            {
+                if (!_paths.TryGetValue(g.Key, out est!)) _paths[g.Key] = est = new PathEstimator();
+            }
+            var kbps = bytes * 8 / 1000 / elapsed.TotalSeconds;
+            if (est.Update(elapsed, kbps, lost / (packets + lost), Profile.ReceiveBudgetKbps))
+            {
+                RuntimeLog.Info($"path {g.Key[..8]} cap={(est.CapKbps is { } c ? $"{c}kbps" : "none")} (received {kbps:0}kbps, loss {lost / (packets + lost):P1})");
+                changed = true;
+            }
+        }
+        if (changed) ReplanQuality();
+    }
+
     private void ReplanQuality()
     {
         if (Switcher is null) return;
@@ -688,7 +757,16 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         foreach (var r in remote)
             requests.Add(new QualityRequest(r.Input, program.Contains(r.Input) ? InputUse.Program : preview.Contains(r.Input) ? InputUse.Preview : InputUse.Thumbnail));
         var max = QualityProfile.ByName(Profile.DefaultQuality);
-        var plan = QualityPlanner.Plan(requests, Profile.ReceiveBudgetKbps, max);
+        var plan = QualityPlanner.Plan(requests, Profile.ReceiveBudgetKbps, max).ToDictionary();
+        // A congested peer path gets its own, smaller budget; each input takes the lower of the two plans.
+        List<(string Peer, int Cap)> caps;
+        lock (_gate) caps = [.. _paths.Where(kv => kv.Value.CapKbps is not null).Select(kv => (kv.Key, kv.Value.CapKbps!.Value))];
+        foreach (var (peer, cap) in caps)
+        {
+            var peerPlan = QualityPlanner.Plan([.. requests.Where(q => q.Input.DeviceId == peer)], cap, max);
+            foreach (var (input, q) in peerPlan)
+                if (plan.TryGetValue(input, out var g) && q.BitrateKbps < g.BitrateKbps) plan[input] = q;
+        }
         foreach (var r in remote)
             if (plan.TryGetValue(r.Input, out var q)) r.SetDesiredQuality(q);
     }
@@ -722,6 +800,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
             List<RemoteInput> remote;
             lock (_gate) remote = [.. _remote.Values];
             foreach (var r in remote) r.Watchdog();
+            UpdatePathEstimates(remote, TimeSpan.FromSeconds(1));
             BrokerTick();
         }
     }

@@ -307,7 +307,15 @@ internal sealed class RemoteInput : IDisposable
             return;
         }
         var last = Feed.LastFrameTimestamp;
-        if (last != 0 && Stopwatch.GetElapsedTime(last) > TimeSpan.FromSeconds(1))
+        if (last != 0 && Stopwatch.GetElapsedTime(last) > TimeSpan.FromSeconds(4) && _node.Session(Input.DeviceId) is not null
+            && Stopwatch.GetElapsedTime(_lastResubscribeAttempt) > TimeSpan.FromSeconds(4))
+        {
+            // Keyframe requests did not help: start a fresh subscription (new generation, keys and decoder).
+            _state = "再接続中";
+            RuntimeLog.Warn($"input {Input} stalled for {Stopwatch.GetElapsedTime(last).TotalSeconds:0.0} s: re-subscribing");
+            _ = ResubscribeAsync();
+        }
+        else if (last != 0 && Stopwatch.GetElapsedTime(last) > TimeSpan.FromSeconds(1))
         {
             _state = "映像停止";
             _receiver.RequestKeyframe();
@@ -318,12 +326,34 @@ internal sealed class RemoteInput : IDisposable
         }
     }
 
+    public MediaReceiverStats? ReceiverStats => _receiver?.Stats;
+
+    /// <summary>Previous sample for the per-peer path estimate (owned by the node's housekeeping loop).</summary>
+    internal (long Generation, long Bytes, long Packets, long Lost) LastSample { get; set; }
+
     public RemoteInputView View()
     {
         var st = _receiver?.Stats;
         var lat = Feed.CaptureToDecodeMs;
         return new RemoteInputView(Input, _node.NameOf(Input), _active?.Name ?? "-", _receiver is not null, Feed.FrameCount,
-            st?.PacketsLost ?? 0, st?.PacketsRecovered ?? 0, st?.FramesDropped ?? 0, lat.P50, lat.P95, _state);
+            st?.PacketsLost ?? 0, st?.PacketsRecovered ?? 0, st?.FramesDropped ?? 0, lat.P50, lat.P95, _state,
+            st?.FramesDelivered ?? 0, st?.PacketsReceived ?? 0, Feed.DecodeFailures, Feed.QueueOverflows, Feed.WaitingKeyframe, st?.KeyframeRequestsSent ?? 0);
+    }
+
+    private async Task ResubscribeAsync()
+    {
+        var session = _node.Session(Input.DeviceId);
+        var gen = Generation;
+        _lastResubscribeAttempt = Stopwatch.GetTimestamp();
+        var r = Interlocked.Exchange(ref _receiver, null);
+        r?.Dispose();
+        _active = null;
+        if (session is not null && gen != 0)
+        {
+            try { await session.Connection.SendAsync(ControlMessage.Create(MessageTypes.Unsubscribe, new UnsubscribeBody(Input.CameraKey, gen)), CancellationToken.None).ConfigureAwait(false); }
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException or TransportProtocolException) { }
+        }
+        await EnsureSubscribedAsync().ConfigureAwait(false);
     }
 
     public async Task CloseAsync()

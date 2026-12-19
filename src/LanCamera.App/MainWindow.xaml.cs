@@ -155,16 +155,7 @@ public partial class MainWindow : Window
         return list;
     }
 
-    private static string StatusText(LocalSourceStatus s) => s switch
-    {
-        LocalSourceStatus.Running => "取得中",
-        LocalSourceStatus.Starting => "開始中",
-        LocalSourceStatus.InUse => "他のアプリが使用中",
-        LocalSourceStatus.AccessDenied => "カメラへのアクセスが拒否",
-        LocalSourceStatus.Removed => "取り外し",
-        LocalSourceStatus.Failed => "エラー（再試行中）",
-        _ => "未使用",
-    };
+    private static string StatusText(LocalSourceStatus s) => LocalSourceStatusText.Ja(s);
 
     private void RefreshInputs(SwitcherSnapshot? snap)
     {
@@ -382,6 +373,41 @@ public partial class MainWindow : Window
         OverlayBody.Children.Clear();
         Overlay.Visibility = Visibility.Visible;
         new SettingsBuilder(this, _host, OverlayBody).Build(out _overlayRefresh);
+    }
+
+    /// <summary>
+    /// Verification aid (--ui-snapshot DIR): renders this window's own visual tree to PNG files. Nothing outside
+    /// the window is captured (no screen capture), so other applications can never appear in the images.
+    /// </summary>
+    public async Task SnapshotAsync(string dir)
+    {
+        Directory.CreateDirectory(dir);
+        await Task.Delay(TimeSpan.FromSeconds(6));
+        SaveVisual(Path.Combine(dir, "main.png"));
+        OnSettings(this, new RoutedEventArgs());
+        await Task.Delay(TimeSpan.FromSeconds(2));
+        SaveVisual(Path.Combine(dir, "settings.png"));
+        OnCloseOverlay(this, new RoutedEventArgs());
+        File.WriteAllText(Path.Combine(dir, "placement.txt"), $"Left={Left} Top={Top} Width={Width} Height={Height} State={WindowState}");
+    }
+
+    private void SaveVisual(string path)
+    {
+        if (Content is not FrameworkElement root) return;
+        var dpi = VisualTreeHelper.GetDpi(this);
+        var bmp = new RenderTargetBitmap((int)(root.ActualWidth * dpi.DpiScaleX), (int)(root.ActualHeight * dpi.DpiScaleY), dpi.PixelsPerInchX, dpi.PixelsPerInchY, PixelFormats.Pbgra32);
+        var dv = new DrawingVisual();
+        using (var dc = dv.RenderOpen())
+        {
+            var size = new Rect(0, 0, root.ActualWidth, root.ActualHeight);
+            dc.DrawRectangle(Background, null, size);
+            dc.DrawRectangle(new VisualBrush(root), null, size);
+        }
+        bmp.Render(dv);
+        var enc = new PngBitmapEncoder();
+        enc.Frames.Add(BitmapFrame.Create(bmp));
+        using var fs = File.Create(path);
+        enc.Save(fs);
     }
 
     internal TextBlock Section(string title) => new() { Text = title, FontSize = 18, Margin = new Thickness(0, 14, 0, 4), Foreground = (Brush)FindResource("Accent") };

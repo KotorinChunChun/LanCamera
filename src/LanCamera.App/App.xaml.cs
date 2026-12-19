@@ -21,6 +21,9 @@ public partial class App : Application
     protected override async void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
+        // Verification aid: software rendering lets window-only capture (PrintWindow) work over remote desktop.
+        if (Environment.GetEnvironmentVariable("LCM_WPF_SOFTWARE") == "1")
+            System.Windows.Media.RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
         var args = e.Args;
         string? Opt(string n) => Array.IndexOf(args, n) is var i and >= 0 && i + 1 < args.Length ? args[i + 1] : null;
         var data = Opt("--data") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LanCamera", "default");
@@ -43,7 +46,6 @@ public partial class App : Application
         {
             var profile = NodeProfile.LoadOrCreate(Path.Combine(data, "profile.json"), () => new NodeProfile { Name = Environment.MachineName, Role = NodeRole.Both, RemoteControlEnabled = false });
             if (args.Contains("--test")) profile = profile with { TestProfile = true };
-            RemoteHosting.Register();
             _node = new LanCameraNode(data, profile);
             await _node.StartAsync();
             _host = new NodeHost(_node);
@@ -60,6 +62,7 @@ public partial class App : Application
         _main = new MainWindow(_host, data);
         _tray = new TrayIcon(_node, ShowMain, StopSending, Quit);
         _main.Show();
+        if (Opt("--ui-snapshot") is { } snap) _ = _main.SnapshotAsync(Path.GetFullPath(snap));
     }
 
     private void ShowMain()

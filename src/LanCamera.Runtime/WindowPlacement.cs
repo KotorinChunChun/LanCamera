@@ -53,6 +53,10 @@ public static class WindowPlacementStore
         }
         var target = screens.FirstOrDefault(s => !s.Primary) ?? screens[0];
         var wa = target.WorkingArea;
+        // Remote desktop "span" mode reports two monitors as one very wide screen: use its right half as the
+        // secondary monitor.
+        if (screens.Count == 1 && wa.Width / wa.Height >= 2.4)
+            wa = new ScreenRect(wa.X + wa.Width / 2, wa.Y, wa.Width / 2, wa.Height);
         var w = Math.Min(defaultWidth, wa.Width);
         var h = Math.Min(defaultHeight, wa.Height);
         return new(wa.X + (wa.Width - w) / 2, wa.Y + (wa.Height - h) / 2, w, h, false, target.DeviceName);

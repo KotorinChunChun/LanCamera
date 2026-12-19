@@ -341,3 +341,18 @@ public sealed class LocalSourceManager : IDisposable
         foreach (var s in all) s.Dispose();
     }
 }
+
+public static class LocalSourceStatusText
+{
+    /// <summary>Japanese UI text shared by the desktop app and the phone page.</summary>
+    public static string Ja(LocalSourceStatus s) => s switch
+    {
+        LocalSourceStatus.Running => "取得中",
+        LocalSourceStatus.Starting => "開始中",
+        LocalSourceStatus.InUse => "他のアプリが使用中",
+        LocalSourceStatus.AccessDenied => "カメラへのアクセスが拒否",
+        LocalSourceStatus.Removed => "取り外し",
+        LocalSourceStatus.Failed => "エラー（再試行中）",
+        _ => "未使用",
+    };
+}

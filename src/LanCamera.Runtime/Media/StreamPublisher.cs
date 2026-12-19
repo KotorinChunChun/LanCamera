@@ -71,7 +71,7 @@ public sealed class StreamPublisher : IDisposable
     {
         ArgumentNullException.ThrowIfNull(sink);
         lock (_gate) _sinks[sink.SinkId] = sink;
-        RequestKeyframe(); // new subscriber needs an IDR immediately
+        RequestKeyframe(force: true); // new subscriber needs an IDR immediately
     }
 
     public bool RemoveSink(string sinkId)
@@ -79,13 +79,27 @@ public sealed class StreamPublisher : IDisposable
         lock (_gate) return _sinks.Remove(sinkId);
     }
 
-    public void RequestKeyframe()
+    /// <summary>
+    /// Asks for an IDR. Unless forced (new subscriber), requests are paced so that keyframes cannot take more than
+    /// about a third of the current bitrate: under congestion each lost IDR would otherwise trigger the next one
+    /// (a PLI storm that keeps the path saturated).
+    /// </summary>
+    public void RequestKeyframe(bool force = false)
     {
-        // Rate limit: many subscribers may ask at once.
         var now = Stopwatch.GetTimestamp();
-        if (Stopwatch.GetElapsedTime(Interlocked.Read(ref _lastKeyframeRequest), now) < TimeSpan.FromMilliseconds(100)) return;
+        if (!force && Stopwatch.GetElapsedTime(Interlocked.Read(ref _lastKeyframeRequest), now) < KeyframeInterval()) return;
         Interlocked.Exchange(ref _lastKeyframeRequest, now);
         _keyframeRequested = true;
+    }
+
+    public int BitrateKbps => Volatile.Read(ref _bitrateKbps);
+
+    private long _lastKeyframeBytes;
+
+    internal TimeSpan KeyframeInterval()
+    {
+        var seconds = Interlocked.Read(ref _lastKeyframeBytes) * 8.0 / (Math.Max(300, BitrateKbps) * 1000.0) * 3;
+        return TimeSpan.FromSeconds(Math.Clamp(seconds, 0.1, 2.0));
     }
 
     public void SetBitrate(int kbps)
@@ -206,6 +220,7 @@ public sealed class StreamPublisher : IDisposable
 
     private void Distribute(EncodedPacket packet)
     {
+        if (packet.Keyframe) Interlocked.Exchange(ref _lastKeyframeBytes, packet.Data.Length);
         IPacketSink[] sinks;
         lock (_gate) sinks = [.. _sinks.Values];
         foreach (var s in sinks)
@@ -271,6 +286,7 @@ public sealed class RemoteInputFeed : IFrameFeed, IDisposable
     public long FrameCount => _latest.FrameCount;
     public long DecodeFailures { get; private set; }
     public long QueueOverflows { get; private set; }
+    public bool WaitingKeyframe { get { lock (_gate) return _waitKeyframe; } }
     public CodecDescription? Codec => _decoder?.Description;
     public (double P50, double P95, double Max, int Count) CaptureToDecodeMs => _latencyMs.Summary();
 

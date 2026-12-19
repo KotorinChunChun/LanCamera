@@ -44,10 +44,10 @@ public sealed record PtzResultBody(bool Ok, string Reason);
 public sealed record PeerView(string DeviceId, string Name, bool Connected, string Endpoint, string PathKind, double? RttMs, IReadOnlyList<AdvertisedInput> Inputs, string? LastError);
 
 /// <summary>Snapshot of a remote input subscription on the receiver.</summary>
-public sealed record RemoteInputView(InputRef Input, string Name, string Quality, bool Receiving, long Frames, long Lost, long Recovered, long Dropped, double CaptureToDecodeP50, double CaptureToDecodeP95, string State);
+public sealed record RemoteInputView(InputRef Input, string Name, string Quality, bool Receiving, long Frames, long Lost, long Recovered, long Dropped, double CaptureToDecodeP50, double CaptureToDecodeP95, string State, long Delivered = 0, long Packets = 0, long DecodeFailures = 0, long QueueOverflows = 0, bool WaitingKeyframe = false, long KeyframeRequests = 0);
 
 /// <summary>Snapshot of a local publication on the sender.</summary>
-public sealed record PublicationView(string Key, string Quality, int Subscribers, long Encoded, long Dropped, long Refused, string? Codec, double EncodeP50, string? LastError);
+public sealed record PublicationView(string Key, string Quality, int Subscribers, long Encoded, long Dropped, long Refused, string? Codec, double EncodeP50, string? LastError, int BitrateKbps = 0, double ReportedLoss = 0, double ReceivedKbps = 0);
 
 public static class QualityNames
 {

@@ -25,6 +25,9 @@ internal static class Lab
         var report = new JsonObject { ["started"] = DateTimeOffset.Now.ToString("O"), ["scenario"] = scenario, ["machine"] = Environment.ProcessorCount + " cpus" };
         var self = Environment.ProcessPath!;
         await using var lab = new LabRun(self, root);
+        if (scenario is "impair" or "soak")
+            return await NetworkScenariosAsync(lab, root, res, scenario, seconds, double.Parse(Opt(a, "--minutes") ?? "10", CultureInfo.InvariantCulture)).ConfigureAwait(false);
+        if (scenario == "remote-demo") return await RemoteDemoAsync(lab, root, res, int.Parse(Opt(a, "--minutes") ?? "10", CultureInfo.InvariantCulture), Opt(a, "--remote-port") ?? "5181").ConfigureAwait(false);
         try
         {
             var A = await lab.StartNode("A", "sender", [$"--test-source", $"{res}:A1", "--test-source", $"{res}:A2", "--output", "none"]).ConfigureAwait(false);
@@ -162,6 +165,113 @@ internal static class Lab
         await File.WriteAllTextAsync(path, report.ToJsonString(new JsonSerializerOptions { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping })).ConfigureAwait(false);
         Console.WriteLine(path);
         return report["result"]?.GetValue<string>() == "completed" ? 0 : 3;
+    }
+
+    /// <summary>
+    /// Runs A (sender) and B (receiver with the phone page on http://127.0.0.1:port, test profile only) for a
+    /// manual/browser check. The pairing code goes to a file in the lab folder, never to stdout or logs.
+    /// </summary>
+    private static async Task<int> RemoteDemoAsync(LabRun lab, string root, string res, int minutes, string port)
+    {
+        var A = await lab.StartNode("A", "sender", ["--test-source", $"{res}:A1", "--test-source", $"{res}:A2", "--output", "none"]).ConfigureAwait(false);
+        var B = await lab.StartNode("B", "both", ["--test-source", $"{res}:B1", "--output", "LanCamera.Lab.B", "--remote", "--remote-http", "--remote-port", port]).ConfigureAwait(false);
+        await LabRun.Pair(B, A).ConfigureAwait(false);
+        await LabRun.WaitConnected(B, 1).ConfigureAwait(false);
+        await B.Cmd(new JsonObject { ["cmd"] = "want", ["inputs"] = new JsonArray(A.Input("test-1"), A.Input("test-2"), B.Input("test-1")) }).ConfigureAwait(false);
+        await B.Cmd(new JsonObject { ["cmd"] = "preview", ["layout"] = "SplitLeftRight", ["inputs"] = new JsonArray(A.Input("test-1"), A.Input("test-2")), ["name"] = "A1＋A2" }).ConfigureAwait(false);
+        await B.Cmd(new JsonObject { ["cmd"] = "save", ["sceneId"] = "s-a1a2", ["name"] = "A1＋A2" }).ConfigureAwait(false);
+        await B.Cmd(new JsonObject { ["cmd"] = "preview", ["layout"] = "PictureInPicture", ["inputs"] = new JsonArray(B.Input("test-1"), A.Input("test-1")), ["name"] = "B1＋小窓A1" }).ConfigureAwait(false);
+        await B.Cmd(new JsonObject { ["cmd"] = "save", ["sceneId"] = "s-b1pip", ["name"] = "B1＋小窓A1" }).ConfigureAwait(false);
+        await LabRun.TakeWhenReady(B, TimeSpan.FromSeconds(15)).ConfigureAwait(false);
+        var pair = await B.Cmd(new JsonObject { ["cmd"] = "remote-pair", ["seconds"] = minutes * 60 }).ConfigureAwait(false);
+        await File.WriteAllTextAsync(Path.Combine(root, "remote-pairing-code.txt"), pair?["code"]?.GetValue<string>()).ConfigureAwait(false);
+        Console.WriteLine($"remote page: {pair?["url"]}  (pairing code in {Path.Combine(root, "remote-pairing-code.txt")})");
+        var stop = Path.Combine(root, "stop");
+        var until = DateTime.UtcNow.AddMinutes(minutes);
+        while (DateTime.UtcNow < until && !File.Exists(stop)) await Task.Delay(500).ConfigureAwait(false);
+        var status = await B.Cmd(new JsonObject { ["cmd"] = "status" }).ConfigureAwait(false);
+        await File.WriteAllTextAsync(Path.Combine(root, "remote-demo-status.json"), status?.ToJsonString()).ConfigureAwait(false);
+        File.Delete(Path.Combine(root, "remote-pairing-code.txt"));
+        return 0;
+    }
+
+    /// <summary>
+    /// A (2 sources) → B (A1|A2 split) and A1 + B1 → C. "impair": loss/jitter/bottleneck/blackout applied to A's
+    /// outgoing media, measured on B. "soak": periodic measurements for --minutes with process resource usage.
+    /// </summary>
+    private static async Task<int> NetworkScenariosAsync(LabRun lab, string root, string res, string scenario, int seconds, double minutes)
+    {
+        var A = await lab.StartNode("A", "sender", ["--test-source", $"{res}:A1", "--test-source", $"{res}:A2", "--output", "none"]).ConfigureAwait(false);
+        var B = await lab.StartNode("B", "both", ["--test-source", $"{res}:B1", "--output", "LanCamera.Lab.B"]).ConfigureAwait(false);
+        var C = await lab.StartNode("C", "receiver", ["--output", "LanCamera.Lab.C"]).ConfigureAwait(false);
+        await LabRun.Pair(B, A).ConfigureAwait(false);
+        await LabRun.Pair(C, A).ConfigureAwait(false);
+        await LabRun.Pair(C, B).ConfigureAwait(false);
+        await LabRun.WaitConnected(B, 1).ConfigureAwait(false);
+        await LabRun.WaitConnected(C, 2).ConfigureAwait(false);
+        await B.Cmd(new JsonObject { ["cmd"] = "preview", ["layout"] = "SplitLeftRight", ["inputs"] = new JsonArray(A.Input("test-1"), A.Input("test-2")) }).ConfigureAwait(false);
+        await LabRun.TakeWhenReady(B, TimeSpan.FromSeconds(15)).ConfigureAwait(false);
+        await C.Cmd(new JsonObject { ["cmd"] = "preview", ["layout"] = "SplitLeftRight", ["inputs"] = new JsonArray(A.Input("test-1"), B.Input("test-1")) }).ConfigureAwait(false);
+        await LabRun.TakeWhenReady(C, TimeSpan.FromSeconds(15)).ConfigureAwait(false);
+        using var inspB = new VirtualCameraInspector("LanCamera.Lab.B", 1920, 1080);
+        using var inspC = new VirtualCameraInspector("LanCamera.Lab.C", 1920, 1080);
+        Measure.WaitForTags(inspB, [A.Tag(1), A.Tag(2)], [Left, Right], TimeSpan.FromSeconds(10));
+        var report = new JsonObject { ["scenario"] = scenario, ["started"] = DateTimeOffset.Now.ToString("O") };
+        if (scenario == "impair")
+        {
+            var cases = new (string Name, JsonObject Imp)[]
+            {
+                ("baseline", new JsonObject { ["off"] = true }),
+                ("loss5_jitter10_a", new JsonObject { ["loss"] = 0.05, ["jitterMs"] = 10.0 }),
+                ("loss1", new JsonObject { ["loss"] = 0.01 }),
+                ("loss5_jitter10", new JsonObject { ["loss"] = 0.05, ["jitterMs"] = 10.0 }),
+                ("loss10_jitter20", new JsonObject { ["loss"] = 0.10, ["jitterMs"] = 20.0, ["delayMs"] = 5.0 }),
+                ("bottleneck6000", new JsonObject { ["kbps"] = 6000 }),
+                ("bottleneck3000", new JsonObject { ["kbps"] = 3000 }),
+            };
+            var only = Environment.GetEnvironmentVariable("LCM_LAB_CASES")?.Split(',');
+            foreach (var (name, imp) in cases)
+            {
+                if (only is not null && !only.Contains(name)) continue;
+                imp["cmd"] = "impair";
+                await A.Cmd(imp).ConfigureAwait(false);
+                await Task.Delay(2000).ConfigureAwait(false); // let rate control react
+                var before = await B.Cmd(new JsonObject { ["cmd"] = "status" }).ConfigureAwait(false);
+                var m = Measure.Run(inspB, [Left, Right], TimeSpan.FromSeconds(seconds));
+                var after = await B.Cmd(new JsonObject { ["cmd"] = "status" }).ConfigureAwait(false);
+                var statusA = await A.Cmd(new JsonObject { ["cmd"] = "status" }).ConfigureAwait(false);
+                report[name] = new JsonObject { ["output"] = m, ["remoteBefore"] = before?["Remote"]?.DeepClone(), ["remoteAfter"] = after?["Remote"]?.DeepClone(), ["publicationsA"] = statusA?["Publications"]?.DeepClone() };
+            }
+            // 2 s blackout, then recovery time to valid tags in both regions.
+            await A.Cmd(new JsonObject { ["cmd"] = "impair", ["blackout"] = true }).ConfigureAwait(false);
+            await Task.Delay(2000).ConfigureAwait(false);
+            await A.Cmd(new JsonObject { ["cmd"] = "impair", ["off"] = true }).ConfigureAwait(false);
+            var rec = Measure.WaitForFresh(inspB, [Left, Right], TimeSpan.FromSeconds(15));
+            report["blackout2s_recoveryMs"] = rec < 0 ? null : Math.Round(rec);
+            await A.Cmd(new JsonObject { ["cmd"] = "impair", ["off"] = true }).ConfigureAwait(false);
+        }
+        else
+        {
+            var log = Path.Combine(root, "soak.jsonl");
+            var until = DateTime.UtcNow.AddMinutes(minutes);
+            var samples = 0;
+            while (DateTime.UtcNow < until && !File.Exists(Path.Combine(root, "stop")))
+            {
+                var row = new JsonObject { ["t"] = DateTimeOffset.Now.ToString("O") };
+                row["B"] = Measure.Run(inspB, [Left, Right], TimeSpan.FromSeconds(5));
+                row["C"] = Measure.Run(inspC, [Left, Right], TimeSpan.FromSeconds(5));
+                foreach (var n in new[] { A, B, C }) row["proc" + n.Name] = await n.Cmd(new JsonObject { ["cmd"] = "process" }).ConfigureAwait(false);
+                await File.AppendAllTextAsync(log, row.ToJsonString() + Environment.NewLine).ConfigureAwait(false);
+                samples++;
+                await Task.Delay(TimeSpan.FromSeconds(20)).ConfigureAwait(false);
+            }
+            report["samples"] = samples;
+            report["statusB"] = await B.Cmd(new JsonObject { ["cmd"] = "status" }).ConfigureAwait(false);
+        }
+        report["finished"] = DateTimeOffset.Now.ToString("O");
+        await File.WriteAllTextAsync(Path.Combine(root, $"{scenario}-report.json"), report.ToJsonString(new JsonSerializerOptions { WriteIndented = true, Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping })).ConfigureAwait(false);
+        Console.WriteLine(Path.Combine(root, $"{scenario}-report.json"));
+        return 0;
     }
 
     private static readonly Core.RectF Left = new(0f, 0.25f, 0.5f, 0.5f);
@@ -340,6 +450,20 @@ internal static class Measure
                 ok = m.Valid && m.SourceTag == tags[i];
             }
             if (ok) return sw.Elapsed.TotalMilliseconds;
+        }
+        return -1;
+    }
+
+    /// <summary>Waits until every region shows a valid, newly captured frame (latency under 500 ms).</summary>
+    public static double WaitForFresh(VirtualCameraInspector insp, Core.RectF[] regions, TimeSpan timeout)
+    {
+        var sw = Stopwatch.StartNew();
+        while (sw.Elapsed < timeout)
+        {
+            using var f = insp.Read(500, out _);
+            if (f is null) { Thread.Sleep(2); continue; }
+            var now = MediaLibrary.Now100ns();
+            if (regions.All(r => f.ReadMeter(r) is { Valid: true } m && (now - m.Capture100ns) < 5_000_000)) return sw.Elapsed.TotalMilliseconds;
         }
         return -1;
     }
