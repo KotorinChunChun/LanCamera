@@ -1,0 +1,111 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  LanCamera installer (WiX Toolset v5.0.2, MS-RL). Copyright (c) 2026 KotorinChunChun. MIT License.
+
+  Build with tools/Build-Installer.ps1 (wix build -arch x64 -bindpath stage=<stage dir> -ext ...).
+  Stage layout:
+    LanCamera.exe, lancam.exe, *.dll, LanCamera.VirtualCamera.dll, broker\LanCamera.Broker.exe ...
+
+  Notes
+  - perMachine: the virtual camera media source is loaded by the Windows Camera Frame Server
+    (LocalService), which only sees machine-wide COM registrations (HKLM\SOFTWARE\Classes) and can
+    only read files in locations such as Program Files.
+  - COM registration is authored as plain registry values (no DllRegisterServer self-registration).
+  - Firewall: inbound TCP and UDP for LanCamera.exe only, Private profile only. No rule for the broker,
+    and the broker is not installed as a service (it is started on demand).
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:fw="http://wixtoolset.org/schemas/v4/wxs/firewall"
+     xmlns:netfx="http://wixtoolset.org/schemas/v4/wxs/netfx">
+
+  <?define ProductVersion = "0.0.1" ?>
+  <?define VcamClsid = "{24B627AD-423E-4969-9527-7B82393C219F}" ?> <!-- LCM_VCAM_SOURCE_CLSID_STRING -->
+
+  <Package Name="LanCamera"
+           Manufacturer="KotorinChunChun"
+           Version="$(var.ProductVersion)"
+           UpgradeCode="{5FBF8417-51A0-4CC8-A4DF-1A58C86A1D6F}"
+           Scope="perMachine"
+           Language="1041"
+           Codepage="932"
+           Compressed="yes"
+           InstallerVersion="500">
+
+    <SummaryInformation Description="LanCamera $(var.ProductVersion) インストーラー" Manufacturer="KotorinChunChun" Codepage="932" />
+
+    <MajorUpgrade DowngradeErrorMessage="より新しいバージョンの LanCamera が既にインストールされています。ダウングレードはできません。先に新しいバージョンをアンインストールしてください。" />
+    <MediaTemplate EmbedCab="yes" />
+
+    <!-- .NET 10 Desktop Runtime (x64) check. Sets DOTNETDESKTOP10_CHECK to "0" when a compatible runtime
+         (10.x, roll forward within major 10) is installed. Runs before LaunchConditions in both sequences. -->
+    <netfx:DotNetCompatibilityCheck Property="DOTNETDESKTOP10_CHECK"
+                                    RuntimeType="desktop"
+                                    Platform="x64"
+                                    Version="10.0.0"
+                                    RollForward="minor" />
+    <Launch Condition="Installed OR DOTNETDESKTOP10_CHECK = &quot;0&quot;"
+            Message="LanCamera の実行には .NET 10 デスクトップ ランタイム (x64) が必要です。https://dotnet.microsoft.com/download/dotnet/10.0 から「.NET Desktop Runtime 10」(x64) をインストールしてから、もう一度このインストーラーを実行してください。" />
+
+    <Property Id="ARPNOMODIFY" Value="1" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="LanCamera" />
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="LanCamera" Level="1" AllowAbsent="no">
+      <ComponentGroupRef Id="AppFiles" />
+      <ComponentGroupRef Id="StageFiles" />
+    </Feature>
+  </Package>
+
+  <Fragment>
+    <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
+      <!-- Main application: Start menu shortcut + Private-profile inbound firewall rules. -->
+      <Component Id="LanCameraExeComponent">
+        <File Id="LanCameraExe" Source="!(bindpath.stage)\LanCamera.exe" KeyPath="yes">
+          <!-- ProgramMenuFolder is the all-users Start menu because ALLUSERS=1. ICE43 / ICE57 assume a
+               per-user profile folder and are suppressed in tools/Build-Installer.ps1 -Validate. -->
+          <Shortcut Id="LanCameraStartMenuShortcut"
+                    Directory="ProgramMenuFolder"
+                    Name="LanCamera"
+                    Description="LanCamera: LAN 内のカメラ映像を仮想カメラとして会議アプリへ出力します"
+                    WorkingDirectory="INSTALLFOLDER"
+                    Advertise="no" />
+          <fw:FirewallException Id="LanCameraFwTcp"
+                                Name="LanCamera (TCP 受信)"
+                                Description="LanCamera の LAN 内接続 (プライベート ネットワークのみ)"
+                                Profile="private"
+                                Protocol="tcp"
+                                Scope="any" />
+          <fw:FirewallException Id="LanCameraFwUdp"
+                                Name="LanCamera (UDP 受信)"
+                                Description="LanCamera の LAN 内映像・探索 (プライベート ネットワークのみ)"
+                                Profile="private"
+                                Protocol="udp"
+                                Scope="any" />
+        </File>
+      </Component>
+
+      <!-- Virtual camera media source: machine-wide in-proc COM server for the Frame Server. -->
+      <Component Id="VirtualCameraComponent">
+        <File Id="VirtualCameraDll" Source="!(bindpath.stage)\LanCamera.VirtualCamera.dll" KeyPath="yes" />
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\CLSID\$(var.VcamClsid)">
+          <RegistryValue Type="string" Value="LanCamera Virtual Camera Media Source" />
+        </RegistryKey>
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\CLSID\$(var.VcamClsid)\InprocServer32">
+          <RegistryValue Type="string" Value="[#VirtualCameraDll]" />
+          <RegistryValue Type="string" Name="ThreadingModel" Value="Both" />
+        </RegistryKey>
+      </Component>
+    </ComponentGroup>
+
+    <!-- Everything else in the stage folder (managed assemblies, CLI, native media DLL, broker\...). -->
+    <ComponentGroup Id="StageFiles" Directory="INSTALLFOLDER">
+      <Files Include="!(bindpath.stage)\**">
+        <Exclude Files="!(bindpath.stage)\LanCamera.exe" />
+        <Exclude Files="!(bindpath.stage)\LanCamera.VirtualCamera.dll" />
+        <Exclude Files="!(bindpath.stage)\**\*.pdb" />
+      </Files>
+    </ComponentGroup>
+  </Fragment>
+</Wix>

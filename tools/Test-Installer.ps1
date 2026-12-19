@@ -1,0 +1,197 @@
+#requires -Version 7
+<#
+.SYNOPSIS
+  LanCamera の MSI をインストールせずに検査する (Windows Installer の DB を読み取り専用で開く)。
+.DESCRIPTION
+  検査項目: perMachine (ALLUSERS=1), 版と UpgradeCode, Program Files への配置, 仮想カメラの COM 登録
+  (HKLM, InprocServer32 = [#VirtualCamera.dll], ThreadingModel=Both, 自己登録なし), スタート メニューの
+  ショートカット, MajorUpgrade (ダウングレード禁止), .NET 10 Desktop Runtime の起動条件,
+  ファイアウォール規則 (LanCamera.exe 単位・Private のみ・受信 TCP/UDP の 2 件), サービス登録なし, 署名 (任意)。
+  1 件でも NG なら終了コード 1。
+.EXAMPLE
+  pwsh tools/Test-Installer.ps1 .artifacts/installer-test/out/LanCamera-0.0.1-x64.msi
+  pwsh tools/Test-Installer.ps1 <msi> -Thumbprint 0123...   # 署名者の拇印も確認
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory, Position = 0)][string]$MsiPath,
+    [string]$Thumbprint = ''
+)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+$expectedUpgradeCode = '{5FBF8417-51A0-4CC8-A4DF-1A58C86A1D6F}'
+$expectedVersion = '0.0.1'
+$clsid = '{24B627AD-423E-4969-9527-7B82393C219F}' # LCM_VCAM_SOURCE_CLSID_STRING
+$NET_FW_PROFILE2_PRIVATE = 2
+$NET_FW_IP_PROTOCOL_TCP = 6
+$NET_FW_IP_PROTOCOL_UDP = 17
+
+$MsiPath = [IO.Path]::GetFullPath($MsiPath)
+if (-not (Test-Path -LiteralPath $MsiPath -PathType Leaf)) { throw "MSI が見つかりません: $MsiPath" }
+
+$script:failures = 0
+$script:passes = 0
+function Check([string]$name, [bool]$ok, [string]$detail = '') {
+    if ($ok) { $script:passes++; Write-Host "[OK] $name$(if ($detail) { "  ($detail)" })" }
+    else { $script:failures++; Write-Host "[NG] $name$(if ($detail) { "  ($detail)" })" -ForegroundColor Red }
+}
+
+function Invoke-Com($obj, [string]$member, [Reflection.BindingFlags]$kind, [object[]]$argList = @()) {
+    return $obj.GetType().InvokeMember($member, $kind, $null, $obj, $argList)
+}
+$M = [Reflection.BindingFlags]::InvokeMethod
+$P = [Reflection.BindingFlags]::GetProperty
+
+$installer = New-Object -ComObject WindowsInstaller.Installer
+$db = Invoke-Com $installer 'OpenDatabase' $M @($MsiPath, 0)   # 0 = msiOpenDatabaseModeReadOnly
+
+function Get-Rows([string]$sql, [string[]]$columns) {
+    $view = Invoke-Com $db 'OpenView' $M @($sql)
+    [void](Invoke-Com $view 'Execute' $M)
+    $rows = [Collections.Generic.List[object]]::new()
+    while ($true) {
+        $rec = Invoke-Com $view 'Fetch' $M
+        if ($null -eq $rec) { break }
+        $o = [ordered]@{}
+        for ($i = 0; $i -lt $columns.Count; $i++) { $o[$columns[$i]] = [string](Invoke-Com $rec 'StringData' $P @($i + 1)) }
+        $rows.Add([pscustomobject]$o)
+        [void][Runtime.InteropServices.Marshal]::ReleaseComObject($rec)
+    }
+    [void](Invoke-Com $view 'Close' $M)
+    [void][Runtime.InteropServices.Marshal]::ReleaseComObject($view)
+    return , $rows
+}
+function Get-Tables { (Get-Rows 'SELECT `Name` FROM `_Tables`' @('Name')) | ForEach-Object Name }
+
+try {
+    Write-Host "MSI: $MsiPath"
+    $tables = @(Get-Tables)
+
+    # --- Property / Summary ---------------------------------------------------------------
+    $props = @{}
+    foreach ($r in (Get-Rows 'SELECT `Property`,`Value` FROM `Property`' @('Property', 'Value'))) { $props[$r.Property] = $r.Value }
+    Check 'ALLUSERS=1 (perMachine)' ($props['ALLUSERS'] -eq '1') "ALLUSERS=$($props['ALLUSERS'])"
+    Check 'MSIINSTALLPERUSER なし' (-not $props.ContainsKey('MSIINSTALLPERUSER'))
+    Check "ProductVersion=$expectedVersion" ($props['ProductVersion'] -eq $expectedVersion) $props['ProductVersion']
+    Check 'UpgradeCode 固定値' ($props['UpgradeCode'] -eq $expectedUpgradeCode) $props['UpgradeCode']
+    Check 'ProductCode あり (GUID)' ($props['ProductCode'] -match '^\{[0-9A-F-]{36}\}$') $props['ProductCode']
+    Check 'ProductName=LanCamera' ($props['ProductName'] -eq 'LanCamera')
+
+    $summary = Invoke-Com $db 'SummaryInformation' $P @(0)
+    $template = [string](Invoke-Com $summary 'Property' $P @(7))
+    $wordCount = [int](Invoke-Com $summary 'Property' $P @(15))
+    Check 'Summary Template が x64' ($template -like 'x64;*') $template
+    Check 'Summary WordCount: 昇格要求あり (bit3=0)' (($wordCount -band 8) -eq 0) "WordCount=$wordCount"
+
+    # --- Directory / File -----------------------------------------------------------------
+    $dirs = @{}
+    foreach ($r in (Get-Rows 'SELECT `Directory`,`Directory_Parent`,`DefaultDir` FROM `Directory`' @('Directory', 'Parent', 'DefaultDir'))) { $dirs[$r.Directory] = $r }
+    $inst = $dirs['INSTALLFOLDER']
+    Check 'INSTALLFOLDER = ProgramFiles64Folder\LanCamera' ($inst -and $inst.Parent -eq 'ProgramFiles64Folder' -and ($inst.DefaultDir -split '\|')[-1] -eq 'LanCamera') "$($inst.Parent)\$($inst.DefaultDir)"
+
+    $components = @{}
+    foreach ($r in (Get-Rows 'SELECT `Component`,`Directory_`,`Attributes`,`KeyPath` FROM `Component`' @('Component', 'Directory', 'Attributes', 'KeyPath'))) { $components[$r.Component] = $r }
+    $files = Get-Rows 'SELECT `File`,`Component_`,`FileName` FROM `File`' @('File', 'Component', 'FileName')
+    function Get-LongName([string]$n) { ($n -split '\|')[-1] }
+    function Get-DirPath([string]$d) {
+        $parts = @()
+        while ($d -and $d -ne 'INSTALLFOLDER' -and $dirs.ContainsKey($d)) { $parts = @((Get-LongName (($dirs[$d].DefaultDir -split ':')[-1]))) + $parts; $d = $dirs[$d].Parent }
+        if ($d -ne 'INSTALLFOLDER') { return $null }
+        return ($parts -join '\')
+    }
+    $fileMap = @{}
+    foreach ($f in $files) {
+        $rel = Get-DirPath $components[$f.Component].Directory
+        $key = if ($rel) { "$rel\$(Get-LongName $f.FileName)" } elseif ($null -ne $rel) { Get-LongName $f.FileName } else { $null }
+        if ($key) { $fileMap[$key.ToLowerInvariant()] = $f }
+    }
+    foreach ($need in 'LanCamera.exe', 'lancam.exe', 'LanCamera.VirtualCamera.dll', 'LanCamera.Media.dll', 'broker\LanCamera.Broker.exe') {
+        Check "ファイル $need が INSTALLFOLDER 配下" ($fileMap.ContainsKey($need.ToLowerInvariant()))
+    }
+    Check '*.pdb を含まない' (-not ($files | Where-Object { (Get-LongName $_.FileName) -like '*.pdb' }))
+    Write-Host ("     ファイル数 {0}" -f $files.Count)
+
+    $vcam = $fileMap['lancamera.virtualcamera.dll']
+    $exe = $fileMap['lancamera.exe']
+
+    # --- COM registration -----------------------------------------------------------------
+    $reg = Get-Rows 'SELECT `Registry`,`Root`,`Key`,`Name`,`Value`,`Component_` FROM `Registry`' @('Registry', 'Root', 'Key', 'Name', 'Value', 'Component')
+    $inprocKey = "SOFTWARE\Classes\CLSID\$clsid\InprocServer32"
+    $default = @($reg | Where-Object { $_.Root -eq '2' -and $_.Key -ieq $inprocKey -and $_.Name -eq '' })
+    $tm = @($reg | Where-Object { $_.Root -eq '2' -and $_.Key -ieq $inprocKey -and $_.Name -eq 'ThreadingModel' })
+    Check 'COM: HKLM InprocServer32 (既定値) = [#LanCamera.VirtualCamera.dll]' ($default.Count -eq 1 -and $vcam -and $default[0].Value -eq "[#$($vcam.File)]") ($default | ForEach-Object Value)
+    Check 'COM: ThreadingModel=Both' ($tm.Count -eq 1 -and $tm[0].Value -eq 'Both') ($tm | ForEach-Object Value)
+    Check 'COM: 登録は DLL と同じコンポーネント' ($default.Count -eq 1 -and $vcam -and $default[0].Component -eq $vcam.Component)
+    Check 'COM: HKCU (Root=1) / HKCR (Root=0) への書込なし' (-not ($reg | Where-Object { $_.Root -in '0', '1' -and $_.Key -like "*$clsid*" }))
+    $selfReg = @(if ($tables -contains 'SelfReg') { (Get-Rows 'SELECT `File_` FROM `SelfReg`' @('File')) | ForEach-Object { $_ } })
+    Check 'SelfReg (DllRegisterServer) を使わない' ($selfReg.Count -eq 0)
+
+    # --- Shortcut -------------------------------------------------------------------------
+    $sc = Get-Rows 'SELECT `Shortcut`,`Directory_`,`Name`,`Target` FROM `Shortcut`' @('Shortcut', 'Directory', 'Name', 'Target')
+    $menu = @($sc | Where-Object { $_.Directory -eq 'ProgramMenuFolder' -and (Get-LongName $_.Name) -eq 'LanCamera' })
+    Check 'スタート メニューのショートカット LanCamera → LanCamera.exe' ($menu.Count -eq 1 -and $exe -and $menu[0].Target -eq "[#$($exe.File)]") ($menu | ForEach-Object Target)
+
+    # --- Upgrade --------------------------------------------------------------------------
+    $up = Get-Rows 'SELECT `UpgradeCode`,`VersionMin`,`VersionMax`,`Attributes`,`ActionProperty` FROM `Upgrade`' @('UpgradeCode', 'Min', 'Max', 'Attributes', 'ActionProperty')
+    Check 'Upgrade: 旧版の検出と削除 (WIX_UPGRADE_DETECTED)' ([bool]($up | Where-Object { $_.UpgradeCode -eq $expectedUpgradeCode -and $_.ActionProperty -eq 'WIX_UPGRADE_DETECTED' }))
+    Check 'Upgrade: 新版の検出のみ (WIX_DOWNGRADE_DETECTED, OnlyDetect)' ([bool]($up | Where-Object { $_.UpgradeCode -eq $expectedUpgradeCode -and $_.ActionProperty -eq 'WIX_DOWNGRADE_DETECTED' -and (([int]$_.Attributes) -band 2) }))
+    $seq = Get-Rows 'SELECT `Action`,`Condition`,`Sequence` FROM `InstallExecuteSequence`' @('Action', 'Condition', 'Sequence')
+    Check 'RemoveExistingProducts が順序付けされている' ([bool]($seq | Where-Object Action -eq 'RemoveExistingProducts'))
+
+    $lc = Get-Rows 'SELECT `Condition`,`Description` FROM `LaunchCondition`' @('Condition', 'Description')
+    $down = @($lc | Where-Object Condition -eq 'NOT WIX_DOWNGRADE_DETECTED')
+    Check 'ダウングレード禁止メッセージ (日本語)' ($down.Count -eq 1 -and $down[0].Description -match '[\u3040-\u30FF]') ($down | ForEach-Object Description)
+
+    # --- .NET 10 Desktop Runtime ----------------------------------------------------------
+    $net = @($lc | Where-Object Condition -match 'DOTNETDESKTOP10_CHECK')
+    Check '.NET 10 Desktop Runtime の起動条件 (日本語)' ($net.Count -eq 1 -and $net[0].Description -match '\.NET 10' -and $net[0].Description -match '[\u3040-\u30FF]') ($net | ForEach-Object Condition)
+    $netTable = $tables | Where-Object { $_ -like '*NetFxDotNetCheck*' } | Select-Object -First 1
+    if ($netTable) {
+        $nc = Get-Rows "SELECT ``RuntimeType``,``Platform``,``Version``,``RollForward``,``Property`` FROM ``$netTable``" @('RuntimeType', 'Platform', 'Version', 'RollForward', 'Property')
+        Check ".NET 検査: WindowsDesktop x64 10.0.0 (RollForward=minor)" ([bool]($nc | Where-Object { $_.Property -eq 'DOTNETDESKTOP10_CHECK' -and $_.Platform -eq 'x64' -and $_.Version -eq '10.0.0' -and $_.RollForward -eq 'minor' -and $_.RuntimeType -match 'WindowsDesktop|desktop' })) (($nc | ForEach-Object { "$($_.RuntimeType) $($_.Platform) $($_.Version) $($_.RollForward)" }) -join '; ')
+    } else { Check '.NET 検査テーブルあり' $false }
+    foreach ($s in 'InstallUISequence', 'InstallExecuteSequence') {
+        $rows = Get-Rows "SELECT ``Action``,``Sequence`` FROM ``$s``" @('Action', 'Sequence')
+        $ca = $rows | Where-Object Action -like '*DotNetCompatibilityCheck*' | Select-Object -First 1
+        $lcRow = $rows | Where-Object Action -eq 'LaunchConditions' | Select-Object -First 1
+        Check "${s}: .NET 検査が LaunchConditions より前" ($ca -and $lcRow -and [int]$ca.Sequence -lt [int]$lcRow.Sequence) "$($ca.Sequence) < $($lcRow.Sequence)"
+    }
+
+    # --- Firewall -------------------------------------------------------------------------
+    $fwTable = $tables | Where-Object { $_ -match '^Wix\d*FirewallException$' } | Select-Object -First 1
+    if ($fwTable) {
+        $fw = Get-Rows "SELECT ``Name``,``RemoteAddresses``,``Port``,``Protocol``,``Program``,``Profile``,``Direction``,``Action``,``EdgeTraversal``,``ServiceName``,``Component_`` FROM ``$fwTable``" @('Name', 'Remote', 'Port', 'Protocol', 'Program', 'Profile', 'Direction', 'Action', 'Edge', 'Service', 'Component')
+        foreach ($r in $fw) { Write-Host ("     規則: {0} protocol={1} profile={2} program={3} remote={4} port={5} direction={6} edge={7}" -f $r.Name, $r.Protocol, $r.Profile, $r.Program, $r.Remote, $r.Port, $r.Direction, $r.Edge) }
+        Check 'ファイアウォール規則は 2 件' ($fw.Count -eq 2) "$($fw.Count) 件"
+        Check '全規則が Private プロファイルのみ' ($fw.Count -gt 0 -and -not ($fw | Where-Object { [int]$_.Profile -ne $NET_FW_PROFILE2_PRIVATE }))
+        Check '全規則が LanCamera.exe 単位' ($fw.Count -gt 0 -and $exe -and -not ($fw | Where-Object { $_.Program -ne "[#$($exe.File)]" }))
+        Check '全規則が受信 (Direction 未指定=受信 または 1)' (-not ($fw | Where-Object { $_.Direction -notin '', '1' }))
+        # -2147483648 = MSI_NULL_INTEGER (column not set)
+        Check 'ポート・サービス・エッジ トラバーサル指定なし' (-not ($fw | Where-Object { $_.Port -or $_.Service -or ($_.Edge -notin '', '0', '-2147483648') }))
+        Check 'TCP と UDP が各 1 件' ((@($fw | Where-Object { [int]$_.Protocol -eq $NET_FW_IP_PROTOCOL_TCP }).Count -eq 1) -and (@($fw | Where-Object { [int]$_.Protocol -eq $NET_FW_IP_PROTOCOL_UDP }).Count -eq 1))
+        Check 'リモート アドレス制限なし (* / 空)' (-not ($fw | Where-Object { $_.Remote -notin '', '*' })) (($fw | ForEach-Object Remote) -join ',')
+        $broker = $fileMap['broker\lancamera.broker.exe']
+        Check 'ブローカー用の規則なし' (-not ($broker -and ($fw | Where-Object { $_.Program -eq "[#$($broker.File)]" -or $_.Component -eq $broker.Component })))
+    } else { Check 'ファイアウォール規則テーブルあり' $false }
+
+    # --- No services ----------------------------------------------------------------------
+    $svc = @(if ($tables -contains 'ServiceInstall') { (Get-Rows 'SELECT `Name` FROM `ServiceInstall`' @('Name')) | ForEach-Object { $_ } })
+    Check 'サービス登録なし (ServiceInstall 空)' ($svc.Count -eq 0)
+} finally {
+    [void][Runtime.InteropServices.Marshal]::ReleaseComObject($db)
+    [void][Runtime.InteropServices.Marshal]::ReleaseComObject($installer)
+}
+
+# --- Signature (optional) -------------------------------------------------------------------
+$sig = Get-AuthenticodeSignature -LiteralPath $MsiPath
+if ($Thumbprint) {
+    $t = ($Thumbprint -replace '\s', '').ToUpperInvariant()
+    Check 'MSI の署名者拇印が一致' ($sig.SignerCertificate -and $sig.SignerCertificate.Thumbprint -eq $t) "Status=$($sig.Status)"
+} else {
+    Write-Host ("[--] 署名: {0} {1}" -f $sig.Status, ($sig.SignerCertificate ? $sig.SignerCertificate.Subject : '(未署名)'))
+}
+
+Write-Host ''
+Write-Host ("結果: OK {0} / NG {1}" -f $script:passes, $script:failures)
+if ($script:failures -gt 0) { exit 1 }
