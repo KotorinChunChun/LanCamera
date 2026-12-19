@@ -357,3 +357,22 @@ LCM_API lcm_result LCM_CALL lcm_vcam_reader_create(const wchar_t* channel, int32
 // stale_after_ms: if the producer heartbeat is older, returns S_FALSE and *producer_alive = 0.
 LCM_API lcm_result LCM_CALL lcm_vcam_reader_read(struct lcm_vcam_reader* reader, int32_t stale_after_ms, int32_t* producer_alive, lcm_frame** out_frame);
 LCM_API void LCM_CALL lcm_vcam_reader_close(struct lcm_vcam_reader* reader);
+
+// ---------------------------------------------------------------------------
+// Virtual camera registration (MFCreateVirtualCamera, Windows 11).
+// Requires LanCamera.VirtualCamera.dll registered as a machine-wide COM server
+// (installer / tools/Register-VirtualCamera.ps1, needs elevation once).
+// ---------------------------------------------------------------------------
+#define LCM_VCAM_LIFETIME_SESSION 0  // exists while the returned handle is open
+#define LCM_VCAM_LIFETIME_SYSTEM  1  // persists until lcm_virtual_camera_remove_system
+#define LCM_VCAM_ACCESS_CURRENT_USER 0
+#define LCM_VCAM_ACCESS_ALL_USERS    1 // needs elevation
+typedef struct lcm_virtual_camera lcm_virtual_camera;
+// 1 if the media source CLSID is registered for the Frame Server (HKLM), else 0.
+LCM_API int32_t LCM_CALL lcm_virtual_camera_source_registered(void);
+// Creates (or opens) and starts the virtual camera.
+LCM_API lcm_result LCM_CALL lcm_virtual_camera_create(const wchar_t* friendly_name, int32_t lifetime, int32_t access, lcm_virtual_camera** out_camera);
+// Stops; a SESSION camera disappears, a SYSTEM camera stays registered.
+LCM_API void LCM_CALL lcm_virtual_camera_close(lcm_virtual_camera* camera);
+// Removes a SYSTEM-lifetime camera previously created with the same name/access.
+LCM_API lcm_result LCM_CALL lcm_virtual_camera_remove_system(const wchar_t* friendly_name, int32_t access);
