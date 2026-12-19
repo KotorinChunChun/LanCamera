@@ -39,9 +39,28 @@ public sealed class NodeHost : IAsyncDisposable
             Port = _node.Profile.RemotePort,
             AllowInsecureLoopbackHttp = test && _node.Profile.RemoteInsecureLoopbackHttp,
         });
-        await _remote.StartAsync().ConfigureAwait(false);
+        try
+        {
+            await _remote.StartAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex) when (PortUnavailableException.FindBindFailure(ex) is { } se)
+        {
+            // The phone page is optional: a busy port disables it, video and the main window keep working.
+            RuntimeLog.Warn($"remote control port {_node.Profile.RemotePort}/tcp unavailable: {se.SocketErrorCode}");
+            RemoteError = PortUnavailableException.Describe("TCP", _node.Profile.RemotePort, "スマホ操作ページ", se.SocketErrorCode);
+            await _remote.DisposeAsync().ConfigureAwait(false);
+            _remote = null;
+            _bridge.Dispose();
+            _bridge = null;
+            return;
+        }
         RuntimeLog.Info($"remote control page {_remote.Url}");
     }
+
+    /// <summary>Why the phone page is not running although it is enabled (null when running or disabled).</summary>
+    public string? RemoteError { get; private set; }
+
+
 
     public async Task<object?> ExecuteAsync(JsonObject cmd)
     {

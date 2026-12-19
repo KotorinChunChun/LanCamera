@@ -36,6 +36,11 @@ internal static class Program
                 _ => Usage(),
             };
         }
+        catch (PortUnavailableException ex)
+        {
+            Console.Error.WriteLine($"error: {ex.Message}");
+            return 3;
+        }
         catch (Exception ex) when (ex is NativeMediaException or DllNotFoundException or InvalidOperationException or ArgumentException)
         {
             Console.Error.WriteLine($"error: {ex.Message}");
@@ -121,6 +126,7 @@ internal static class Program
             Control = node.ControlEndPoint?.ToString(),
             Media = node.MediaEndPoint?.ToString(),
             Remote = host.RemoteUrl,
+            RemoteError = host.RemoteError,
             Sources = node.Sources.Sources.Select(s => new { s.Key, s.DisplayName, Origin = s.Descriptor.Origin.ToString(), s.Descriptor.ExplicitlyAllowed }),
         });
         var stop = new TaskCompletionSource();

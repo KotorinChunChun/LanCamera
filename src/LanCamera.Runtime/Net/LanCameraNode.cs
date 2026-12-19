@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
+using System.Net.Sockets;
 using LanCamera.Core;
 using LanCamera.Runtime.Media;
 using LanCamera.Runtime.Native;
@@ -83,27 +84,53 @@ public sealed partial class LanCameraNode : IAsyncDisposable
     /// <summary>Raised when peers, inputs or publications change (UI refresh).</summary>
     public event Action? Changed;
 
+    private void BindPorts()
+    {
+        try
+        {
+            _media = new MediaSocket(new IPEndPoint(Profile.BindAddress, Profile.MediaPort), Profile.TestProfile);
+        }
+        catch (SocketException ex) when (PortUnavailableException.IsBindFailure(ex))
+        {
+            RuntimeLog.Warn($"media port {Profile.MediaPort}/udp unavailable: {ex.SocketErrorCode}");
+            throw new PortUnavailableException("UDP", Profile.MediaPort, "映像通信", ex);
+        }
+        var listener = new ControlListener(Identity, Trust, new ControlListenerOptions
+        {
+            BindAddress = Profile.BindAddress,
+            Port = Profile.ControlPort,
+            LoopbackOnly = Profile.TestProfile,
+        });
+        try
+        {
+            listener.Start();
+        }
+        catch (SocketException ex) when (PortUnavailableException.IsBindFailure(ex))
+        {
+            RuntimeLog.Warn($"control port {Profile.ControlPort}/tcp unavailable: {ex.SocketErrorCode}");
+            listener.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            _media.Dispose();
+            _media = null;
+            throw new PortUnavailableException("TCP", Profile.ControlPort, "端末間の制御通信", ex);
+        }
+        listener.Accepted += conn => { OnConnected(conn, initiatedBySelf: false); return Task.CompletedTask; };
+        _listener = listener;
+        RuntimeLog.Info($"listening control={_listener.LocalEndPoint} media={_media.LocalEndPoint}");
+    }
+
     private static ulong OriginBase(string deviceId) => (ulong)Convert.ToUInt32(deviceId[..8], 16) << 32;
 
     public async Task StartAsync()
     {
         MediaLibrary.EnsureInitialized();
         RuntimeLog.Info($"node start name={Profile.Name} id={Identity.DeviceId[..8]} role={Profile.Role} test={Profile.TestProfile}");
+        // Ports first: a second instance (or another program) on a fixed port must fail before any camera is
+        // opened or encoder started, with a message that names the port.
+        BindPorts();
         if (Profile.PhysicalCamerasEnabled) Sources.RefreshCameras();
         foreach (var t in Profile.TestSources)
             Sources.AddTestSource(new TestSourceSpec(t.Index, t.Width, t.Height, t.Fps, (ushort)((Convert.ToUInt16(Identity.DeviceId[..4], 16) & 0xFF00) | t.Index), t.Label));
         Sources.SourcesChanged += OnSourcesChanged;
-
-        _media = new MediaSocket(new IPEndPoint(Profile.BindAddress, Profile.MediaPort), Profile.TestProfile);
-        _listener = new ControlListener(Identity, Trust, new ControlListenerOptions
-        {
-            BindAddress = Profile.BindAddress,
-            Port = Profile.ControlPort,
-            LoopbackOnly = Profile.TestProfile,
-        });
-        _listener.Accepted += conn => { OnConnected(conn, initiatedBySelf: false); return Task.CompletedTask; };
-        _listener.Start();
-        RuntimeLog.Info($"listening control={_listener.LocalEndPoint} media={_media.LocalEndPoint}");
 
         Composition?.Start();
         StartVirtualCamera();

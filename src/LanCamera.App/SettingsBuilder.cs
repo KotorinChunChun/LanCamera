@@ -98,6 +98,7 @@ internal sealed class SettingsBuilder(MainWindow owner, NodeHost host, StackPane
         var enable = new CheckBox { Content = "スマホからの切替を使う（再起動後に反映）", IsChecked = _node.Profile.RemoteControlEnabled };
         enable.Click += (_, _) => _node.UpdateProfile(p => p with { RemoteControlEnabled = enable.IsChecked == true });
         body.Children.Add(enable);
+        if (host.RemoteError is { } remoteError) body.Children.Add(Line(remoteError));
         if (host.Remote is { } remote)
         {
             body.Children.Add(Line($"アドレス: https://<この PC の IP>:{remote.Url?.Port}/　（この PC: {remote.Url}）"));

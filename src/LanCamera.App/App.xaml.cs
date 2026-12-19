@@ -54,6 +54,18 @@ public partial class App : Application
         catch (Exception ex)
         {
             RuntimeLog.Error("startup", ex);
+            // Release whatever StartAsync opened (cameras, encoders, sockets) before showing the error.
+            try
+            {
+                if (_host is not null) await _host.DisposeAsync();
+                if (_node is not null) await _node.DisposeAsync();
+            }
+            catch (Exception cleanup) when (cleanup is not OutOfMemoryException)
+            {
+                RuntimeLog.Error("startup cleanup", cleanup);
+            }
+            _host = null;
+            _node = null;
             var err = new StartupErrorWindow(ex.Message);
             err.Closed += (_, _) => Shutdown(1);
             err.Show();
