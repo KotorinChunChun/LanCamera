@@ -1,0 +1,56 @@
+namespace LanCamera.Core;
+
+/// <summary>What a received input is currently used for, in priority order.</summary>
+public enum InputUse
+{
+    Program = 0,
+    Preview = 1,
+    Thumbnail = 2,
+    Idle = 3,
+}
+
+public sealed record QualityProfile(string Name, int Width, int Height, int Fps, int BitrateKbps)
+{
+    public static readonly QualityProfile P1080 = new("1080p30", 1920, 1080, 30, 6000);
+    public static readonly QualityProfile P720 = new("720p30", 1280, 720, 30, 3000);
+    public static readonly QualityProfile P540 = new("540p30", 960, 540, 30, 1500);
+    public static readonly QualityProfile Thumb = new("360p15", 640, 360, 15, 500);
+
+    public static readonly IReadOnlyList<QualityProfile> Ladder = [P1080, P720, P540, Thumb];
+
+    public static QualityProfile ByName(string? name) => Ladder.FirstOrDefault(q => q.Name == name) ?? P1080;
+}
+
+public sealed record QualityRequest(InputRef Input, InputUse Use);
+
+/// <summary>
+/// Allocates the receive bandwidth budget: program first, then preview (next scene), then thumbnails
+/// (design 4). Never drops a program input below the ladder floor; lowers lower priorities first.
+/// </summary>
+public static class QualityPlanner
+{
+    public static IReadOnlyDictionary<InputRef, QualityProfile> Plan(IReadOnlyList<QualityRequest> requests, int budgetKbps, QualityProfile? max = null)
+    {
+        ArgumentNullException.ThrowIfNull(requests);
+        max ??= QualityProfile.P1080;
+        var ladder = QualityProfile.Ladder.Where(q => q.BitrateKbps <= max.BitrateKbps).ToList();
+        // Each input takes the highest use requested for it.
+        var uses = requests.GroupBy(r => r.Input).ToDictionary(g => g.Key, g => g.Min(r => r.Use));
+        var order = uses.Where(kv => kv.Value != InputUse.Idle).OrderBy(kv => kv.Value).ThenBy(kv => kv.Key.ToString(), StringComparer.Ordinal).ToList();
+        var result = new Dictionary<InputRef, QualityProfile>();
+        // Start from the ideal level per use.
+        var level = new Dictionary<InputRef, int>();
+        foreach (var (input, use) in order)
+            level[input] = use switch { InputUse.Program => 0, InputUse.Preview => Math.Min(1, ladder.Count - 1), _ => ladder.Count - 1 };
+        int Total() => level.Sum(kv => ladder[kv.Value].BitrateKbps);
+        // Degrade lowest priority first until within budget.
+        while (Total() > budgetKbps)
+        {
+            var candidate = order.Select(o => o.Key).Reverse().FirstOrDefault(i => level[i] < ladder.Count - 1);
+            if (candidate == default) break;
+            level[candidate]++;
+        }
+        foreach (var kv in level) result[kv.Key] = ladder[kv.Value];
+        return result;
+    }
+}

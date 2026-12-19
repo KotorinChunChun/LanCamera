@@ -1,1 +1,0 @@
-namespace LanCamera.Core;

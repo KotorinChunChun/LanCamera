@@ -1,0 +1,422 @@
+using LanCamera.Core;
+
+namespace LanCamera.Core.Tests;
+
+internal sealed class ManualTime : TimeProvider
+{
+    private long _ticks = 1_000_000;
+    public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+    public override long GetTimestamp() => _ticks;
+    public void Advance(TimeSpan d) => _ticks += d.Ticks;
+}
+
+public class SendPolicyTests
+{
+    private static LocalSourceDescriptor Src(InputOrigin o, CameraKind k = CameraKind.Physical, bool allowed = true, string hw = "usb#vid_1&pid_2#x")
+        => new("cam-1", o, k, hw, allowed);
+
+    [Fact]
+    public void Only_allowed_physical_and_test_generators_are_sendable()
+    {
+        Assert.True(SendPolicy.Evaluate(Src(InputOrigin.PhysicalCamera), false).Allowed);
+        Assert.True(SendPolicy.Evaluate(Src(InputOrigin.TestGenerator), true).Allowed);
+        Assert.False(SendPolicy.Evaluate(Src(InputOrigin.TestGenerator), false).Allowed);
+        Assert.False(SendPolicy.Evaluate(Src(InputOrigin.PhysicalCamera, allowed: false), true).Allowed);
+        Assert.False(SendPolicy.Evaluate(Src(InputOrigin.PhysicalCamera, hw: ""), true).Allowed);
+        foreach (var o in new[] { InputOrigin.Decoded, InputOrigin.Composited, InputOrigin.VirtualCameraOutput, InputOrigin.Unknown })
+            Assert.False(SendPolicy.Evaluate(Src(o), true).Allowed);
+        foreach (var k in new[] { CameraKind.Virtual, CameraKind.LanCamera, CameraKind.Redirected, CameraKind.Unknown })
+            Assert.False(SendPolicy.Evaluate(Src(InputOrigin.PhysicalCamera, k), true).Allowed);
+    }
+
+    [Fact]
+    public void Camera_keys_are_hardware_based_and_distinct_for_identical_models()
+    {
+        var a = CameraKeys.ForPhysical(@"usb#vid_1e4e&pid_0103&mi_00#6&261061c2&0&0000");
+        var b = CameraKeys.ForPhysical(@"usb#vid_1e4e&pid_0103&mi_00#6&261061c2&0&0001");
+        Assert.NotEqual(a, b);
+        Assert.Equal(a, CameraKeys.ForPhysical(@"USB#VID_1E4E&PID_0103&MI_00#6&261061C2&0&0000"));
+        Assert.False(CameraKeys.IsTestKey(a));
+        Assert.True(CameraKeys.IsTestKey(CameraKeys.ForTest(2)));
+    }
+
+    [Fact]
+    public void InputRef_roundtrip()
+    {
+        var r = new InputRef("abc", "cam-1");
+        Assert.True(InputRef.TryParse(r.ToString(), out var p));
+        Assert.Equal(r, p);
+        Assert.False(InputRef.TryParse("nocamera", out _));
+        Assert.False(InputRef.TryParse("x/", out _));
+    }
+}
+
+public class SubscriptionRegistryTests
+{
+    private static SendDecision? Sendable(string key) => key switch
+    {
+        "cam-ok" => SendDecision.Ok,
+        "cam-recv" => SendDecision.Deny("received-video"),
+        _ => null,
+    };
+
+    [Fact]
+    public void Self_subscription_and_unsendable_inputs_are_rejected()
+    {
+        var reg = new SubscriptionRegistry("self");
+        Assert.Equal(SubscribeStatus.RejectedSelf, reg.Subscribe("SELF", "cam-ok", "q", Sendable, true, DateTimeOffset.UtcNow).Status);
+        Assert.Equal(SubscribeStatus.RejectedNotSendable, reg.Subscribe("peer", "cam-recv", "q", Sendable, true, DateTimeOffset.UtcNow).Status);
+        Assert.Equal(SubscribeStatus.RejectedUnknownInput, reg.Subscribe("peer", "cam-x", "q", Sendable, true, DateTimeOffset.UtcNow).Status);
+        Assert.Equal(SubscribeStatus.RejectedNotPermitted, reg.Subscribe("peer", "cam-ok", "q", Sendable, false, DateTimeOffset.UtcNow).Status);
+        Assert.Equal(0, reg.Count);
+    }
+
+    [Fact]
+    public void Resubscribe_replaces_and_old_generation_becomes_invalid()
+    {
+        var reg = new SubscriptionRegistry("self");
+        var ended = new List<Subscription>();
+        reg.Ended += ended.Add;
+        var first = reg.Subscribe("peer", "cam-ok", "q", Sendable, true, DateTimeOffset.UtcNow).Subscription!;
+        for (var i = 0; i < 50; i++) reg.Subscribe("peer", "cam-ok", "q", Sendable, true, DateTimeOffset.UtcNow);
+        var last = reg.Snapshot().Single();
+        Assert.Equal(1, reg.Count);
+        Assert.False(reg.IsCurrent("peer", "cam-ok", first.Generation));
+        Assert.True(reg.IsCurrent("peer", "cam-ok", last.Generation));
+        Assert.Equal(50, ended.Count);
+        // Unsubscribe with a stale generation does nothing.
+        Assert.False(reg.Unsubscribe("peer", "cam-ok", first.Generation));
+        Assert.True(reg.Unsubscribe("peer", "cam-ok", last.Generation));
+        Assert.Equal(0, reg.Count);
+    }
+
+    [Fact]
+    public void Remove_subscriber_and_input_end_subscriptions()
+    {
+        var reg = new SubscriptionRegistry("self");
+        reg.Subscribe("p1", "cam-ok", "q", Sendable, true, DateTimeOffset.UtcNow);
+        reg.Subscribe("p2", "cam-ok", "q", Sendable, true, DateTimeOffset.UtcNow);
+        Assert.Equal(1, reg.RemoveSubscriber("p1"));
+        Assert.Equal(1, reg.RemoveInput("cam-ok"));
+        Assert.Equal(0, reg.Count);
+    }
+
+    [Fact]
+    public void Concurrent_resubscribe_keeps_exactly_one()
+    {
+        var reg = new SubscriptionRegistry("self");
+        Parallel.For(0, 2000, _ => reg.Subscribe("peer", "cam-ok", "q", Sendable, true, DateTimeOffset.UtcNow));
+        Assert.Equal(1, reg.Count);
+    }
+}
+
+public class SceneTests
+{
+    private static readonly InputRef A = new("devA", "cam-1");
+    private static readonly InputRef B = new("devA", "cam-2");
+    private static readonly InputRef C = new("devB", "cam-3");
+
+    [Fact]
+    public void Layouts_place_inputs()
+    {
+        var split = Layouts.Build(LayoutKind.SplitLeftRight, [A, B]);
+        Assert.Equal(2, split.Count);
+        Assert.Equal(new RectF(0.5f, 0, 0.5f, 1), split[1].Dest);
+        var pip = Layouts.Build(LayoutKind.PictureInPicture, [A, C]);
+        Assert.True(pip[1].Border);
+        Assert.Equal(4, Layouts.Build(LayoutKind.Grid2x2, [A, B, C, A, B]).Count);
+    }
+
+    [Fact]
+    public void Store_persists_and_restores_by_id_and_sanitizes()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "lcm-scenes-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var path = Path.Combine(dir, "scenes.json");
+            var store = new SceneStore(path);
+            var layers = Layouts.Build(LayoutKind.SplitLeftRight, [A, C])
+                .Select(l => l with { Adjust = new ColorAdjust(Brightness: 5f) }).ToList();
+            store.Upsert(new Scene("s1", "ボード＋全体", LayoutKind.SplitLeftRight, layers, new Transition(TransitionKind.Fade, 99999)));
+            var reloaded = new SceneStore(path);
+            reloaded.Load();
+            var s = reloaded.Find("s1")!;
+            Assert.Equal("ボード＋全体", s.Name);
+            Assert.Equal(C, s.Layers[1].Input);
+            Assert.Equal(1f, s.Layers[0].Adjust.Brightness); // clamped
+            Assert.Equal(5000, s.Transition.DurationMs);
+            File.WriteAllText(path, "{ broken");
+            var broken = new SceneStore(path);
+            broken.Load();
+            Assert.Empty(broken.Scenes);
+            Assert.True(File.Exists(path + ".broken"));
+        }
+        finally
+        {
+            if (Directory.Exists(dir)) Directory.Delete(dir, true);
+        }
+    }
+}
+
+public class SwitcherTests
+{
+    private static readonly InputRef P1 = new("A", "cam-1");
+    private static readonly InputRef P2 = new("A", "cam-2");
+    private static readonly InputRef P3 = new("B", "cam-3");
+
+    private static Scene Single(InputRef i) => new("single-" + i.CameraKey, i.ToString(), LayoutKind.Single, Layouts.Build(LayoutKind.Single, [i]), Transition.DefaultFade);
+
+    private static (Switcher, ManualTime, HashSet<InputRef>, SceneStore, string) Create()
+    {
+        var dir = Path.Combine(Path.GetTempPath(), "lcm-sw-" + Guid.NewGuid().ToString("N"));
+        var store = new SceneStore(Path.Combine(dir, "scenes.json"));
+        var ready = new HashSet<InputRef> { P1 };
+        var time = new ManualTime();
+        var sw = new Switcher(Single(P1), store, ready.Contains, time);
+        return (sw, time, ready, store, dir);
+    }
+
+    [Fact]
+    public void Preview_editing_never_changes_program_until_take()
+    {
+        var (sw, time, ready, store, dir) = Create();
+        try
+        {
+            var programBefore = sw.Snapshot().Program;
+            var board = new Scene("board", "ボード", LayoutKind.PictureInPicture, Layouts.Build(LayoutKind.PictureInPicture, [P2, P3]), Transition.DefaultFade);
+            store.Upsert(board);
+            for (var i = 0; i < 100; i++)
+            {
+                sw.Execute(new RecallSceneCommand("r" + i, CommandSource.Desktop, "board"));
+                var edited = sw.Snapshot().Preview;
+                edited = edited.WithLayers(edited.Layers.Select(l => l with { Adjust = new ColorAdjust(Brightness: i / 100f) }).ToList());
+                sw.Execute(new SetPreviewCommand("e" + i, CommandSource.Desktop, edited));
+                sw.Execute(new SavePreviewCommand("s" + i, CommandSource.Desktop, "board", "ボード"));
+                time.Advance(TimeSpan.FromMilliseconds(33));
+                var snap = sw.Tick();
+                Assert.Same(programBefore, snap.Program);
+                Assert.Null(snap.TransitionTarget);
+                Assert.DoesNotContain(snap.Program.Inputs, x => x == P2 || x == P3);
+            }
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void Take_rejected_when_inputs_not_ready_and_program_is_kept()
+    {
+        var (sw, _, ready, _, dir) = Create();
+        try
+        {
+            sw.Execute(new SetPreviewCommand("1", CommandSource.Desktop, Single(P2)));
+            var r = sw.Execute(new TakeCommand("2", CommandSource.Desktop));
+            Assert.Equal(CommandStatus.NotReady, r.Status);
+            Assert.Equal([P2], r.MissingInputs);
+            Assert.Equal(P1, sw.Snapshot().Program.Layers[0].Input);
+            ready.Add(P2);
+            Assert.Equal(CommandStatus.Done, sw.Execute(new TakeCommand("3", CommandSource.Desktop, Transition.Cut)).Status);
+            Assert.Equal(P2, sw.Snapshot().Program.Layers[0].Input);
+        }
+        finally { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void Crossfade_progresses_and_duplicate_take_is_not_reexecuted()
+    {
+        var (sw, time, ready, _, dir) = Create();
+        try
+        {
+            ready.Add(P2);
+            sw.Execute(new SetPreviewCommand("1", CommandSource.Desktop, Single(P2) with { Transition = new Transition(TransitionKind.Fade, 500) }));
+            var take = new TakeCommand("take-1", CommandSource.Remote);
+            Assert.Equal(CommandStatus.Done, sw.Execute(take).Status);
+            var v = sw.Snapshot().StateVersion;
+            // Re-sent request (network retry) returns the earlier result and does not restart the fade.
+            Assert.Equal(CommandStatus.Duplicate, sw.Execute(take).Status);
+            // A different take during the fade is rejected.
+            Assert.Equal(CommandStatus.Busy, sw.Execute(new TakeCommand("take-2", CommandSource.Hotkey)).Status);
+            Assert.Equal(v, sw.Snapshot().StateVersion);
+            time.Advance(TimeSpan.FromMilliseconds(250));
+            var mid = sw.Tick();
+            Assert.InRange(mid.TransitionMix, 0.45f, 0.55f);
+            Assert.Equal(P1, mid.Program.Layers[0].Input);
+            Assert.Equal(P2, mid.TransitionTarget!.Layers[0].Input);
+            // Changing preview during the fade does not change the fade target.
+            sw.Execute(new SelectCameraCommand("sel", CommandSource.Desktop, P1));
+            Assert.Equal(P2, sw.Snapshot().TransitionTarget!.Layers[0].Input);
+            time.Advance(TimeSpan.FromMilliseconds(300));
+            var end = sw.Tick();
+            Assert.Null(end.TransitionTarget);
+            Assert.Equal(P2, end.Program.Layers[0].Input);
+            Assert.Equal(P1, end.Preview.Layers[0].Input);
+        }
+        finally { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void Stale_state_version_is_rejected()
+    {
+        var (sw, _, ready, _, dir) = Create();
+        try
+        {
+            var v = sw.Snapshot().StateVersion;
+            sw.Execute(new SelectCameraCommand("a", CommandSource.Desktop, P2));
+            ready.Add(P2);
+            var r = sw.Execute(new TakeCommand("b", CommandSource.Remote) { ExpectedStateVersion = v });
+            Assert.Equal(CommandStatus.StaleVersion, r.Status);
+            Assert.Equal(P1, sw.Snapshot().Program.Layers[0].Input);
+            var ok = sw.Execute(new TakeCommand("c", CommandSource.Remote, Transition.Cut) { ExpectedStateVersion = r.StateVersion });
+            Assert.Equal(CommandStatus.Done, ok.Status);
+        }
+        finally { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void Concurrent_takes_from_three_sources_switch_once()
+    {
+        var (sw, _, ready, _, dir) = Create();
+        try
+        {
+            ready.Add(P2);
+            sw.Execute(new SetPreviewCommand("p", CommandSource.Desktop, Single(P2)));
+            var results = new System.Collections.Concurrent.ConcurrentBag<CommandStatus>();
+            Parallel.For(0, 30, i => results.Add(sw.Execute(new TakeCommand("t" + i, (CommandSource)(i % 3))).Status));
+            Assert.Equal(1, results.Count(s => s == CommandStatus.Done));
+            Assert.Equal(29, results.Count(s => s == CommandStatus.Busy));
+        }
+        finally { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
+    }
+}
+
+public class HotkeyTests
+{
+    [Fact]
+    public void Recall_and_take_are_independent_and_conflicts_are_reported()
+    {
+        var t = new ManualTime();
+        var m = HotkeyMap.CreateDefault(["s1", "s2"], t);
+        var recall = m.Resolve(new KeyGesture(KeyModifiers.Ctrl, 0x31), false)!;
+        Assert.Equal(HotkeyActionKind.RecallScene, recall.Kind);
+        Assert.Equal("s1", recall.SceneId);
+        Assert.IsType<RecallSceneCommand>(HotkeyMap.ToCommand(recall));
+        var conflict = m.TryBind(new KeyGesture(KeyModifiers.Ctrl, 0x31), new HotkeyAction(HotkeyActionKind.Cut));
+        Assert.NotNull(conflict);
+        // No implicit cut: Cut only exists when explicitly bound.
+        Assert.DoesNotContain(m.Bindings, b => b.Action.Kind == HotkeyActionKind.Cut);
+        Assert.Null(m.TryBind(new KeyGesture(KeyModifiers.Ctrl | KeyModifiers.Shift, 0x0D), new HotkeyAction(HotkeyActionKind.Cut)));
+        var cut = HotkeyMap.ToCommand(m.Resolve(new KeyGesture(KeyModifiers.Ctrl | KeyModifiers.Shift, 0x0D), false)!) as TakeCommand;
+        Assert.Equal(TransitionKind.Cut, cut!.Override!.Kind);
+    }
+
+    [Fact]
+    public void Repeat_and_mashing_are_debounced()
+    {
+        var t = new ManualTime();
+        var m = HotkeyMap.CreateDefault(["s1"], t);
+        var take = new KeyGesture(KeyModifiers.Ctrl, 0x0D);
+        Assert.NotNull(m.Resolve(take, false));
+        Assert.Null(m.Resolve(take, true));
+        t.Advance(TimeSpan.FromMilliseconds(50));
+        Assert.Null(m.Resolve(take, false));
+        t.Advance(TimeSpan.FromMilliseconds(200));
+        Assert.NotNull(m.Resolve(take, false));
+        Assert.Equal("Ctrl+Enter", take.ToString());
+    }
+}
+
+public class PathSelectorTests
+{
+    private static readonly System.Net.IPEndPoint Ep = new(System.Net.IPAddress.Loopback, 1);
+    private static PathCandidate C(string id, PathKind k, bool auth = true, bool breaks = false) => new(id, k, Ep, "if") { Authenticated = auth, BreaksMeetingUplink = breaks };
+    private static PathMetrics M(double rtt, double loss, double kbps, double jitter = 2) => new(rtt, jitter, loss, kbps, null, DateTimeOffset.UtcNow);
+
+    [Fact]
+    public void Excludes_unauthenticated_and_meeting_breaking_paths()
+    {
+        var s = new PathSelector(new ManualTime());
+        var d = s.Evaluate([
+            (C("direct", PathKind.WiFiDirect, breaks: true), M(2, 0, 50000)),
+            (C("rogue", PathKind.Wired, auth: false), M(1, 0, 90000)),
+            (C("wifi", PathKind.WiFiInfrastructure), M(8, 0.01, 20000)),
+        ]);
+        Assert.Equal("wifi", d.Selected!.Id);
+        Assert.Contains(d.Ranking, r => r.Candidate.Id == "direct" && r.Excluded == "breaks-meeting-uplink");
+        Assert.Contains(d.Ranking, r => r.Candidate.Id == "rogue" && r.Excluded == "unauthenticated");
+    }
+
+    [Fact]
+    public void Hysteresis_prevents_flapping_and_switches_after_dwell()
+    {
+        var t = new ManualTime();
+        var s = new PathSelector(t);
+        Assert.NotNull(s.Evaluate([(C("wifi", PathKind.WiFiInfrastructure), M(10, 0.005, 20000)), (C("mixed", PathKind.WiredWirelessMixed), M(9, 0.005, 20000))]).Selected);
+        var start = s.Current!.Id;
+        var other = start == "wifi" ? "mixed" : "wifi";
+        // Small differences alternate: never switches.
+        for (var i = 0; i < 20; i++)
+        {
+            t.Advance(TimeSpan.FromSeconds(1));
+            var d = s.Evaluate([(C(start, PathKind.WiFiInfrastructure), M(10 + i % 2, 0.005, 20000)), (C(other, PathKind.WiredWirelessMixed), M(9, 0.004, 20000))]);
+            Assert.Equal(start, d.Selected!.Id);
+        }
+        // Clearly better and sustained: switches only after the dwell time.
+        t.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal(start, s.Evaluate([(C(start, PathKind.WiFiInfrastructure), M(40, 0.05, 8000, 20)), (C(other, PathKind.WiredWirelessMixed), M(3, 0, 50000))]).Selected!.Id);
+        t.Advance(TimeSpan.FromSeconds(6));
+        var final = s.Evaluate([(C(start, PathKind.WiFiInfrastructure), M(40, 0.05, 8000, 20)), (C(other, PathKind.WiredWirelessMixed), M(3, 0, 50000))]);
+        Assert.Equal(other, final.Selected!.Id);
+        Assert.Equal("switched-better", final.Reason);
+    }
+
+    [Fact]
+    public void Failing_current_path_is_replaced_immediately()
+    {
+        var s = new PathSelector(new ManualTime());
+        s.Evaluate([(C("a", PathKind.WiFiInfrastructure), M(5, 0, 20000)), (C("b", PathKind.WiredWirelessMixed), M(15, 0, 20000))]);
+        Assert.Equal("a", s.Current!.Id);
+        var d = s.Evaluate([(C("a", PathKind.WiFiInfrastructure), M(5, 0.5, 20000)), (C("b", PathKind.WiredWirelessMixed), M(15, 0, 20000))]);
+        Assert.Equal("b", d.Selected!.Id);
+        Assert.Equal("current-failed", d.Reason);
+        Assert.Null(s.Evaluate([(C("a", PathKind.WiFiInfrastructure), M(5, 0.5, 20000))]).Selected);
+    }
+
+    [Theory]
+    [InlineData(LocalLinkType.WiFi, LocalLinkType.WiFi, PathKind.WiFiInfrastructure)]
+    [InlineData(LocalLinkType.Ethernet, LocalLinkType.WiFi, PathKind.WiredWirelessMixed)]
+    [InlineData(LocalLinkType.WiFi, LocalLinkType.Ethernet, PathKind.WiredWirelessMixed)]
+    [InlineData(LocalLinkType.WiFiDirect, LocalLinkType.WiFiDirect, PathKind.WiFiDirect)]
+    [InlineData(LocalLinkType.Loopback, LocalLinkType.Loopback, PathKind.Loopback)]
+    public void Classifies_paths_both_directions(LocalLinkType a, LocalLinkType b, PathKind expected)
+        => Assert.Equal(expected, PathSelector.Classify(a, b));
+}
+
+public class QualityPlannerTests
+{
+    private static readonly InputRef A = new("A", "1"), B = new("A", "2"), C = new("B", "3"), D = new("B", "4");
+
+    [Fact]
+    public void Program_keeps_full_quality_and_lower_priorities_degrade_first()
+    {
+        var plan = QualityPlanner.Plan([new(A, InputUse.Program), new(B, InputUse.Preview), new(C, InputUse.Thumbnail), new(D, InputUse.Thumbnail)], 8000);
+        Assert.Equal(QualityProfile.P1080, plan[A]);
+        Assert.True(plan.Values.Sum(q => q.BitrateKbps) <= 8000);
+        Assert.True(plan[B].BitrateKbps <= QualityProfile.P720.BitrateKbps);
+        Assert.Equal(QualityProfile.Thumb, plan[C]);
+    }
+
+    [Fact]
+    public void Highest_use_wins_when_input_requested_twice()
+    {
+        var plan = QualityPlanner.Plan([new(A, InputUse.Thumbnail), new(A, InputUse.Program)], 20000);
+        Assert.Equal(QualityProfile.P1080, plan[A]);
+        Assert.Single(plan);
+    }
+
+    [Fact]
+    public void Very_low_budget_degrades_program_last()
+    {
+        var plan = QualityPlanner.Plan([new(A, InputUse.Program), new(B, InputUse.Preview)], 2500);
+        Assert.Equal(QualityProfile.Thumb, plan[B]);
+        Assert.True(plan[A].BitrateKbps >= QualityProfile.P540.BitrateKbps);
+    }
+}
