@@ -96,7 +96,11 @@ public sealed record NodeProfile
     /// <summary>Enforces the loopback confinement of test profiles.</summary>
     public NodeProfile Validate()
     {
-        if (!TestProfile) return this;
+        if (!TestProfile)
+        {
+            // Test generators exist only in test profiles: a product profile never sends synthetic video.
+            return TestSources.Count == 0 ? this : this with { TestSources = [] };
+        }
         if (Broker.Enabled && Broker.Url is { } url)
         {
             var host = new Uri(url).Host;

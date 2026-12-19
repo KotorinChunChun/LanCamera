@@ -11,8 +11,7 @@ public sealed class PathEstimator
     public const int FloorKbps = 400;
     public const double CongestedLoss = 0.15; // random loss (Wi-Fi) and reordering stay below; NACK repairs them
     public const double SevereLoss = 0.30;
-    public const double CleanLoss = 0.01;
-    public static readonly TimeSpan HoldAfterDecrease = TimeSpan.FromSeconds(3);
+        public static readonly TimeSpan HoldAfterDecrease = TimeSpan.FromSeconds(3);
     public static readonly TimeSpan CleanBeforeIncrease = TimeSpan.FromSeconds(8);
 
     private int _lossySeconds;
@@ -44,11 +43,13 @@ public sealed class PathEstimator
         else
         {
             _lossySeconds = 0;
-            if (lossFraction < CleanLoss) _clean += elapsed; else _clean = TimeSpan.Zero;
-            if (CapKbps is { } cap && _clean >= CleanBeforeIncrease)
+            _clean += elapsed; // anything below CongestedLoss counts: raw loss includes reordering and NACK-repaired gaps
+            // Far below the budget (e.g. after a deep cut) the cap recovers faster.
+            var far = CapKbps is { } c0 && c0 < budgetKbps / 4;
+            if (CapKbps is { } cap && _clean >= (far ? CleanBeforeIncrease / 2 : CleanBeforeIncrease))
             {
                 _clean = TimeSpan.Zero;
-                var next = (int)(cap * 1.25);
+                var next = (int)(cap * (far ? 1.5 : 1.25));
                 CapKbps = next >= budgetKbps ? null : next;
             }
         }

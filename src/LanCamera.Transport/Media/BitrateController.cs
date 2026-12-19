@@ -1,14 +1,15 @@
 namespace LanCamera.Transport;
 
 /// <summary>
-/// Loss-based bitrate adaptation (pure functions). Decrease when loss &gt; 2 %, increase gently when loss &lt; 0.5 %,
+/// Loss-based bitrate adaptation (pure functions). The reported loss is raw (before NACK repair), so random loss
+/// on Wi-Fi that retransmission repairs is not treated as congestion: decrease only above 10 %, increase below 2 %,
 /// hold in between (hysteresis band). Reports are expected every ~250 ms.
 /// </summary>
 public static class BitrateController
 {
     public const int MinKbps = 300;
-    public const double DecreaseLossThreshold = 0.02;
-    public const double IncreaseLossThreshold = 0.005;
+    public const double DecreaseLossThreshold = 0.10;
+    public const double IncreaseLossThreshold = 0.02;
 
     /// <summary>Returns the recommended bitrate (kbit/s) after one receiver report.</summary>
     public static int Next(int currentKbps, ReceiverReport report, int maxKbps)
@@ -30,7 +31,7 @@ public static class BitrateController
         }
         else if (loss < IncreaseLossThreshold && report.Jitter < TimeSpan.FromMilliseconds(30))
         {
-            next = Math.Max(current * 1.03, current + 20);
+            next = Math.Max(current * 1.06, current + 20);
         }
         return (int)Math.Clamp(Math.Round(next), MinKbps, max);
     }

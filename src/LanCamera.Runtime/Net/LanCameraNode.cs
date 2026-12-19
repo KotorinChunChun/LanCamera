@@ -41,7 +41,8 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         Trust = TrustStore.Load(Path.Combine(dataDirectory, "trust.dat"), Protector);
         Trust.PeerRevoked += OnPeerRevoked;
         Subscriptions = new SubscriptionRegistry(Identity.DeviceId);
-        Sources = new LocalSourceManager(Profile.TestProfile || Profile.TestSources.Count > 0, Profile.AllowedCameraKeys, OriginBase(Identity.DeviceId));
+        Sources = new LocalSourceManager(Profile.TestProfile, // test generators are never sendable outside test profiles
+            Profile.AllowedCameraKeys, OriginBase(Identity.DeviceId));
         Scenes = new SceneStore(Path.Combine(dataDirectory, "scenes.json"));
         Scenes.Load();
         if (Profile.Role != NodeRole.Sender)
@@ -405,9 +406,10 @@ public sealed partial class LanCameraNode : IAsyncDisposable
                     break;
             }
         }
-        catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException or TransportProtocolException or System.Text.Json.JsonException)
+        catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            RuntimeLog.Warn($"message {m.Type} failed: {ex.Message}");
+            // A malformed body from a trusted peer must not escape: log the type only (no peer-supplied text).
+            RuntimeLog.Warn($"message {SafeText(m.Type)} failed: {ex.GetType().Name}");
         }
 
         static SubscribeResultBody Fail(string reason) => new(false, reason, 0, 0, null, null, 0, 0, 0);
@@ -415,8 +417,20 @@ public sealed partial class LanCameraNode : IAsyncDisposable
 
     // ------------------------------------------------------------------ publisher side
 
+    /// <summary>Camera keys are ours ("cam-…", "test-…"): short and from a fixed alphabet. Anything else is refused
+    /// before it reaches lookups or logs.</summary>
+    public static bool IsValidKey(string? key) =>
+        key is { Length: > 0 and <= 64 } && key.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.');
+
+    public static string SafeText(string? text)
+    {
+        var t = new string((text ?? "").Where(c => !char.IsControl(c)).Take(64).ToArray());
+        return t.Length == 0 ? "-" : t;
+    }
+
     private SubscribeResultBody HandleSubscribe(PeerSession s, SubscribeBody b)
     {
+        if (!IsValidKey(b.Key)) return new SubscribeResultBody(false, "bad-key", 0, 0, null, null, 0, 0, 0);
         var peerId = s.Connection.RemoteDeviceId;
         static SubscribeResultBody Fail(string reason) => new(false, reason, 0, 0, null, null, 0, 0, 0);
         if (Profile.Role == NodeRole.Receiver) return Fail("not-a-sender");
@@ -443,49 +457,65 @@ public sealed partial class LanCameraNode : IAsyncDisposable
             _publications[(peerId, b.Key)] = pub;
         }
         if (old is not null) StopPublication(old);
-        pub.Switched += (p, released) => ReleasePublisher(released, p.SinkId);
+        pub.Switched += (p, released) => ReleasePublisher(p, released);
         AttachToPublisher(pub, source);
-        sender.KeyframeRequested += () => { pub.Publisher?.RequestKeyframe(); pub.Pending?.RequestKeyframe(); };
+        sender.KeyframeRequested += () =>
+        {
+            StreamPublisher? a, b;
+            lock (pub.Sync) { a = pub.Publisher; b = pub.Pending; }
+            a?.RequestKeyframe();
+            b?.RequestKeyframe();
+        };
         sender.ReportReceived += r => OnReceiverReport(pub, r);
         RuntimeLog.Info($"subscribe ok peer={peerId[..8]} key={b.Key} q={b.Quality} gen={sub.Generation}");
         Changed?.Invoke();
         return new SubscribeResultBody(true, "ok", sub.Generation, key.Ssrc, key.Key16, key.Salt12, _media!.LocalEndPoint.Port, pub.Quality.Width, pub.Quality.Height);
     }
 
-    private StreamPublisher GetPublisher(string key, QualityProfile q, LocalSource source)
+    /// <summary>Gets or creates the shared publisher for (source, quality) and attaches the publication's sink to it
+    /// atomically, so a concurrent release can never dispose it in between.</summary>
+    private StreamPublisher AcquirePublisher(Publication pub, QualityProfile q, LocalSource source)
     {
         lock (_gate)
         {
-            var k = (key, q.Name);
+            var k = (pub.Key, q.Name);
             if (!_publishers.TryGetValue(k, out var publisher))
             {
+                var key = pub.Key;
                 publisher = new StreamPublisher(source, q, () => Sources.Sendable(key) ?? SendDecision.Deny("absent"), _encoders);
                 _publishers[k] = publisher;
             }
+            publisher.AddSink(pub.SinkFor(publisher));
             return publisher;
         }
     }
 
     private void AttachToPublisher(Publication pub, LocalSource source)
     {
-        var publisher = GetPublisher(pub.Key, pub.Quality, source);
-        lock (_gate) pub.Publisher = publisher;
-        publisher.AddSink(pub.SinkFor(publisher));
+        lock (_gate)
+        {
+            var publisher = AcquirePublisher(pub, pub.Quality, source);
+            lock (pub.Sync) pub.Publisher = publisher;
+        }
     }
 
-    private void ReleasePublisher(StreamPublisher p, string sinkId)
+    /// <summary>Detaches the publication's sink from <paramref name="p"/> unless the publication still uses it
+    /// (as current or pending); disposes the publisher, off the caller's thread, when no sink is left.</summary>
+    private void ReleasePublisher(Publication pub, StreamPublisher p)
     {
         StreamPublisher? toDispose = null;
         lock (_gate)
         {
-            p.RemoveSink(sinkId);
+            if (pub.References(p)) return;
+            p.RemoveSink(pub.SinkId);
             if (p.SinkCount == 0 && _publishers.TryGetValue((p.SourceKey, p.Quality.Name), out var cur) && ReferenceEquals(cur, p))
             {
                 _publishers.Remove((p.SourceKey, p.Quality.Name));
                 toDispose = p;
             }
         }
-        toDispose?.Dispose();
+        // Disposing joins the encode thread and closes the encoder: never on an encoder callback or socket thread.
+        if (toDispose is not null) _ = Task.Run(toDispose.Dispose, CancellationToken.None);
     }
 
     private void DetachFromPublisher(Publication pub)
@@ -493,47 +523,54 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         StreamPublisher? a, b;
         lock (_gate)
         {
-            a = pub.Publisher;
-            b = pub.Pending;
-            pub.Publisher = null;
-            pub.Pending = null;
+            lock (pub.Sync)
+            {
+                a = pub.Publisher;
+                b = pub.Pending;
+                pub.Publisher = null;
+                pub.Pending = null;
+            }
         }
-        if (a is not null) ReleasePublisher(a, pub.SinkId);
-        if (b is not null) ReleasePublisher(b, pub.SinkId);
+        if (a is not null) ReleasePublisher(pub, a);
+        if (b is not null) ReleasePublisher(pub, b);
     }
 
     private bool HandleSetQuality(string peerId, SetQualityBody b)
     {
+        if (!IsValidKey(b.Key)) return false;
         if (!QualityNames.IsKnown(b.Quality)) return false;
         Publication? pub;
         lock (_gate) _publications.TryGetValue((peerId, b.Key), out pub);
         if (pub is null || pub.Generation != b.Generation || !Subscriptions.IsCurrent(peerId, b.Key, b.Generation)) return false;
         var q = QualityProfile.ByName(b.Quality);
-        if (q == pub.Quality) return true;
         var source = Sources.Find(b.Key);
         if (source is null) return false;
-        var next = GetPublisher(pub.Key, q, source);
-        StreamPublisher? stalePending;
+        StreamPublisher? stale = null;
         lock (_gate)
         {
-            stalePending = pub.Pending;
-            pub.Quality = q;
-            if (ReferenceEquals(next, pub.Publisher))
+            lock (pub.Sync)
             {
-                pub.Pending = null; // switched back before the pending one took over
-            }
-            else
-            {
-                pub.Pending = next;
+                if (q == pub.Quality) return true;
+                pub.Quality = q;
+                if (pub.Publisher is { } cur && cur.Quality == q)
+                {
+                    stale = pub.Pending; // switched back before the pending one took over
+                    pub.Pending = null;
+                }
+                else if (pub.Pending is not { } p || p.Quality != q)
+                {
+                    stale = pub.Pending;
+                    pub.Pending = AcquirePublisher(pub, q, source); // AddSink requests an IDR
+                }
             }
         }
-        if (stalePending is not null && !ReferenceEquals(stalePending, next)) ReleasePublisher(stalePending, pub.SinkId);
-        if (!ReferenceEquals(next, pub.Publisher)) next.AddSink(pub.SinkFor(next)); // AddSink requests an IDR
+        if (stale is not null) ReleasePublisher(pub, stale);
         return true;
     }
 
     private void HandleUnsubscribe(string peerId, string key, long generation)
     {
+        if (!IsValidKey(key)) return;
         if (!Subscriptions.Unsubscribe(peerId, key, generation)) return;
         Publication? pub;
         lock (_gate)
@@ -568,15 +605,34 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         p.Sender.Dispose();
     }
 
+    /// <summary>
+    /// Stateful loss-based control (hysteresis) per publication; the shared encoder follows the lowest target of
+    /// its subscribers. Changes are quantised (15 % or more, at most every 1 s down / 4 s up) because some
+    /// hardware encoders restart, and emit an IDR, on every bitrate change.
+    /// </summary>
     private void OnReceiverReport(Publication pub, ReceiverReport report)
     {
         pub.LastReport = report;
-        var publisher = pub.Publisher;
+        StreamPublisher? publisher;
+        lock (pub.Sync) publisher = pub.Publisher;
         if (publisher is null) return;
-        pub.TargetKbps = BitrateController.Next(pub.TargetKbps ?? pub.Quality.BitrateKbps, report, pub.Quality.BitrateKbps);
-        int min;
-        lock (_gate) min = _publications.Values.Where(p => ReferenceEquals(p.Publisher, publisher)).Min(p => p.TargetKbps ?? p.Quality.BitrateKbps);
-        publisher.SetBitrate(min);
+        var now = Stopwatch.GetElapsedTime(_started);
+        var max = publisher.Quality.BitrateKbps;
+        pub.Rate = BitrateController.Next(pub.Rate ?? BitrateState.Start(max), report, max, now);
+        int target;
+        lock (_gate)
+            target = _publications.Values.Where(p => p.References(publisher) && p.Rate is not null).Select(p => p.Rate!.Value.CurrentKbps).DefaultIfEmpty(max).Min();
+        var current = publisher.BitrateKbps;
+        if (target == current) return;
+        var change = Math.Abs(target - current) / (double)current;
+        var since = now - pub.LastRateChange;
+        var down = target < current;
+        if ((down && (change >= 0.15 || target == BitrateController.MinKbps) && since >= TimeSpan.FromSeconds(1))
+            || (!down && (change >= 0.15 || target == max) && since >= TimeSpan.FromSeconds(4)))
+        {
+            pub.LastRateChange = now;
+            publisher.SetBitrate(target);
+        }
     }
 
     /// <summary>Immediate stop of all sending (tray / UI). Takes priority over reconnection.</summary>
@@ -613,7 +669,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
             return _publishers.Values.Select(p =>
             {
                 var e = p.EncodeTimes;
-                var report = _publications.Values.Where(x => ReferenceEquals(x.Publisher, p)).Select(x => x.LastReport).FirstOrDefault(r => r is not null);
+                var report = _publications.Values.Where(x => x.References(p)).Select(x => x.LastReport).FirstOrDefault(r => r is not null);
                 return new PublicationView(p.SourceKey, p.Quality.Name, p.SinkCount, p.FramesEncoded, p.FramesDropped, p.FramesRefused,
                     p.Codec is { } c ? $"{c.Name}{(c.IsHardware ? " (HW)" : "")}" : null, e.P50, p.LastError,
                     p.BitrateKbps, report?.FractionLost ?? 0, (report?.ReceivedBitrateBps ?? 0) / 1000.0);
@@ -711,6 +767,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
     }
 
     private readonly Dictionary<string, PathEstimator> _paths = [];
+    private readonly long _started = Stopwatch.GetTimestamp();
 
     /// <summary>Per peer: raw loss and received rate over the last interval feed a <see cref="PathEstimator"/>.</summary>
     private void UpdatePathEstimates(List<RemoteInput> remote, TimeSpan elapsed)
@@ -795,13 +852,21 @@ public sealed partial class LanCameraNode : IAsyncDisposable
             if (Profile.PhysicalCamerasEnabled && Stopwatch.GetElapsedTime(lastEnum) > TimeSpan.FromSeconds(5))
             {
                 lastEnum = Stopwatch.GetTimestamp();
-                try { Sources.RefreshCameras(); } catch (NativeMediaException ex) { RuntimeLog.Error("enumerate", ex); }
+                try { Sources.RefreshCameras(); } catch (Exception ex) when (ex is not OutOfMemoryException) { RuntimeLog.Error("enumerate", ex); }
             }
-            List<RemoteInput> remote;
-            lock (_gate) remote = [.. _remote.Values];
-            foreach (var r in remote) r.Watchdog();
-            UpdatePathEstimates(remote, TimeSpan.FromSeconds(1));
-            BrokerTick();
+            try
+            {
+                List<RemoteInput> remote;
+                lock (_gate) remote = [.. _remote.Values];
+                foreach (var r in remote) r.Watchdog();
+                UpdatePathEstimates(remote, TimeSpan.FromSeconds(1));
+                BrokerTick();
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                // One bad iteration must never stop watchdogs and rate control for the rest of the process lifetime.
+                RuntimeLog.Error("housekeeping", ex);
+            }
         }
     }
 

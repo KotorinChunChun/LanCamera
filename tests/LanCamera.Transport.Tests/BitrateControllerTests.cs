@@ -6,19 +6,19 @@ public class BitrateControllerTests
         new(loss, 0, TimeSpan.FromMilliseconds(jitterMs), receivedBps, TimeSpan.FromMilliseconds(5), 0, 0, 0);
 
     [Fact]
-    public void Loss_above_2_percent_reduces_until_the_floor()
+    public void Loss_above_10_percent_reduces_until_the_floor()
     {
         var kbps = 6000;
         var trace = new List<int>();
         for (var i = 0; i < 40; i++)
         {
-            var next = BitrateController.Next(kbps, Report(0.10), 8000);
+            var next = BitrateController.Next(kbps, Report(0.15), 8000);
             Assert.True(next < kbps || next == BitrateController.MinKbps);
             kbps = next;
             trace.Add(kbps);
         }
         Assert.Equal(BitrateController.MinKbps, kbps);
-        Assert.Equal(5400, BitrateController.Next(6000, Report(0.03), 8000)); // at least -10 %
+        Assert.Equal(5400, BitrateController.Next(6000, Report(0.12), 8000)); // at least -10 %
         Assert.Equal(5100, BitrateController.Next(6000, Report(0.30), 8000)); // 1 - loss/2
         Assert.Equal(3000, BitrateController.Next(6000, Report(1.0), 8000)); // at most halve per report
     }
@@ -26,7 +26,7 @@ public class BitrateControllerTests
     [Fact]
     public void Congestion_with_low_delivery_drops_below_received_rate()
     {
-        Assert.Equal(2850, BitrateController.Next(6000, Report(0.05, receivedBps: 3_000_000), 8000));
+        Assert.Equal(2850, BitrateController.Next(6000, Report(0.12, receivedBps: 3_000_000), 8000));
     }
 
     [Fact]
@@ -38,12 +38,12 @@ public class BitrateControllerTests
         {
             var next = BitrateController.Next(kbps, Report(0.0), 8000);
             Assert.True(next > kbps);
-            Assert.True(next <= Math.Max(kbps * 1.031, kbps + 21), $"{kbps}->{next}");
+            Assert.True(next <= Math.Max(kbps * 1.061, kbps + 21), $"{kbps}->{next}");
             kbps = next;
             steps++;
         }
         Assert.Equal(8000, kbps);
-        Assert.True(steps > 30, "at most ~3 % per report");
+        Assert.True(steps > 30, "at most ~6 % per report");
         Assert.Equal(8000, BitrateController.Next(8000, Report(0.0), 8000));
         Assert.Equal(5000, BitrateController.Next(9000, Report(0.01), 5000)); // max lowered
     }
@@ -51,9 +51,9 @@ public class BitrateControllerTests
     [Fact]
     public void Hysteresis_band_and_jitter_hold_the_rate()
     {
-        Assert.Equal(4000, BitrateController.Next(4000, Report(0.01), 8000));
         Assert.Equal(4000, BitrateController.Next(4000, Report(0.02), 8000));
-        Assert.Equal(4000, BitrateController.Next(4000, Report(0.005), 8000));
+        Assert.Equal(4000, BitrateController.Next(4000, Report(0.05), 8000)); // random loss NACK repairs
+        Assert.Equal(4000, BitrateController.Next(4000, Report(0.10), 8000));
         Assert.Equal(4000, BitrateController.Next(4000, Report(0.0, jitterMs: 50), 8000));
     }
 
@@ -64,11 +64,11 @@ public class BitrateControllerTests
         var now = TimeSpan.Zero;
         var changes = 0;
         var previous = state.CurrentKbps;
-        // Loss bursts of 3 % every 1.5 s with clean reports between: the stateless rule would saw-tooth every report.
+        // Loss bursts of 15 % every 1.5 s with clean reports between: the stateless rule would saw-tooth every report.
         for (var i = 0; i < 80; i++)
         {
             now += TimeSpan.FromMilliseconds(250);
-            var loss = i % 6 == 0 ? 0.03 : 0.0;
+            var loss = i % 6 == 0 ? 0.15 : 0.0;
             state = BitrateController.Next(state, Report(loss), 8000, now);
             if (state.CurrentKbps != previous)
             {

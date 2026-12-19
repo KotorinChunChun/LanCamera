@@ -22,6 +22,9 @@ public sealed class ControlListenerOptions
     /// <summary>Maximum number of connections that are still in the handshake.</summary>
     public int MaxPendingHandshakes { get; init; } = 32;
 
+    /// <summary>Pending handshakes allowed from one source address (one LAN host cannot take all slots).</summary>
+    public int MaxPendingHandshakesPerAddress { get; init; } = 4;
+
     public ILogger? Logger { get; init; }
 }
 
@@ -40,6 +43,7 @@ public sealed class ControlListener : IAsyncDisposable
     private readonly TcpListener _listener;
     private readonly HashSet<ControlConnection> _connections = [];
     private int _pendingHandshakes;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<IPAddress, int> _pendingByAddress = new();
     private Task _acceptTask = Task.CompletedTask;
     private bool _started;
 
@@ -135,6 +139,14 @@ public sealed class ControlListener : IAsyncDisposable
         }
     }
 
+    private void ReleaseAddress(IPAddress address)
+    {
+        while (_pendingByAddress.TryGetValue(address, out var n))
+        {
+            if (n <= 1 ? _pendingByAddress.TryRemove(new KeyValuePair<IPAddress, int>(address, n)) : _pendingByAddress.TryUpdate(address, n - 1, n)) return;
+        }
+    }
+
     private async Task HandleClientAsync(TcpClient client, CancellationToken listenerToken)
     {
         var remote = (IPEndPoint)client.Client.RemoteEndPoint!;
@@ -145,6 +157,15 @@ public sealed class ControlListener : IAsyncDisposable
         }
         if (Interlocked.Increment(ref _pendingHandshakes) > _options.MaxPendingHandshakes)
         {
+            Interlocked.Decrement(ref _pendingHandshakes);
+            client.Dispose();
+            return;
+        }
+        // Loopback is exempt: every local process (test profile nodes) shares one address.
+        var limited = !IPAddress.IsLoopback(remote.Address);
+        if (limited && _pendingByAddress.AddOrUpdate(remote.Address, 1, (_, n) => n + 1) > _options.MaxPendingHandshakesPerAddress)
+        {
+            ReleaseAddress(remote.Address);
             Interlocked.Decrement(ref _pendingHandshakes);
             client.Dispose();
             return;
@@ -196,6 +217,7 @@ public sealed class ControlListener : IAsyncDisposable
         }
         finally
         {
+            if (limited) ReleaseAddress(remote.Address);
             Interlocked.Decrement(ref _pendingHandshakes);
             if (connection is null)
             {

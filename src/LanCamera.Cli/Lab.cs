@@ -383,8 +383,9 @@ internal sealed class LabNode(string name, string exe, List<string> args, string
         try { n = JsonNode.Parse(line); }
         catch (JsonException) { _log?.WriteLine("raw " + line); return; }
         var evt = n?["event"]?.GetValue<string>();
-        // The pair-open result contains the PIN: never write it to the lab log.
-        _log?.WriteLine(line.Contains("\"pin\"", StringComparison.Ordinal) ? "{\"event\":\"result\",\"redacted\":true}" : line);
+        // pair-open (PIN) and remote-pair (phone code) results carry secrets: never write them to the lab log.
+        var secret = line.Contains("\"pin\"", StringComparison.OrdinalIgnoreCase) || line.Contains("\"code\"", StringComparison.OrdinalIgnoreCase);
+        _log?.WriteLine(secret ? "{\"event\":\"result\",\"redacted\":true}" : line);
         if (evt == "started") _started.TrySetResult(n!);
         else if (evt == "result" && n?["Id"]?.GetValue<string>() is { } id && _pending.TryRemove(id, out var tcs)) tcs.TrySetResult(n["Result"]?.DeepClone());
         else if (evt == "error")

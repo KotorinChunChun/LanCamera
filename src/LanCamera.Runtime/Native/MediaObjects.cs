@@ -73,6 +73,9 @@ public sealed unsafe class VideoFrame : IDisposable
     public bool IsDerived => (Info.Flags & (Lcm.FlagDecoded | Lcm.FlagComposited)) != 0;
     public bool IsPlaceholder => (Info.Flags & Lcm.FlagPlaceholder) != 0;
 
+    /// <summary>Allow-list for sending: a local camera or test generator frame, never derived or placeholder.</summary>
+    public bool IsSendableOrigin => (Info.Flags & (Lcm.FlagPhysicalCapture | Lcm.FlagTestPattern)) != 0 && !IsDerived && !IsPlaceholder;
+
     public void SetMeta(long capture100ns, long sequence, ulong origin, uint flags)
         => Lcm.Check(Lcm.lcm_frame_set_meta(Handle, capture100ns, sequence, origin, flags), "lcm_frame_set_meta");
 

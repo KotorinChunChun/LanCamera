@@ -76,13 +76,15 @@
                                 Description="LanCamera の LAN 内接続 (プライベート ネットワークのみ)"
                                 Profile="private"
                                 Protocol="tcp"
-                                Scope="any" />
+                                Port="47600,47602"
+                                Scope="localSubnet" />
           <fw:FirewallException Id="LanCameraFwUdp"
                                 Name="LanCamera (UDP 受信)"
                                 Description="LanCamera の LAN 内映像・探索 (プライベート ネットワークのみ)"
                                 Profile="private"
                                 Protocol="udp"
-                                Scope="any" />
+                                Port="47599,47601"
+                                Scope="localSubnet" />
         </File>
       </Component>
 

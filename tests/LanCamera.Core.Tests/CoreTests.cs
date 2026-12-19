@@ -489,13 +489,29 @@ public class PathEstimatorTests
     }
 
     [Fact]
-    public void Moderate_loss_resets_clean_timer()
+    public void Congested_second_resets_clean_timer_but_light_loss_does_not()
     {
         var e = new PathEstimator();
-        e.Update(S, 10000, 0.5, 40000);
-        for (var i = 0; i < 7; i++) e.Update(S, 8000, 0, 40000);
-        e.Update(S, 8000, 0.02, 40000); // light loss: no decrease, but not clean either
-        for (var i = 0; i < 7; i++) Assert.False(e.Update(S, 8000, 0, 40000));
+        e.Update(S, 10000, 0.5, 20000);
         Assert.Equal(8000, e.CapKbps);
+        for (var i = 0; i < 7; i++) e.Update(S, 8000, 0.03, 20000); // light Wi-Fi-like loss counts as clean
+        Assert.True(e.Update(S, 8000, 0.03, 20000));
+        Assert.Equal(10000, e.CapKbps);
+        for (var i = 0; i < 7; i++) e.Update(S, 10000, 0, 20000);
+        e.Update(S, 10000, 0.16, 20000); // one congested second (not yet a decrease)
+        for (var i = 0; i < 7; i++) Assert.False(e.Update(S, 10000, 0, 20000));
+        Assert.Equal(10000, e.CapKbps);
+    }
+
+    [Fact]
+    public void Deep_cut_recovers_to_full_budget_within_90_seconds()
+    {
+        var e = new PathEstimator();
+        for (var i = 0; i < 30; i++) e.Update(S, 100, 0.9, 12000);
+        Assert.Equal(PathEstimator.FloorKbps, e.CapKbps);
+        var seconds = 0;
+        while (e.CapKbps is not null && seconds < 600) { e.Update(S, 1000, 0, 12000); seconds++; }
+        Assert.Null(e.CapKbps);
+        Assert.True(seconds <= 90, $"took {seconds} s");
     }
 }

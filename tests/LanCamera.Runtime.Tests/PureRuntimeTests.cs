@@ -138,3 +138,41 @@ public class NetworkInventoryTests
         Assert.Contains(list, i => i.Type == LocalLinkType.Loopback);
     }
 }
+
+public class InputHardeningTests
+{
+    [Theory]
+    [InlineData("cam-e75bbe2f84bf", true)]
+    [InlineData("test-1", true)]
+    [InlineData(null, false)]
+    [InlineData("", false)]
+    [InlineData("a/b", false)]
+    [InlineData("x\ny", false)]
+    public void Camera_keys_from_peers_are_validated(string? key, bool ok) => Assert.Equal(ok, LanCameraNode.IsValidKey(key));
+
+    [Fact]
+    public void Overlong_camera_key_is_refused() => Assert.False(LanCameraNode.IsValidKey(new string('a', 65)));
+
+    [Fact]
+    public void Logged_peer_text_has_no_control_characters()
+    {
+        Assert.Equal("cam.subscribeINFO fake", LanCameraNode.SafeText("cam.subscribe\r\nINFO fake"));
+        Assert.Equal("-", LanCameraNode.SafeText(null));
+    }
+
+    [Fact]
+    public void Discovered_names_lose_control_and_bidi_override_characters()
+    {
+        Assert.Equal("会議室PCtxt.exe", LanCameraNode.SanitizeName("会議室PC\u202Etxt.exe\u0007"));
+        Assert.Equal(40, LanCameraNode.SanitizeName(new string('あ', 100)).Length);
+    }
+
+    [Fact]
+    public void Product_profile_never_keeps_test_generators()
+    {
+        var p = new NodeProfile { TestProfile = false, TestSources = [new TestSourceSettings(1, 1280, 720, 30, "x")] }.Validate();
+        Assert.Empty(p.TestSources);
+        var t = new NodeProfile { TestProfile = true, TestSources = [new TestSourceSettings(1, 1280, 720, 30, "x")] }.Validate();
+        Assert.Single(t.TestSources);
+    }
+}

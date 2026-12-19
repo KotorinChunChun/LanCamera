@@ -106,7 +106,27 @@ public sealed class StreamPublisher : IDisposable
     {
         kbps = Math.Clamp(kbps, 300, Quality.BitrateKbps * 2);
         if (Interlocked.Exchange(ref _bitrateKbps, kbps) == kbps) return;
-        try { _encoder?.SetBitrate(kbps); } catch (NativeMediaException ex) { LastError = ex.Message; }
+        // Applied by the encode thread, which owns the encoder: the caller (socket thread) never blocks on the
+        // encoder and can never race its disposal.
+        _bitrateDirty = true;
+        _wake.Set();
+    }
+
+    private volatile bool _bitrateDirty;
+    private int _appliedKbps;
+
+    private void ApplyBitrate()
+    {
+        if (!_bitrateDirty || _encoder is null) return;
+        _bitrateDirty = false;
+        var kbps = Volatile.Read(ref _bitrateKbps);
+        if (kbps == _appliedKbps) return;
+        try
+        {
+            _encoder.SetBitrate(kbps);
+            _appliedKbps = kbps;
+        }
+        catch (NativeMediaException ex) { LastError = ex.Message; }
     }
 
     private void OnFrame(LocalSource s, VideoFrame frame)
@@ -136,6 +156,7 @@ public sealed class StreamPublisher : IDisposable
         while (!ct.IsCancellationRequested)
         {
             _wake.WaitOne(200);
+            ApplyBitrate();
             VideoFrame? f;
             lock (_gate)
             {
@@ -168,7 +189,7 @@ public sealed class StreamPublisher : IDisposable
             LastError = "policy:" + decision.Reason;
             return;
         }
-        if (frame.IsDerived)
+        if (!frame.IsSendableOrigin)
         {
             FramesRefused++;
             LastError = "derived-frame-refused";
@@ -214,6 +235,7 @@ public sealed class StreamPublisher : IDisposable
         var kbps = Volatile.Read(ref _bitrateKbps);
         _encoder = _pool?.Take(w, h, Quality.Fps, kbps) ?? new H264Encoder(w, h, Quality.Fps, kbps, Quality.Fps * 2);
         _encoder.PacketReady += Distribute;
+        _appliedKbps = kbps;
         _keyframeRequested = true;
         RuntimeLog.Info($"encoder {_source.Key} {Quality.Name}: {_encoder.Description.Name} hw={_encoder.Description.IsHardware} ready in {sw.Elapsed.TotalMilliseconds:0} ms");
     }
@@ -235,9 +257,16 @@ public sealed class StreamPublisher : IDisposable
         _source.FrameArrived -= OnFrame;
         _cts.Cancel();
         _wake.Set();
-        _thread.Join(2000);
-        _encoder?.Dispose();
-        _scaler?.Dispose();
+        if (_thread.Join(TimeSpan.FromSeconds(10)))
+        {
+            _encoder?.Dispose();
+            _scaler?.Dispose();
+        }
+        else
+        {
+            // Never close an encoder the thread may still be using; leaking it is the safe failure.
+            RuntimeLog.Warn($"encode thread {_source.Key} {Quality.Name} did not stop; encoder left open");
+        }
         lock (_gate)
         {
             _pending?.Dispose();
@@ -271,6 +300,7 @@ public sealed class RemoteInputFeed : IFrameFeed, IDisposable
     private long _epoch;
     private volatile bool _disposed;
     private bool _waitKeyframe;
+    private int _consecutiveFailures; // decode thread only
 
     public RemoteInputFeed(InputRef input, ulong origin)
     {
@@ -344,18 +374,45 @@ public sealed class RemoteInputFeed : IFrameFeed, IDisposable
                 if (item.Data is null || item.Epoch != epoch) continue;
                 if (_decoder is null)
                 {
-                    _decoder = new H264Decoder(_origin);
+                    try
+                    {
+                        _decoder = new H264Decoder(_origin);
+                    }
+                    catch (NativeMediaException ex)
+                    {
+                        // e.g. hardware decoder sessions exhausted or device lost: back off, keep the thread alive.
+                        DecodeFailures++;
+                        RuntimeLog.Warn($"decoder create {Input} failed: {ex.Message}");
+                        Thread.Sleep(500);
+                        KeyframeNeeded?.Invoke();
+                        continue;
+                    }
+                    var decoderEpoch = epoch;
                     _decoder.FrameDecoded += f =>
                     {
+                        if (Interlocked.Read(ref _epoch) != decoderEpoch) return; // stale frame after Reset
                         _latest.Publish(f);
                         _latencyMs.Add((MediaLibrary.Now100ns() - f.Capture100ns) / 10_000.0);
                     };
                     _decoderEpoch = epoch;
+                    _consecutiveFailures = 0;
                 }
                 if (!_decoder.Decode(item.Data, item.Capture, item.Sequence) || _decoder.NeedsKeyframe)
                 {
                     DecodeFailures++;
+                    // A decoder that keeps failing (e.g. wedged after in-band resolution changes) is replaced.
+                    if (++_consecutiveFailures >= 8)
+                    {
+                        RuntimeLog.Warn($"decoder {Input} failed {_consecutiveFailures} times in a row: recreating");
+                        _decoder.Dispose();
+                        _decoder = null;
+                        _consecutiveFailures = 0;
+                    }
                     KeyframeNeeded?.Invoke();
+                }
+                else
+                {
+                    _consecutiveFailures = 0;
                 }
             }
         }
@@ -366,13 +423,26 @@ public sealed class RemoteInputFeed : IFrameFeed, IDisposable
         }
     }
 
+    /// <summary>New subscription for the same input: fresh decoder, but the last image stays until the new stream
+    /// decodes (no black flash while recovering).</summary>
+    public void RestartDecoder()
+    {
+        lock (_gate)
+        {
+            _queue.Clear();
+            Interlocked.Increment(ref _epoch);
+            _waitKeyframe = false;
+        }
+        if (!_disposed) _signal.Release();
+    }
+
     /// <summary>Stream ended or interrupted: drop the image so the program shows "接続待ち" instead of a frozen frame.</summary>
     public void Reset()
     {
         lock (_gate)
         {
             _queue.Clear();
-            _epoch++;
+            Interlocked.Increment(ref _epoch);
             _waitKeyframe = false;
         }
         if (!_disposed) _signal.Release(); // lets the decode thread drop the old decoder

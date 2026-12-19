@@ -272,6 +272,12 @@ public sealed class MediaSocket : IDisposable
             {
                 return;
             }
+            if (length > MediaWire.MaxDatagram)
+            {
+                // Larger than any datagram we send: drop before parsing or decryption.
+                Interlocked.Increment(ref _malformed);
+                continue;
+            }
             var timestamp = Stopwatch.GetTimestamp();
             Interlocked.Increment(ref _received);
             if (_loopbackOnly && !IsLoopback(from))
