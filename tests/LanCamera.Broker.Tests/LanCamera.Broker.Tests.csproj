@@ -8,6 +8,7 @@
     <PackageReference Include="xunit" />
     <PackageReference Include="xunit.runner.visualstudio" />
     <ProjectReference Include="..\..\src\LanCamera.Broker\LanCamera.Broker.csproj" />
+    <ProjectReference Include="..\..\src\LanCamera.Broker.Client\LanCamera.Broker.Client.csproj" />
   </ItemGroup>
   <ItemGroup>
     <Using Include="Xunit" />

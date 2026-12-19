@@ -1,1 +1,3 @@
-namespace LanCamera.Broker.Client;
+using System.Runtime.CompilerServices;
+
+[assembly: InternalsVisibleTo("LanCamera.Broker.Tests")]
