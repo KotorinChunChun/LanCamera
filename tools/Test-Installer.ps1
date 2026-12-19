@@ -1,4 +1,4 @@
-#requires -Version 7
+﻿#requires -Version 7
 <#
 .SYNOPSIS
   LanCamera の MSI をインストールせずに検査する (Windows Installer の DB を読み取り専用で開く)。
@@ -168,9 +168,10 @@ try {
         Check '全規則が LanCamera.exe 単位' ($fw.Count -gt 0 -and $exe -and -not ($fw | Where-Object { $_.Program -ne "[#$($exe.File)]" }))
         Check '全規則が受信 (Direction 未指定=受信 または 1)' (-not ($fw | Where-Object { $_.Direction -notin '', '1' }))
         # -2147483648 = MSI_NULL_INTEGER (column not set)
-        Check 'ポート・サービス・エッジ トラバーサル指定なし' (-not ($fw | Where-Object { $_.Port -or $_.Service -or ($_.Edge -notin '', '0', '-2147483648') }))
+        Check 'ポートは LanCamera の既定値だけ (TCP 47600,47602 / UDP 47599,47601)' ((@($fw | Where-Object { [int]$_.Protocol -eq $NET_FW_IP_PROTOCOL_TCP -and $_.Port -eq '47600,47602' }).Count -eq 1) -and (@($fw | Where-Object { [int]$_.Protocol -eq $NET_FW_IP_PROTOCOL_UDP -and $_.Port -eq '47599,47601' }).Count -eq 1))
+        Check 'サービス・エッジ トラバーサル指定なし' (-not ($fw | Where-Object { $_.Service -or ($_.Edge -notin '', '0', '-2147483648') }))
         Check 'TCP と UDP が各 1 件' ((@($fw | Where-Object { [int]$_.Protocol -eq $NET_FW_IP_PROTOCOL_TCP }).Count -eq 1) -and (@($fw | Where-Object { [int]$_.Protocol -eq $NET_FW_IP_PROTOCOL_UDP }).Count -eq 1))
-        Check 'リモート アドレス制限なし (* / 空)' (-not ($fw | Where-Object { $_.Remote -notin '', '*' })) (($fw | ForEach-Object Remote) -join ',')
+        Check '接続元はローカル サブネットに限定' (-not ($fw | Where-Object { $_.Remote -ne 'LocalSubnet' })) (($fw | ForEach-Object Remote) -join ',')
         $broker = $fileMap['broker\lancamera.broker.exe']
         Check 'ブローカー用の規則なし' (-not ($broker -and ($fw | Where-Object { $_.Program -eq "[#$($broker.File)]" -or $_.Component -eq $broker.Component })))
     } else { Check 'ファイアウォール規則テーブルあり' $false }
