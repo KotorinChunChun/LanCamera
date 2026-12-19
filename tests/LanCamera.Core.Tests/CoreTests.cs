@@ -121,7 +121,11 @@ public class SceneTests
     {
         var split = Layouts.Build(LayoutKind.SplitLeftRight, [A, B]);
         Assert.Equal(2, split.Count);
-        Assert.Equal(new RectF(0.5f, 0, 0.5f, 1), split[1].Dest);
+        // Every layout keeps the 16:9 aspect of the source (no stretching).
+        Assert.Equal(new RectF(0.5f, 0.25f, 0.5f, 0.5f), split[1].Dest);
+        foreach (var k in Enum.GetValues<LayoutKind>().Where(k => k != LayoutKind.Free))
+            foreach (var l in Layouts.Build(k, [A, B, C, A]))
+                Assert.Equal(1f, l.Dest.W / l.Dest.H, 3);
         var pip = Layouts.Build(LayoutKind.PictureInPicture, [A, C]);
         Assert.True(pip[1].Border);
         Assert.Equal(4, Layouts.Build(LayoutKind.Grid2x2, [A, B, C, A, B]).Count);

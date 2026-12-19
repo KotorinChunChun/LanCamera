@@ -1,0 +1,172 @@
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using LanCamera.Runtime;
+using LanCamera.Runtime.Net;
+using LanCamera.Transport;
+
+namespace LanCamera.App;
+
+/// <summary>Builds the settings overlay (own controls; no OS dialogs).</summary>
+internal sealed class SettingsBuilder(MainWindow owner, NodeHost host, StackPanel body)
+{
+    private readonly LanCameraNode _node = host.Node;
+    private TextBlock? _pinText;
+    private TextBlock? _pairResult;
+    private StackPanel? _peers;
+    private StackPanel? _cameras;
+    private string _peerSig = "";
+    private string _camSig = "";
+    private PairingWindow? _window;
+
+    private Brush Sub => (Brush)owner.FindResource("SubText");
+
+    public void Build(out Action refresh)
+    {
+        // This device
+        body.Children.Add(owner.Section("この端末"));
+        body.Children.Add(Line($"名前: {_node.Profile.Name}　役割: {_node.Profile.Role}"));
+        body.Children.Add(Line($"端末ID: {_node.Identity.DeviceId}", sub: true));
+        body.Children.Add(Line($"指紋: {Group(_node.Identity.FingerprintHex)}", sub: true));
+        body.Children.Add(Line($"待受: 制御 {_node.ControlEndPoint}　映像 {_node.MediaEndPoint}{(_node.Profile.TestProfile ? "（試験プロファイル: この PC 内のみ）" : "")}", sub: true));
+
+        // Pairing: accept
+        body.Children.Add(owner.Section("ペアリング"));
+        var open = new Button { Content = "この端末への登録を受け付ける（2分）", HorizontalAlignment = HorizontalAlignment.Left };
+        _pinText = new TextBlock { FontSize = 28, Margin = new Thickness(8, 4, 0, 4) };
+        open.Click += (_, _) =>
+        {
+            _window = _node.OpenPairing(TimeSpan.FromMinutes(2));
+            Refresh();
+        };
+        body.Children.Add(new StackPanel { Orientation = Orientation.Horizontal, Children = { open, _pinText } });
+
+        // Pairing: connect to another device
+        var hostBox = new TextBox { Width = 200, Text = "127.0.0.1" };
+        var portBox = new TextBox { Width = 90 };
+        var pinBox = new TextBox { Width = 120 };
+        var pair = new Button { Content = "登録する" };
+        _pairResult = new TextBlock { Margin = new Thickness(8, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
+        pair.Click += async (_, _) =>
+        {
+            if (!int.TryParse(portBox.Text, out var port)) { Show("ポート番号を確認してください", false); return; }
+            pair.IsEnabled = false;
+            try
+            {
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                var p = await _node.PairWithAsync(hostBox.Text.Trim(), port, pinBox.Text.Trim(), cts.Token);
+                Show($"{p.DisplayName} を登録しました", true);
+                pinBox.Text = "";
+            }
+            catch (PairingFailedException ex)
+            {
+                Show(ex.Reason switch { "wrong-pin" => $"PIN が違います（残り {ex.RemainingAttempts} 回）", "channel-binding" => "通信が中継されている可能性があるため中止しました", _ => "相手側で受付が終了しています" }, false);
+            }
+            catch (Exception ex) when (ex is TransportAuthenticationException or TransportProtocolException or System.Net.Sockets.SocketException or System.IO.IOException or OperationCanceledException or TimeoutException)
+            {
+                Show("接続できませんでした: " + ex.Message, false);
+            }
+            finally
+            {
+                pair.IsEnabled = true;
+            }
+        };
+        body.Children.Add(new WrapPanel
+        {
+            Children =
+            {
+                Label("相手のアドレス"), hostBox, Label("ポート"), portBox, Label("PIN"), pinBox, pair, _pairResult,
+            },
+        });
+
+        // Peers
+        body.Children.Add(owner.Section("登録済みの端末"));
+        _peers = new StackPanel();
+        body.Children.Add(_peers);
+
+        // Local cameras
+        body.Children.Add(owner.Section("この端末のカメラ（送信の許可）"));
+        body.Children.Add(Line("許可したカメラだけを他の端末へ送ります。受信・合成した映像や仮想カメラは送りません。", sub: true));
+        _cameras = new StackPanel();
+        body.Children.Add(_cameras);
+
+        // Output
+        body.Children.Add(owner.Section("会議アプリへの出力"));
+        body.Children.Add(Line(_node.Profile.OutputChannel is null ? "出力しない" : $"仮想カメラ「LanCamera」（出力 {_node.Composition?.Stats().OutputWidth}×{_node.Composition?.Stats().OutputHeight}）"));
+        body.Children.Add(Line(VirtualCameraText(), sub: true));
+
+        refresh = Refresh;
+        Refresh();
+    }
+
+    private static string VirtualCameraText()
+    {
+        try
+        {
+            return LanCamera.Runtime.Native.VirtualCameraRegistration.SourceRegistered
+                ? "仮想カメラは登録済みです。Teams・Zoom のカメラ一覧で「LanCamera」を選びます。"
+                : "仮想カメラが未登録です。管理者として tools\\Register-VirtualCamera.ps1 を一度実行してください（インストーラーでは自動）。";
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or LanCamera.Runtime.Native.NativeMediaException)
+        {
+            return "仮想カメラの状態を確認できません: " + ex.Message;
+        }
+    }
+
+    private void Show(string text, bool ok)
+    {
+        _pairResult!.Text = text;
+        _pairResult.Foreground = (Brush)owner.FindResource(ok ? "Preview" : "Warn");
+    }
+
+    private void Refresh()
+    {
+        if (_window is { IsOpen: true } w)
+            _pinText!.Text = $"PIN {w.Pin}　残り {Math.Max(0, (int)(w.ExpiresAt - DateTimeOffset.UtcNow).TotalSeconds)} 秒";
+        else
+            _pinText!.Text = _window is null ? "" : _window.ClosedReason == "paired" ? "登録されました" : "受付を終了しました";
+
+        var peers = _node.Peers();
+        var sig = string.Join("|", peers.Select(p => p.DeviceId + p.Connected + p.Endpoint + p.LastError));
+        if (sig != _peerSig)
+        {
+            _peerSig = sig;
+            _peers!.Children.Clear();
+            if (peers.Count == 0) _peers.Children.Add(Line("まだありません", sub: true));
+            foreach (var p in peers)
+            {
+                var revoke = new Button { Content = "解除" };
+                var id = p.DeviceId;
+                revoke.Click += (_, _) => { _node.RevokePeer(id); _peerSig = ""; };
+                var state = p.Connected ? $"接続中 {p.Endpoint}{(p.RttMs is { } r ? $"　往復 {r:0.0}ms" : "")}" : $"未接続{(p.LastError is null ? "" : "（" + p.LastError + "）")}";
+                _peers.Children.Add(new DockPanel
+                {
+                    Margin = new Thickness(0, 2, 0, 2),
+                    Children = { revoke, new TextBlock { Text = $"{p.Name}　{state}", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) } },
+                });
+            }
+        }
+
+        var cams = _node.Sources.Sources;
+        var csig = string.Join("|", cams.Select(c => c.Key + c.Descriptor.ExplicitlyAllowed + c.Present + c.Status));
+        if (csig != _camSig)
+        {
+            _camSig = csig;
+            _cameras!.Children.Clear();
+            if (cams.Count == 0) _cameras.Children.Add(Line("カメラがありません", sub: true));
+            foreach (var c in cams)
+            {
+                var cb = new CheckBox { Content = $"{c.DisplayName}{(c.Present ? "" : "（取り外し）")}", IsChecked = c.Descriptor.ExplicitlyAllowed };
+                var key = c.Key;
+                cb.Click += (_, _) => { _node.SetCameraAllowed(key, cb.IsChecked == true); _camSig = ""; };
+                _cameras.Children.Add(cb);
+            }
+        }
+    }
+
+    private TextBlock Line(string text, bool sub = false) => new() { Text = text, TextWrapping = TextWrapping.Wrap, Foreground = sub ? Sub : (Brush)owner.FindResource("Text"), Margin = new Thickness(0, 2, 0, 2) };
+
+    private TextBlock Label(string text) => new() { Text = text, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 2, 0), Foreground = Sub };
+
+    private static string Group(string hex) => string.Join(" ", Enumerable.Range(0, Math.Min(hex.Length, 32) / 4).Select(i => hex.Substring(i * 4, 4))) + (hex.Length > 32 ? " …" : "");
+}

@@ -71,6 +71,7 @@ public sealed unsafe class VideoFrame : IDisposable
     public long Sequence => Info.Sequence;
     public uint Flags => Info.Flags;
     public bool IsDerived => (Info.Flags & (Lcm.FlagDecoded | Lcm.FlagComposited)) != 0;
+    public bool IsPlaceholder => (Info.Flags & Lcm.FlagPlaceholder) != 0;
 
     public void SetMeta(long capture100ns, long sequence, ulong origin, uint flags)
         => Lcm.Check(Lcm.lcm_frame_set_meta(Handle, capture100ns, sequence, origin, flags), "lcm_frame_set_meta");

@@ -1,0 +1,840 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Net;
+using LanCamera.Core;
+using LanCamera.Runtime.Media;
+using LanCamera.Runtime.Native;
+using LanCamera.Transport;
+
+namespace LanCamera.Runtime.Net;
+
+/// <summary>
+/// One logical LanCamera terminal (sender, receiver or both). Owns identity, trust, local inputs,
+/// publications, received inputs, the switcher and the compositor. The desktop app, the CLI and the
+/// local test lab all drive this class.
+/// </summary>
+public sealed partial class LanCameraNode : IAsyncDisposable
+{
+    private readonly object _gate = new();
+    private readonly CancellationTokenSource _cts = new();
+    private readonly ConcurrentDictionary<string, PeerSession> _sessions = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, PeerLink> _links = new(StringComparer.Ordinal);
+    private readonly Dictionary<(string Key, string Quality), StreamPublisher> _publishers = [];
+    private readonly EncoderPool _encoders = new();
+    private readonly Dictionary<(string Peer, string Key), Publication> _publications = [];
+    private readonly Dictionary<InputRef, RemoteInput> _remote = [];
+    private readonly Dictionary<string, IDisposable> _localLeases = [];
+    private readonly HashSet<InputRef> _wanted = [];
+    private readonly ConcurrentDictionary<string, IReadOnlyList<AdvertisedInput>> _peerInputs = new(StringComparer.Ordinal);
+    private ControlListener? _listener;
+    private MediaSocket? _media;
+    private Task? _housekeeping;
+
+    public LanCameraNode(string dataDirectory, NodeProfile profile, ISecretProtector? protector = null)
+    {
+        DataDirectory = dataDirectory;
+        Profile = profile.Validate();
+        Protector = protector ?? new DpapiSecretProtector("LanCamera.Node.v1");
+        Directory.CreateDirectory(dataDirectory);
+        ProfilePath = Path.Combine(dataDirectory, "profile.json");
+        Identity = DeviceIdentity.LoadOrCreate(Path.Combine(dataDirectory, "identity"), Profile.Name, Protector);
+        Trust = TrustStore.Load(Path.Combine(dataDirectory, "trust.dat"), Protector);
+        Trust.PeerRevoked += OnPeerRevoked;
+        Subscriptions = new SubscriptionRegistry(Identity.DeviceId);
+        Sources = new LocalSourceManager(Profile.TestProfile || Profile.TestSources.Count > 0, Profile.AllowedCameraKeys, OriginBase(Identity.DeviceId));
+        Scenes = new SceneStore(Path.Combine(dataDirectory, "scenes.json"));
+        Scenes.Load();
+        if (Profile.Role != NodeRole.Sender)
+        {
+            Switcher = new Switcher(Switcher.EmptyScene, Scenes, i => Composition?.IsReady(i) ?? false);
+            Composition = new CompositionEngine(Switcher, new CompositionOptions { OutputChannel = Profile.OutputChannel });
+            Switcher.StateChanged += _ => ReplanQuality();
+        }
+    }
+
+    public string DataDirectory { get; }
+    public string ProfilePath { get; }
+    public NodeProfile Profile { get; private set; }
+    public ISecretProtector Protector { get; }
+    public DeviceIdentity Identity { get; }
+    public TrustStore Trust { get; }
+    public SubscriptionRegistry Subscriptions { get; }
+    public LocalSourceManager Sources { get; }
+    public SceneStore Scenes { get; }
+    public Switcher? Switcher { get; }
+    public CompositionEngine? Composition { get; }
+    public IPEndPoint? ControlEndPoint => _listener?.LocalEndPoint;
+    public IPEndPoint? MediaEndPoint => _media?.LocalEndPoint;
+    public bool SendingStopped { get; private set; }
+
+    /// <summary>Raised when peers, inputs or publications change (UI refresh).</summary>
+    public event Action? Changed;
+
+    private static ulong OriginBase(string deviceId) => (ulong)Convert.ToUInt32(deviceId[..8], 16) << 32;
+
+    public async Task StartAsync()
+    {
+        MediaLibrary.EnsureInitialized();
+        RuntimeLog.Info($"node start name={Profile.Name} id={Identity.DeviceId[..8]} role={Profile.Role} test={Profile.TestProfile}");
+        if (Profile.PhysicalCamerasEnabled) Sources.RefreshCameras();
+        foreach (var t in Profile.TestSources)
+            Sources.AddTestSource(new TestSourceSpec(t.Index, t.Width, t.Height, t.Fps, (ushort)((Convert.ToUInt16(Identity.DeviceId[..4], 16) & 0xFF00) | t.Index), t.Label));
+        Sources.SourcesChanged += OnSourcesChanged;
+
+        _media = new MediaSocket(new IPEndPoint(Profile.BindAddress, Profile.MediaPort), Profile.TestProfile);
+        _listener = new ControlListener(Identity, Trust, new ControlListenerOptions
+        {
+            BindAddress = Profile.BindAddress,
+            Port = Profile.ControlPort,
+            LoopbackOnly = Profile.TestProfile,
+        });
+        _listener.Accepted += conn => { OnConnected(conn, initiatedBySelf: false); return Task.CompletedTask; };
+        _listener.Start();
+        RuntimeLog.Info($"listening control={_listener.LocalEndPoint} media={_media.LocalEndPoint}");
+
+        Composition?.Start();
+        StartVirtualCamera();
+        foreach (var s in Profile.Subscriptions)
+            if (InputRef.TryParse(s, out var r)) _wanted.Add(r);
+        foreach (var (id, ep) in LoadKnownEndpoints())
+            if (Trust.TryGet(id, out _)) EnsureLink(id).AddEndpoint(ep);
+        foreach (var p in Profile.ManualPeers) EnsureLink(p.DeviceId).AddEndpoint(p.Host, p.Port);
+        foreach (var peer in Trust.Peers) EnsureLink(peer.DeviceId);
+        ApplyWanted();
+        // Sending nodes keep a warm encoder for the two top ladder levels (first frame and quality switch
+        // do not wait ~1 s for the hardware encoder to be created).
+        if (Profile.Role != NodeRole.Receiver && Sources.Sources.Count > 0) _encoders.Warm([QualityProfile.P1080, QualityProfile.P720]);
+        StartDiscovery();
+        await StartBrokerAsync().ConfigureAwait(false);
+        _housekeeping = Task.Run(() => HousekeepingLoop(_cts.Token));
+    }
+
+    // ------------------------------------------------------------------ pairing / peers
+
+    public PairingWindow OpenPairing(TimeSpan lifetime) => _listener!.Pairing.Open(lifetime, PeerPermissions.ViewStreams | PeerPermissions.Ptz);
+
+    public void ClosePairing() => _listener?.Pairing.Close();
+
+    public async Task<TrustedPeer> PairWithAsync(string host, int port, string pin, CancellationToken ct)
+    {
+        var ep = Resolve(host, port);
+        var peer = await ControlConnector.PairAsync(ep, Identity, Trust, pin, PeerPermissions.ViewStreams | PeerPermissions.Ptz, ct).ConfigureAwait(false);
+        AddManualPeer(peer.DeviceId, host, port);
+        return peer;
+    }
+
+    public void AddManualPeer(string deviceId, string host, int port)
+    {
+        _ = Resolve(host, port); // validates loopback confinement in test profiles
+        lock (_gate)
+        {
+            var peers = Profile.ManualPeers.Where(p => p.DeviceId != deviceId).Append(new PeerEndpoint(deviceId, host, port)).ToList();
+            Profile = Profile with { ManualPeers = peers };
+            Profile.Save(ProfilePath);
+        }
+        EnsureLink(deviceId).AddEndpoint(host, port);
+        Changed?.Invoke();
+    }
+
+    public bool RevokePeer(string deviceId)
+    {
+        var removed = Trust.Remove(deviceId); // PeerRevoked closes the session
+        lock (_gate)
+        {
+            Profile = Profile with { ManualPeers = Profile.ManualPeers.Where(p => p.DeviceId != deviceId).ToList() };
+            Profile.Save(ProfilePath);
+        }
+        if (_links.TryRemove(deviceId, out var link)) link.Dispose();
+        if (_known.TryRemove(deviceId, out _))
+        {
+            try { AtomicFile.WriteAllText(KnownEndpointsPath, System.Text.Json.JsonSerializer.Serialize(_known.ToDictionary(k => k.Key, k => k.Value.ToString()))); }
+            catch (IOException ex) { RuntimeLog.Warn($"known endpoints not saved: {ex.Message}"); }
+        }
+        Changed?.Invoke();
+        return removed;
+    }
+
+    private IPEndPoint Resolve(string host, int port)
+    {
+        if (!IPAddress.TryParse(host, out var addr))
+        {
+            if (Profile.TestProfile) throw new InvalidOperationException("test profile: only literal loopback addresses");
+            addr = Dns.GetHostAddresses(host).First(a => a.AddressFamily is System.Net.Sockets.AddressFamily.InterNetwork or System.Net.Sockets.AddressFamily.InterNetworkV6);
+        }
+        if (Profile.TestProfile && !IPAddress.IsLoopback(addr)) throw new InvalidOperationException("test profile: loopback only");
+        return new IPEndPoint(addr, port);
+    }
+
+    public IReadOnlyList<PeerView> Peers()
+    {
+        var list = new List<PeerView>();
+        foreach (var t in Trust.Peers)
+        {
+            _sessions.TryGetValue(t.DeviceId, out var s);
+            _links.TryGetValue(t.DeviceId, out var link);
+            list.Add(new PeerView(t.DeviceId, t.DisplayName, s is not null && !s.Connection.IsClosed,
+                s?.Connection.RemoteEndPoint.ToString() ?? link?.EndpointsText ?? "", s?.PathKind.ToString() ?? "",
+                s?.Connection.LastRtt?.TotalMilliseconds, _peerInputs.GetValueOrDefault(t.DeviceId) ?? [], link?.LastError));
+        }
+        return list;
+    }
+
+    private PeerLink EnsureLink(string deviceId)
+    {
+        if (deviceId == Identity.DeviceId) throw new InvalidOperationException("self");
+        return _links.GetOrAdd(deviceId, id =>
+        {
+            var l = new PeerLink(this, id);
+            l.Start(_cts.Token);
+            return l;
+        });
+    }
+
+    private void OnPeerRevoked(TrustedPeer peer)
+    {
+        RuntimeLog.Info($"peer revoked {peer.DeviceId[..8]}");
+        if (_sessions.TryRemove(peer.DeviceId, out var s)) _ = s.Connection.DisposeAsync().AsTask();
+        EndPeer(peer.DeviceId, "revoked");
+    }
+
+    // ------------------------------------------------------------------ connections
+
+    internal void OnConnected(ControlConnection conn, bool initiatedBySelf)
+    {
+        var peerId = conn.RemoteDeviceId;
+        if (peerId == Identity.DeviceId)
+        {
+            _ = conn.DisposeAsync().AsTask();
+            return;
+        }
+        var session = new PeerSession(conn, initiatedBySelf);
+        // Duplicate connection tie-break: keep the one initiated by the lower device id (both sides agree).
+        var existing = _sessions.GetValueOrDefault(peerId);
+        if (existing is not null && !existing.Connection.IsClosed)
+        {
+            var existingInitiator = existing.InitiatedBySelf ? Identity.DeviceId : peerId;
+            var newInitiator = initiatedBySelf ? Identity.DeviceId : peerId;
+            var keepNew = string.CompareOrdinal(newInitiator, existingInitiator) < 0;
+            if (!keepNew)
+            {
+                _ = conn.DisposeAsync().AsTask();
+                return;
+            }
+            _sessions[peerId] = session;
+            _ = existing.Connection.DisposeAsync().AsTask();
+        }
+        else
+        {
+            _sessions[peerId] = session;
+        }
+        var local = conn.LocalEndPoint?.Address ?? IPAddress.Loopback;
+        session.PathKind = PathSelector.Classify(NetworkInventory.LinkTypeFor(local), LocalLinkType.Other);
+        conn.MessageReceived += (c, m) => _ = HandleMessageAsync(session, m);
+        conn.Closed += (c, reason) => OnDisconnected(session, reason);
+        RuntimeLog.Info($"connected {peerId[..8]} {(initiatedBySelf ? "out" : "in")} {conn.RemoteEndPoint}");
+        _ = SendHelloAsync(session);
+        Changed?.Invoke();
+    }
+
+    private void OnDisconnected(PeerSession session, string reason)
+    {
+        var peerId = session.Connection.RemoteDeviceId;
+        if (!_sessions.TryGetValue(peerId, out var current) || !ReferenceEquals(current, session)) return; // replaced by a newer session
+        _sessions.TryRemove(peerId, out _);
+        RuntimeLog.Info($"disconnected {peerId[..8]} reason={reason}");
+        EndPeer(peerId, reason);
+        if (_links.TryGetValue(peerId, out var link)) link.Wake();
+    }
+
+    private void EndPeer(string peerId, string reason)
+    {
+        // Publisher side: drop every subscription of this peer.
+        Subscriptions.RemoveSubscriber(peerId);
+        List<Publication> pubs;
+        lock (_gate)
+        {
+            pubs = _publications.Where(kv => kv.Key.Peer == peerId).Select(kv => kv.Value).ToList();
+            foreach (var p in pubs) _publications.Remove((p.PeerId, p.Key));
+        }
+        foreach (var p in pubs) StopPublication(p);
+        // Receiver side: inputs of this peer show "接続待ち" until reconnected (no frozen image).
+        List<RemoteInput> inputs;
+        lock (_gate) inputs = _remote.Values.Where(r => r.Input.DeviceId == peerId).ToList();
+        foreach (var r in inputs) r.Detach(reason);
+        _peerInputs.TryRemove(peerId, out _);
+        Changed?.Invoke();
+    }
+
+    private async Task SendHelloAsync(PeerSession s)
+    {
+        try
+        {
+            var hello = new HelloBody(1, Profile.Name, Profile.Role.ToString(), s.PathKind.ToString(), MediaEndPoint!.Port, AdvertisedInputs(), false, ControlEndPoint?.Port ?? 0);
+            await s.Connection.SendAsync(ControlMessage.Create(MessageTypes.Hello, hello), _cts.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException or TransportProtocolException)
+        {
+            RuntimeLog.Warn($"hello failed: {ex.Message}");
+        }
+    }
+
+    /// <summary>Only sources that pass the send policy are ever advertised. Received inputs never are.</summary>
+    private List<AdvertisedInput> AdvertisedInputs()
+    {
+        if (Profile.Role == NodeRole.Receiver || SendingStopped) return [];
+        return Sources.Sources
+            .Where(s => s.Present && SendPolicy.Evaluate(s.Descriptor, Sources.TestGeneratorsAllowed).Allowed)
+            .Select(s => new AdvertisedInput(s.Key, s.DisplayName, s.Descriptor.Origin.ToString(), s.Status.ToString(), 0, 0))
+            .ToList();
+    }
+
+    private void OnSourcesChanged()
+    {
+        // Policy re-check on enumeration: stop subscriptions of sources that became absent or unsendable.
+        foreach (var s in Sources.Sources)
+        {
+            var d = Sources.Sendable(s.Key);
+            if (d is null || !d.Allowed) EndInput(s.Key, d?.Reason ?? "absent");
+        }
+        _ = BroadcastInputsAsync();
+        Changed?.Invoke();
+    }
+
+    private async Task BroadcastInputsAsync()
+    {
+        var body = new InputsBody(AdvertisedInputs());
+        foreach (var s in _sessions.Values)
+        {
+            try { await s.Connection.SendAsync(ControlMessage.Create(MessageTypes.Inputs, body), _cts.Token).ConfigureAwait(false); }
+            catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException or TransportProtocolException) { }
+        }
+    }
+
+    private async Task HandleMessageAsync(PeerSession s, ControlMessage m)
+    {
+        try
+        {
+            switch (m.Type)
+            {
+                case MessageTypes.Hello:
+                    {
+                        var h = m.GetBody<HelloBody>();
+                        if (h is null) return;
+                        s.RemoteMediaPort = h.MediaPort;
+                        if (h.ControlPort is > 0 and <= 65535) LearnEndpoint(s.Connection.RemoteDeviceId, new IPEndPoint(s.Connection.RemoteEndPoint.Address, h.ControlPort));
+                        if (Enum.TryParse<PathKind>(h.Link, out _)) { }
+                        _peerInputs[s.Connection.RemoteDeviceId] = h.Inputs ?? [];
+                        Changed?.Invoke();
+                        ResubscribePeer(s.Connection.RemoteDeviceId);
+                        break;
+                    }
+                case MessageTypes.Inputs:
+                    {
+                        var b = m.GetBody<InputsBody>();
+                        _peerInputs[s.Connection.RemoteDeviceId] = b?.Inputs ?? [];
+                        Changed?.Invoke();
+                        ResubscribePeer(s.Connection.RemoteDeviceId);
+                        break;
+                    }
+                case MessageTypes.Subscribe:
+                    {
+                        var b = m.GetBody<SubscribeBody>();
+                        var result = b is null ? Fail("bad-request") : HandleSubscribe(s, b);
+                        await s.Connection.SendAsync(ControlMessage.Reply(m, MessageTypes.SubscribeResult, result), _cts.Token).ConfigureAwait(false);
+                        break;
+                    }
+                case MessageTypes.Unsubscribe:
+                    {
+                        var b = m.GetBody<UnsubscribeBody>();
+                        if (b is not null) HandleUnsubscribe(s.Connection.RemoteDeviceId, b.Key, b.Generation);
+                        break;
+                    }
+                case MessageTypes.SetQuality:
+                    {
+                        var b = m.GetBody<SetQualityBody>();
+                        var ok = b is not null && HandleSetQuality(s.Connection.RemoteDeviceId, b);
+                        await s.Connection.SendAsync(ControlMessage.Reply(m, MessageTypes.SetQualityResult, new SetQualityResultBody(ok, ok ? "ok" : "rejected")), _cts.Token).ConfigureAwait(false);
+                        break;
+                    }
+                case MessageTypes.SubscriptionEnded:
+                    {
+                        var b = m.GetBody<SubscriptionEndedBody>();
+                        if (b is null) return;
+                        RemoteInput? r;
+                        lock (_gate) _remote.TryGetValue(new InputRef(s.Connection.RemoteDeviceId, b.Key), out r);
+                        if (r is not null && r.Generation == b.Generation) r.Detach(b.Reason);
+                        break;
+                    }
+                case MessageTypes.Ptz:
+                    await s.Connection.SendAsync(ControlMessage.Reply(m, MessageTypes.PtzResult, new PtzResultBody(false, "ptz-not-supported")), _cts.Token).ConfigureAwait(false);
+                    break;
+                default:
+                    // Unknown types are ignored; state notifications are never executed as commands.
+                    break;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException or TransportProtocolException or System.Text.Json.JsonException)
+        {
+            RuntimeLog.Warn($"message {m.Type} failed: {ex.Message}");
+        }
+
+        static SubscribeResultBody Fail(string reason) => new(false, reason, 0, 0, null, null, 0, 0, 0);
+    }
+
+    // ------------------------------------------------------------------ publisher side
+
+    private SubscribeResultBody HandleSubscribe(PeerSession s, SubscribeBody b)
+    {
+        var peerId = s.Connection.RemoteDeviceId;
+        static SubscribeResultBody Fail(string reason) => new(false, reason, 0, 0, null, null, 0, 0, 0);
+        if (Profile.Role == NodeRole.Receiver) return Fail("not-a-sender");
+        if (SendingStopped) return Fail("sending-stopped");
+        if (!QualityNames.IsKnown(b.Quality)) return Fail("unknown-quality");
+        if (b.ReceiverMediaPort is <= 0 or > 65535) return Fail("bad-port");
+        var permitted = Trust.TryGet(peerId, out var tp) && tp!.Permissions.HasFlag(PeerPermissions.ViewStreams);
+        var res = Subscriptions.Subscribe(peerId, b.Key, b.Quality, Sources.Sendable, permitted, DateTimeOffset.UtcNow);
+        if (!res.Ok)
+        {
+            RuntimeLog.Info($"subscribe rejected peer={peerId[..8]} key={b.Key} reason={res.Reason}");
+            return Fail(res.Reason);
+        }
+        var sub = res.Subscription!;
+        var source = Sources.Find(b.Key)!;
+        var key = MediaKey.Generate((int)(sub.Generation & 0x7FFFFFFF));
+        var receiverEp = new IPEndPoint(s.Connection.RemoteEndPoint.Address, b.ReceiverMediaPort);
+        var sender = new MediaSender(_media!, receiverEp, key, new MediaSenderOptions());
+        var pub = new Publication(peerId, b.Key, sub.Generation, sender, QualityProfile.ByName(b.Quality));
+        Publication? old;
+        lock (_gate)
+        {
+            _publications.TryGetValue((peerId, b.Key), out old);
+            _publications[(peerId, b.Key)] = pub;
+        }
+        if (old is not null) StopPublication(old);
+        pub.Switched += (p, released) => ReleasePublisher(released, p.SinkId);
+        AttachToPublisher(pub, source);
+        sender.KeyframeRequested += () => { pub.Publisher?.RequestKeyframe(); pub.Pending?.RequestKeyframe(); };
+        sender.ReportReceived += r => OnReceiverReport(pub, r);
+        RuntimeLog.Info($"subscribe ok peer={peerId[..8]} key={b.Key} q={b.Quality} gen={sub.Generation}");
+        Changed?.Invoke();
+        return new SubscribeResultBody(true, "ok", sub.Generation, key.Ssrc, key.Key16, key.Salt12, _media!.LocalEndPoint.Port, pub.Quality.Width, pub.Quality.Height);
+    }
+
+    private StreamPublisher GetPublisher(string key, QualityProfile q, LocalSource source)
+    {
+        lock (_gate)
+        {
+            var k = (key, q.Name);
+            if (!_publishers.TryGetValue(k, out var publisher))
+            {
+                publisher = new StreamPublisher(source, q, () => Sources.Sendable(key) ?? SendDecision.Deny("absent"), _encoders);
+                _publishers[k] = publisher;
+            }
+            return publisher;
+        }
+    }
+
+    private void AttachToPublisher(Publication pub, LocalSource source)
+    {
+        var publisher = GetPublisher(pub.Key, pub.Quality, source);
+        lock (_gate) pub.Publisher = publisher;
+        publisher.AddSink(pub.SinkFor(publisher));
+    }
+
+    private void ReleasePublisher(StreamPublisher p, string sinkId)
+    {
+        StreamPublisher? toDispose = null;
+        lock (_gate)
+        {
+            p.RemoveSink(sinkId);
+            if (p.SinkCount == 0 && _publishers.TryGetValue((p.SourceKey, p.Quality.Name), out var cur) && ReferenceEquals(cur, p))
+            {
+                _publishers.Remove((p.SourceKey, p.Quality.Name));
+                toDispose = p;
+            }
+        }
+        toDispose?.Dispose();
+    }
+
+    private void DetachFromPublisher(Publication pub)
+    {
+        StreamPublisher? a, b;
+        lock (_gate)
+        {
+            a = pub.Publisher;
+            b = pub.Pending;
+            pub.Publisher = null;
+            pub.Pending = null;
+        }
+        if (a is not null) ReleasePublisher(a, pub.SinkId);
+        if (b is not null) ReleasePublisher(b, pub.SinkId);
+    }
+
+    private bool HandleSetQuality(string peerId, SetQualityBody b)
+    {
+        if (!QualityNames.IsKnown(b.Quality)) return false;
+        Publication? pub;
+        lock (_gate) _publications.TryGetValue((peerId, b.Key), out pub);
+        if (pub is null || pub.Generation != b.Generation || !Subscriptions.IsCurrent(peerId, b.Key, b.Generation)) return false;
+        var q = QualityProfile.ByName(b.Quality);
+        if (q == pub.Quality) return true;
+        var source = Sources.Find(b.Key);
+        if (source is null) return false;
+        var next = GetPublisher(pub.Key, q, source);
+        StreamPublisher? stalePending;
+        lock (_gate)
+        {
+            stalePending = pub.Pending;
+            pub.Quality = q;
+            if (ReferenceEquals(next, pub.Publisher))
+            {
+                pub.Pending = null; // switched back before the pending one took over
+            }
+            else
+            {
+                pub.Pending = next;
+            }
+        }
+        if (stalePending is not null && !ReferenceEquals(stalePending, next)) ReleasePublisher(stalePending, pub.SinkId);
+        if (!ReferenceEquals(next, pub.Publisher)) next.AddSink(pub.SinkFor(next)); // AddSink requests an IDR
+        return true;
+    }
+
+    private void HandleUnsubscribe(string peerId, string key, long generation)
+    {
+        if (!Subscriptions.Unsubscribe(peerId, key, generation)) return;
+        Publication? pub;
+        lock (_gate)
+        {
+            if (_publications.TryGetValue((peerId, key), out pub) && pub.Generation == generation) _publications.Remove((peerId, key));
+            else pub = null;
+        }
+        if (pub is not null) StopPublication(pub);
+        Changed?.Invoke();
+    }
+
+    private void EndInput(string key, string reason)
+    {
+        Subscriptions.RemoveInput(key);
+        List<Publication> pubs;
+        lock (_gate)
+        {
+            pubs = _publications.Values.Where(p => p.Key == key).ToList();
+            foreach (var p in pubs) _publications.Remove((p.PeerId, p.Key));
+        }
+        foreach (var p in pubs)
+        {
+            StopPublication(p);
+            if (_sessions.TryGetValue(p.PeerId, out var s))
+                _ = s.Connection.SendAsync(ControlMessage.Create(MessageTypes.SubscriptionEnded, new SubscriptionEndedBody(key, p.Generation, reason)), _cts.Token);
+        }
+    }
+
+    private void StopPublication(Publication p)
+    {
+        DetachFromPublisher(p);
+        p.Sender.Dispose();
+    }
+
+    private void OnReceiverReport(Publication pub, ReceiverReport report)
+    {
+        pub.LastReport = report;
+        var publisher = pub.Publisher;
+        if (publisher is null) return;
+        pub.TargetKbps = BitrateController.Next(pub.TargetKbps ?? pub.Quality.BitrateKbps, report, pub.Quality.BitrateKbps);
+        int min;
+        lock (_gate) min = _publications.Values.Where(p => ReferenceEquals(p.Publisher, publisher)).Min(p => p.TargetKbps ?? p.Quality.BitrateKbps);
+        publisher.SetBitrate(min);
+    }
+
+    /// <summary>Immediate stop of all sending (tray / UI). Takes priority over reconnection.</summary>
+    public void StopAllSending()
+    {
+        SendingStopped = true;
+        foreach (var s in Sources.Sources) EndInput(s.Key, "sending-stopped");
+        _ = BroadcastInputsAsync();
+        RuntimeLog.Info("all sending stopped by user");
+        Changed?.Invoke();
+    }
+
+    public void ResumeSending()
+    {
+        SendingStopped = false;
+        _ = BroadcastInputsAsync();
+        Changed?.Invoke();
+    }
+
+    public void SetCameraAllowed(string key, bool allowed)
+    {
+        Sources.SetAllowed(key, allowed);
+        lock (_gate)
+        {
+            Profile = Profile with { AllowedCameraKeys = [.. Sources.AllowedKeys] };
+            Profile.Save(ProfilePath);
+        }
+    }
+
+    public IReadOnlyList<PublicationView> Publications()
+    {
+        lock (_gate)
+        {
+            return _publishers.Values.Select(p =>
+            {
+                var e = p.EncodeTimes;
+                return new PublicationView(p.SourceKey, p.Quality.Name, p.SinkCount, p.FramesEncoded, p.FramesDropped, p.FramesRefused,
+                    p.Codec is { } c ? $"{c.Name}{(c.IsHardware ? " (HW)" : "")}" : null, e.P50, p.LastError);
+            }).ToList();
+        }
+    }
+
+    // ------------------------------------------------------------------ receiver side
+
+    /// <summary>Sets the inputs (local or remote) this receiver uses. Remote ones are subscribed; local ones captured.</summary>
+    public void SetWanted(IEnumerable<InputRef> inputs)
+    {
+        lock (_gate)
+        {
+            _wanted.Clear();
+            foreach (var i in inputs) if (i.DeviceId != Identity.DeviceId || Sources.Find(i.CameraKey) is not null) _wanted.Add(i);
+            Profile = Profile with { Subscriptions = _wanted.Select(w => w.ToString()).ToList() };
+            Profile.Save(ProfilePath);
+        }
+        ApplyWanted();
+    }
+
+    public IReadOnlyCollection<InputRef> Wanted
+    {
+        get { lock (_gate) return [.. _wanted]; }
+    }
+
+    public InputRef LocalInput(string key) => new(Identity.DeviceId, key);
+
+    private void ApplyWanted()
+    {
+        if (Composition is null) return;
+        HashSet<InputRef> wanted;
+        lock (_gate) wanted = [.. _wanted];
+        // Local inputs: one capture shared with sending (提案3).
+        foreach (var w in wanted.Where(w => w.DeviceId == Identity.DeviceId))
+        {
+            var src = Sources.Find(w.CameraKey);
+            if (src is null) continue;
+            lock (_gate)
+            {
+                if (_localLeases.ContainsKey(w.CameraKey)) continue;
+                try { _localLeases[w.CameraKey] = src.Acquire(); }
+                catch (NativeMediaException ex) { RuntimeLog.Error($"local input {w.CameraKey}", ex); continue; }
+            }
+            Composition.RegisterFeed(w, src);
+        }
+        foreach (var key in _localLeases.Keys.ToList())
+        {
+            var r = LocalInput(key);
+            if (wanted.Contains(r)) continue;
+            lock (_gate)
+            {
+                if (_localLeases.Remove(key, out var lease)) lease.Dispose();
+            }
+            Composition.UnregisterFeed(r);
+        }
+        // Remote inputs.
+        foreach (var w in wanted.Where(w => w.DeviceId != Identity.DeviceId))
+        {
+            RemoteInput r;
+            lock (_gate)
+            {
+                if (!_remote.TryGetValue(w, out r!))
+                {
+                    r = new RemoteInput(this, w);
+                    _remote[w] = r;
+                }
+            }
+            Composition.RegisterFeed(w, r.Feed);
+            if (!Trust.TryGet(w.DeviceId, out _)) continue;
+            EnsureLink(w.DeviceId);
+            _ = r.EnsureSubscribedAsync();
+        }
+        List<RemoteInput> drop;
+        lock (_gate)
+        {
+            drop = _remote.Values.Where(r => !wanted.Contains(r.Input)).ToList();
+            foreach (var d in drop) _remote.Remove(d.Input);
+        }
+        foreach (var d in drop)
+        {
+            Composition.UnregisterFeed(d.Input);
+            _ = d.CloseAsync();
+        }
+        ReplanQuality();
+        Changed?.Invoke();
+    }
+
+    private void ResubscribePeer(string peerId)
+    {
+        List<RemoteInput> list;
+        lock (_gate) list = _remote.Values.Where(r => r.Input.DeviceId == peerId).ToList();
+        foreach (var r in list) _ = r.EnsureSubscribedAsync();
+    }
+
+    private void ReplanQuality()
+    {
+        if (Switcher is null) return;
+        var snap = Switcher.Snapshot();
+        var requests = new List<QualityRequest>();
+        List<RemoteInput> remote;
+        lock (_gate) remote = [.. _remote.Values];
+        var program = snap.Program.Inputs.Concat(snap.TransitionTarget?.Inputs ?? []).ToHashSet();
+        var preview = snap.Preview.Inputs.ToHashSet();
+        foreach (var r in remote)
+            requests.Add(new QualityRequest(r.Input, program.Contains(r.Input) ? InputUse.Program : preview.Contains(r.Input) ? InputUse.Preview : InputUse.Thumbnail));
+        var max = QualityProfile.ByName(Profile.DefaultQuality);
+        var plan = QualityPlanner.Plan(requests, Profile.ReceiveBudgetKbps, max);
+        foreach (var r in remote)
+            if (plan.TryGetValue(r.Input, out var q)) r.SetDesiredQuality(q);
+    }
+
+    public IReadOnlyList<RemoteInputView> RemoteInputs()
+    {
+        List<RemoteInput> list;
+        lock (_gate) list = [.. _remote.Values];
+        return list.Select(r => r.View()).ToList();
+    }
+
+    internal PeerSession? Session(string deviceId) => _sessions.TryGetValue(deviceId, out var s) && !s.Connection.IsClosed ? s : null;
+    internal MediaSocket MediaSocket => _media!;
+    internal CancellationToken Stopping => _cts.Token;
+    internal string NameOf(InputRef i) => _peerInputs.GetValueOrDefault(i.DeviceId)?.FirstOrDefault(a => a.Key == i.CameraKey)?.Name ?? i.CameraKey;
+    internal bool PeerAdvertises(InputRef i) => _peerInputs.GetValueOrDefault(i.DeviceId)?.Any(a => a.Key == i.CameraKey) ?? false;
+
+    private async Task HousekeepingLoop(CancellationToken ct)
+    {
+        var lastEnum = Stopwatch.GetTimestamp();
+        while (!ct.IsCancellationRequested)
+        {
+            try { await Task.Delay(1000, ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) { break; }
+            // Camera hot-plug is also detected natively; periodic re-enumeration catches new devices.
+            if (Profile.PhysicalCamerasEnabled && Stopwatch.GetElapsedTime(lastEnum) > TimeSpan.FromSeconds(5))
+            {
+                lastEnum = Stopwatch.GetTimestamp();
+                try { Sources.RefreshCameras(); } catch (NativeMediaException ex) { RuntimeLog.Error("enumerate", ex); }
+            }
+            List<RemoteInput> remote;
+            lock (_gate) remote = [.. _remote.Values];
+            foreach (var r in remote) r.Watchdog();
+            BrokerTick();
+        }
+    }
+
+    private readonly ConcurrentDictionary<string, IPEndPoint> _known = new();
+
+    private string KnownEndpointsPath => Path.Combine(DataDirectory, "known-endpoints.json");
+
+    /// <summary>
+    /// Remembers where a trusted peer's control listener was reachable (its own announced port on the address it
+    /// connected from) so either side can re-establish the connection after a restart. Only for trusted peers;
+    /// test profiles keep loopback only.
+    /// </summary>
+    private void LearnEndpoint(string deviceId, IPEndPoint ep)
+    {
+        if (!Trust.TryGet(deviceId, out _)) return;
+        if (Profile.TestProfile && !IPAddress.IsLoopback(ep.Address)) return;
+        EnsureLink(deviceId).AddEndpoint(ep);
+        if (_known.TryGetValue(deviceId, out var cur) && cur.Equals(ep)) return;
+        _known[deviceId] = ep;
+        try
+        {
+            AtomicFile.WriteAllText(KnownEndpointsPath, System.Text.Json.JsonSerializer.Serialize(_known.ToDictionary(k => k.Key, k => k.Value.ToString())));
+        }
+        catch (IOException ex)
+        {
+            RuntimeLog.Warn($"known endpoints not saved: {ex.Message}");
+        }
+    }
+
+    private List<(string Id, IPEndPoint Ep)> LoadKnownEndpoints()
+    {
+        try
+        {
+            if (!File.Exists(KnownEndpointsPath)) return [];
+            var d = System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, string>>(File.ReadAllText(KnownEndpointsPath)) ?? [];
+            var list = new List<(string, IPEndPoint)>();
+            foreach (var (id, text) in d)
+                if (IPEndPoint.TryParse(text, out var ep) && ep.Port > 0 && (!Profile.TestProfile || IPAddress.IsLoopback(ep.Address)))
+                {
+                    _known[id] = ep;
+                    list.Add((id, ep));
+                }
+            return list;
+        }
+        catch (Exception ex) when (ex is IOException or System.Text.Json.JsonException)
+        {
+            return [];
+        }
+    }
+
+    private VirtualCameraRegistration? _vcam;
+
+    /// <summary>Null when not registered (COM server missing) or not applicable.</summary>
+    public string? VirtualCameraStatus { get; private set; }
+
+    /// <summary>
+    /// Creates the session-lifetime Frame Server camera "LanCamera" when this node writes the real output
+    /// channel and the COM source is registered machine-wide. Test profiles never register a camera.
+    /// </summary>
+    private void StartVirtualCamera()
+    {
+        if (Profile.TestProfile || !Profile.RegisterVirtualCamera || Profile.OutputChannel != "LanCamera") return;
+        try
+        {
+            if (!VirtualCameraRegistration.SourceRegistered)
+            {
+                VirtualCameraStatus = "not-registered";
+                return;
+            }
+            _vcam = VirtualCameraRegistration.Create("LanCamera", systemLifetime: false);
+            VirtualCameraStatus = "active";
+        }
+        catch (NativeMediaException ex)
+        {
+            VirtualCameraStatus = "error";
+            RuntimeLog.Warn($"virtual camera: {ex.Message}");
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        _cts.Cancel();
+        _vcam?.Dispose();
+        if (_housekeeping is not null) { try { await _housekeeping.ConfigureAwait(false); } catch (OperationCanceledException) { } }
+        StopDiscovery();
+        await StopBrokerAsync().ConfigureAwait(false);
+        foreach (var l in _links.Values) l.Dispose();
+        _links.Clear();
+        List<RemoteInput> remote;
+        lock (_gate) remote = [.. _remote.Values];
+        foreach (var r in remote) await r.CloseAsync().ConfigureAwait(false);
+        foreach (var s in _sessions.Values) await s.Connection.DisposeAsync().ConfigureAwait(false);
+        _sessions.Clear();
+        List<Publication> pubs;
+        lock (_gate)
+        {
+            pubs = [.. _publications.Values];
+            _publications.Clear();
+        }
+        foreach (var p in pubs) StopPublication(p);
+        Composition?.Dispose();
+        lock (_gate)
+        {
+            foreach (var l in _localLeases.Values) l.Dispose();
+            _localLeases.Clear();
+        }
+        if (_listener is not null) await _listener.DisposeAsync().ConfigureAwait(false);
+        _media?.Dispose();
+        _encoders.Dispose();
+        Sources.Dispose();
+        Identity.Dispose();
+        _cts.Dispose();
+        RuntimeLog.Info("node stopped");
+    }
+}

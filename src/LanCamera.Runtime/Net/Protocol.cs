@@ -1,0 +1,55 @@
+using LanCamera.Core;
+
+namespace LanCamera.Runtime.Net;
+
+/// <summary>Application messages carried on the authenticated control channel (types are stable wire names).</summary>
+public static class MessageTypes
+{
+    public const string Hello = "cam.hello";
+    public const string Inputs = "cam.inputs";
+    public const string Subscribe = "cam.subscribe";
+    public const string SubscribeResult = "cam.subscribe.result";
+    public const string Unsubscribe = "cam.unsubscribe";
+    public const string SetQuality = "cam.quality";
+    public const string SetQualityResult = "cam.quality.result";
+    public const string SubscriptionEnded = "cam.subscription.ended";
+    public const string Ptz = "cam.ptz";
+    public const string PtzResult = "cam.ptz.result";
+}
+
+public sealed record AdvertisedInput(string Key, string Name, string Kind, string Status, int Width, int Height);
+
+public sealed record HelloBody(int Version, string Name, string Role, string Link, int MediaPort, IReadOnlyList<AdvertisedInput> Inputs, bool PtzSupported, int ControlPort = 0);
+
+public sealed record InputsBody(IReadOnlyList<AdvertisedInput> Inputs);
+
+public sealed record SubscribeBody(string Key, string Quality, int ReceiverMediaPort);
+
+/// <summary>Key material is sent only on the authenticated TLS control channel and never logged.</summary>
+public sealed record SubscribeResultBody(bool Ok, string Reason, long Generation, uint Ssrc, byte[]? Key, byte[]? Salt, int SenderMediaPort, int Width, int Height);
+
+public sealed record UnsubscribeBody(string Key, long Generation);
+
+public sealed record SetQualityBody(string Key, long Generation, string Quality);
+
+public sealed record SetQualityResultBody(bool Ok, string Reason);
+
+public sealed record SubscriptionEndedBody(string Key, long Generation, string Reason);
+
+public sealed record PtzBody(string Key, string Axis, int Value);
+
+public sealed record PtzResultBody(bool Ok, string Reason);
+
+/// <summary>Snapshot of a connected or known peer for UIs.</summary>
+public sealed record PeerView(string DeviceId, string Name, bool Connected, string Endpoint, string PathKind, double? RttMs, IReadOnlyList<AdvertisedInput> Inputs, string? LastError);
+
+/// <summary>Snapshot of a remote input subscription on the receiver.</summary>
+public sealed record RemoteInputView(InputRef Input, string Name, string Quality, bool Receiving, long Frames, long Lost, long Recovered, long Dropped, double CaptureToDecodeP50, double CaptureToDecodeP95, string State);
+
+/// <summary>Snapshot of a local publication on the sender.</summary>
+public sealed record PublicationView(string Key, string Quality, int Subscribers, long Encoded, long Dropped, long Refused, string? Codec, double EncodeP50, string? LastError);
+
+public static class QualityNames
+{
+    public static bool IsKnown(string q) => QualityProfile.Ladder.Any(l => l.Name == q);
+}

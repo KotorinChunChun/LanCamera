@@ -80,10 +80,10 @@ public static class Layouts
                 if (inputs.Count > 0) list.Add(L(inputs[0], RectF.Full));
                 break;
             case LayoutKind.SplitLeftRight:
-                for (var i = 0; i < Math.Min(2, inputs.Count); i++) list.Add(L(inputs[i], new RectF(i * 0.5f, 0, 0.5f, 1)));
+                for (var i = 0; i < Math.Min(2, inputs.Count); i++) list.Add(L(inputs[i], new RectF(i * 0.5f, 0.25f, 0.5f, 0.5f)));
                 break;
             case LayoutKind.SplitTopBottom:
-                for (var i = 0; i < Math.Min(2, inputs.Count); i++) list.Add(L(inputs[i], new RectF(0, i * 0.5f, 1, 0.5f)));
+                for (var i = 0; i < Math.Min(2, inputs.Count); i++) list.Add(L(inputs[i], new RectF(0.25f, i * 0.5f, 0.5f, 0.5f)));
                 break;
             case LayoutKind.Grid2x2:
                 for (var i = 0; i < Math.Min(4, inputs.Count); i++) list.Add(L(inputs[i], new RectF(i % 2 * 0.5f, i / 2 * 0.5f, 0.5f, 0.5f)));
@@ -96,8 +96,8 @@ public static class Layouts
                 if (inputs.Count > 1) list.Add(L(inputs[1], new RectF(0.7f, 0.68f, 0.27f, 0.27f), border: true));
                 break;
             case LayoutKind.MainPlusSub:
-                if (inputs.Count > 0) list.Add(L(inputs[0], new RectF(0, 0, 0.75f, 1)));
-                for (var i = 1; i < Math.Min(4, inputs.Count); i++) list.Add(L(inputs[i], new RectF(0.75f, (i - 1) / 3f, 0.25f, 1 / 3f)));
+                if (inputs.Count > 0) list.Add(L(inputs[0], new RectF(0, 0.125f, 0.75f, 0.75f)));
+                for (var i = 1; i < Math.Min(4, inputs.Count); i++) list.Add(L(inputs[i], new RectF(0.75f, 0.125f + (i - 1) * 0.25f, 0.25f, 0.25f)));
                 break;
             case LayoutKind.Free:
                 if (keepAdjustFrom is not null) list.AddRange(keepAdjustFrom.Take(MaxLayers));

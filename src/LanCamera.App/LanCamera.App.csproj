@@ -7,6 +7,10 @@
     <AssemblyName>LanCamera</AssemblyName>
   </PropertyGroup>
   <ItemGroup>
+    <Using Remove="System.Windows.Forms" />
+    <Using Remove="System.Drawing" />
+  </ItemGroup>
+  <ItemGroup>
     <ProjectReference Include="..\LanCamera.Runtime\LanCamera.Runtime.csproj" />
   </ItemGroup>
 </Project>

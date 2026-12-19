@@ -36,8 +36,11 @@ public sealed class StreamPublisher : IDisposable
     private int _bitrateKbps;
     private long _lastKeyframeRequest;
 
-    public StreamPublisher(LocalSource source, QualityProfile quality, Func<SendDecision> policyCheck)
+    private readonly EncoderPool? _pool;
+
+    public StreamPublisher(LocalSource source, QualityProfile quality, Func<SendDecision> policyCheck, EncoderPool? pool = null)
     {
+        _pool = pool;
         _source = source;
         Quality = quality;
         _bitrateKbps = quality.BitrateKbps;
@@ -113,6 +116,9 @@ public sealed class StreamPublisher : IDisposable
     private void Run()
     {
         var ct = _cts.Token;
+        // Create (or take a warm) encoder right away, in parallel with the source starting up.
+        try { EnsureEncoder(Quality.Width, Quality.Height); }
+        catch (NativeMediaException ex) { LastError = ex.Message; }
         while (!ct.IsCancellationRequested)
         {
             _wake.WaitOne(200);
@@ -168,14 +174,7 @@ public sealed class StreamPublisher : IDisposable
         }
         try
         {
-            if (_encoder is null || _encoder.Width != w || _encoder.Height != h)
-            {
-                _encoder?.Dispose();
-                _encoder = new H264Encoder(w, h, Quality.Fps, Volatile.Read(ref _bitrateKbps), Quality.Fps * 2);
-                _encoder.PacketReady += Distribute;
-                _keyframeRequested = true;
-                RuntimeLog.Info($"encoder {_source.Key} {Quality.Name}: {_encoder.Description.Name} hw={_encoder.Description.IsHardware}");
-            }
+            EnsureEncoder(w, h);
             var key = _keyframeRequested;
             _keyframeRequested = false;
             if (!_encoder.Encode(toEncode, key))
@@ -190,6 +189,19 @@ public sealed class StreamPublisher : IDisposable
             scaled?.Dispose();
         }
         _encodeMs.Add(sw.Elapsed.TotalMilliseconds);
+    }
+
+    [System.Diagnostics.CodeAnalysis.MemberNotNull(nameof(_encoder))]
+    private void EnsureEncoder(int w, int h)
+    {
+        if (_encoder is not null && _encoder.Width == w && _encoder.Height == h) return;
+        _encoder?.Dispose();
+        var sw = Stopwatch.StartNew();
+        var kbps = Volatile.Read(ref _bitrateKbps);
+        _encoder = _pool?.Take(w, h, Quality.Fps, kbps) ?? new H264Encoder(w, h, Quality.Fps, kbps, Quality.Fps * 2);
+        _encoder.PacketReady += Distribute;
+        _keyframeRequested = true;
+        RuntimeLog.Info($"encoder {_source.Key} {Quality.Name}: {_encoder.Description.Name} hw={_encoder.Description.IsHardware} ready in {sw.Elapsed.TotalMilliseconds:0} ms");
     }
 
     private void Distribute(EncodedPacket packet)
@@ -223,19 +235,34 @@ public sealed class StreamPublisher : IDisposable
     }
 }
 
-/// <summary>Decodes one received stream into a frame feed (frames carry the DECODED flag and are never sendable).</summary>
+/// <summary>
+/// Decodes one received stream into a frame feed (frames carry the DECODED flag and are never sendable).
+/// Access units are handed from the socket thread to a dedicated decode thread so that decoding never
+/// stalls packet reception (a stalled receive thread overflows the socket buffer and causes loss).
+/// The hand-off queue is bounded; on overflow it is flushed and an IDR is requested, which bounds latency.
+/// </summary>
 public sealed class RemoteInputFeed : IFrameFeed, IDisposable
 {
+    private const int MaxQueued = 6;
     private readonly LatestFrameSlot _latest = new();
     private readonly object _gate = new();
     private readonly RollingStats _latencyMs = new();
-    private H264Decoder? _decoder;
+    private readonly Queue<(byte[] Data, long Capture, long Sequence, long Epoch)> _queue = new();
+    private readonly SemaphoreSlim _signal = new(0);
+    private readonly Thread _thread;
+    private H264Decoder? _decoder; // owned by the decode thread
+    private long _decoderEpoch = -1;
     private readonly ulong _origin;
+    private long _epoch;
+    private volatile bool _disposed;
+    private bool _waitKeyframe;
 
     public RemoteInputFeed(InputRef input, ulong origin)
     {
         Input = input;
         _origin = origin;
+        _thread = new Thread(DecodeLoop) { IsBackground = true, Name = "decode " + input.CameraKey, Priority = ThreadPriority.AboveNormal };
+        _thread.Start();
     }
 
     public InputRef Input { get; }
@@ -243,32 +270,83 @@ public sealed class RemoteInputFeed : IFrameFeed, IDisposable
     public long LastFrameTimestamp => _latest.LastFrameTimestamp;
     public long FrameCount => _latest.FrameCount;
     public long DecodeFailures { get; private set; }
+    public long QueueOverflows { get; private set; }
     public CodecDescription? Codec => _decoder?.Description;
     public (double P50, double P95, double Max, int Count) CaptureToDecodeMs => _latencyMs.Summary();
 
-    /// <summary>Raised when the decoder needs an IDR (start, error, loss).</summary>
+    /// <summary>Raised when the decoder needs an IDR (start, error, loss, overflow).</summary>
     public event Action? KeyframeNeeded;
 
     public VideoFrame? AcquireLatest() => _latest.Acquire();
 
-    public void Push(ReadOnlySpan<byte> accessUnit, long capture100ns, long sequence)
+    /// <summary>Called on the socket thread: copies and enqueues only.</summary>
+    public void Push(ReadOnlySpan<byte> accessUnit, long capture100ns, long sequence, bool keyframe = false)
     {
+        var overflow = false;
         lock (_gate)
         {
-            if (_decoder is null)
+            if (_disposed) return;
+            if (_waitKeyframe && !keyframe) return;
+            if (keyframe) _waitKeyframe = false;
+            if (_queue.Count >= MaxQueued)
             {
-                _decoder = new H264Decoder(_origin);
-                _decoder.FrameDecoded += f =>
+                _queue.Clear();
+                QueueOverflows++;
+                overflow = true;
+                if (!keyframe)
                 {
-                    _latest.Publish(f);
-                    _latencyMs.Add((MediaLibrary.Now100ns() - f.Capture100ns) / 10_000.0);
-                };
+                    _waitKeyframe = true;
+                    return;
+                }
             }
-            if (!_decoder.Decode(accessUnit, capture100ns, sequence) || _decoder.NeedsKeyframe)
+            _queue.Enqueue((accessUnit.ToArray(), capture100ns, sequence, _epoch));
+        }
+        _signal.Release();
+        if (overflow) KeyframeNeeded?.Invoke();
+    }
+
+    private void DecodeLoop()
+    {
+        try
+        {
+            while (true)
             {
-                DecodeFailures++;
-                KeyframeNeeded?.Invoke();
+                _signal.Wait();
+                (byte[] Data, long Capture, long Sequence, long Epoch) item;
+                long epoch;
+                lock (_gate)
+                {
+                    if (_disposed) return;
+                    epoch = _epoch;
+                    if (!_queue.TryDequeue(out item)) item = default;
+                }
+                if (_decoder is not null && _decoderEpoch != epoch)
+                {
+                    _decoder.Dispose();
+                    _decoder = null;
+                }
+                if (item.Data is null || item.Epoch != epoch) continue;
+                if (_decoder is null)
+                {
+                    _decoder = new H264Decoder(_origin);
+                    _decoder.FrameDecoded += f =>
+                    {
+                        _latest.Publish(f);
+                        _latencyMs.Add((MediaLibrary.Now100ns() - f.Capture100ns) / 10_000.0);
+                    };
+                    _decoderEpoch = epoch;
+                }
+                if (!_decoder.Decode(item.Data, item.Capture, item.Sequence) || _decoder.NeedsKeyframe)
+                {
+                    DecodeFailures++;
+                    KeyframeNeeded?.Invoke();
+                }
             }
+        }
+        finally
+        {
+            _decoder?.Dispose();
+            _decoder = null;
         }
     }
 
@@ -277,15 +355,22 @@ public sealed class RemoteInputFeed : IFrameFeed, IDisposable
     {
         lock (_gate)
         {
-            _decoder?.Dispose();
-            _decoder = null;
+            _queue.Clear();
+            _epoch++;
+            _waitKeyframe = false;
         }
+        if (!_disposed) _signal.Release(); // lets the decode thread drop the old decoder
         _latest.Clear();
     }
 
     public void Dispose()
     {
+        if (_disposed) return;
         Reset();
+        lock (_gate) _disposed = true;
+        _signal.Release();
+        _thread.Join(2000);
         _latest.Dispose();
+        _signal.Dispose();
     }
 }

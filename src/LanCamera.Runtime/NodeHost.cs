@@ -1,0 +1,178 @@
+using System.Text.Json.Nodes;
+using LanCamera.Core;
+using LanCamera.Runtime.Net;
+
+namespace LanCamera.Runtime;
+
+/// <summary>
+/// Command façade over a node shared by the CLI (JSON lines), the desktop app and tests. All switching goes
+/// through the same <see cref="Switcher"/> commands regardless of the caller (design 3.3).
+/// </summary>
+public sealed class NodeHost : IAsyncDisposable
+{
+    private readonly LanCameraNode _node;
+    private IRemoteControlServer? _remote;
+
+    public NodeHost(LanCameraNode node)
+    {
+        _node = node;
+    }
+
+    public LanCameraNode Node => _node;
+    public string? RemoteUrl => _remote?.Url;
+    public IRemoteControlServer? Remote => _remote;
+
+    /// <summary>Factory for the phone control server (set by the composition root to avoid a hard dependency in tests).</summary>
+    public static Func<LanCameraNode, IRemoteControlServer>? RemoteFactory { get; set; }
+
+    public async Task StartAsync()
+    {
+        if (_node.Profile.RemoteControlEnabled && _node.Switcher is not null && RemoteFactory is not null)
+        {
+            _remote = RemoteFactory(_node);
+            await _remote.StartAsync().ConfigureAwait(false);
+        }
+    }
+
+    public async Task<object?> ExecuteAsync(JsonObject cmd)
+    {
+        ArgumentNullException.ThrowIfNull(cmd);
+        var name = cmd["cmd"]?.GetValue<string>() ?? throw new ArgumentException("cmd missing");
+        var reqId = cmd["requestId"]?.GetValue<string>() ?? Guid.NewGuid().ToString("N");
+        string S(string k) => cmd[k]?.GetValue<string>() ?? throw new ArgumentException($"{k} missing");
+        switch (name)
+        {
+            case "status":
+                return Status();
+            case "pair-open":
+                {
+                    var w = _node.OpenPairing(TimeSpan.FromSeconds(cmd["seconds"]?.GetValue<int>() ?? 120));
+                    // The PIN goes only to the operator (stdout of this process / UI), never to the log.
+                    return new { pin = w.Pin, expiresAt = w.ExpiresAt };
+                }
+            case "pair":
+                {
+                    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+                    var p = await _node.PairWithAsync(S("host"), cmd["port"]!.GetValue<int>(), S("pin"), cts.Token).ConfigureAwait(false);
+                    return new { p.DeviceId, p.DisplayName };
+                }
+            case "revoke":
+                return _node.RevokePeer(S("deviceId"));
+            case "allow":
+                _node.SetCameraAllowed(S("key"), cmd["allowed"]?.GetValue<bool>() ?? true);
+                return "ok";
+            case "want":
+                {
+                    var list = cmd["inputs"]!.AsArray().Select(n => InputRef.TryParse(n!.GetValue<string>(), out var r) ? r : throw new FormatException("bad input ref")).ToList();
+                    _node.SetWanted(list);
+                    return list.Count;
+                }
+            case "stop-sending":
+                _node.StopAllSending();
+                return "ok";
+            case "resume-sending":
+                _node.ResumeSending();
+                return "ok";
+            case "preview":
+                {
+                    var layout = Enum.Parse<LayoutKind>(S("layout"), true);
+                    var inputs = cmd["inputs"]!.AsArray().Select(n => InputRef.TryParse(n!.GetValue<string>(), out var r) ? r : throw new FormatException("bad input ref")).ToList();
+                    var fade = cmd["fadeMs"]?.GetValue<int>() ?? 0;
+                    var scene = new Scene(cmd["sceneId"]?.GetValue<string>() ?? "preview", cmd["name"]?.GetValue<string>() ?? layout.ToString(), layout,
+                        Layouts.Build(layout, inputs), fade > 0 ? new Transition(TransitionKind.Fade, fade) : Transition.Cut);
+                    EnsureWanted(inputs);
+                    return Switch(new SetPreviewCommand(reqId, CommandSource.Api, scene));
+                }
+            case "adjust":
+                {
+                    var sw = RequireSwitcher();
+                    var input = InputRef.TryParse(S("input"), out var r) ? r : throw new FormatException("bad input ref");
+                    var adj = new ColorAdjust(F("brightness", 0), F("contrast", 1), F("saturation", 1), F("hue", 0), F("gamma", 1));
+                    var p = sw.Snapshot().Preview;
+                    return Switch(new SetPreviewCommand(reqId, CommandSource.Api, p.WithLayers(p.Layers.Select(l => l.Input == input ? l with { Adjust = adj } : l).ToList())));
+                }
+            case "recall":
+                {
+                    var id = S("sceneId");
+                    if (_node.Scenes.Scenes.FirstOrDefault(x => x.Id == id) is { } sc) EnsureWanted(sc.Layers.Select(l => l.Input));
+                    return Switch(new RecallSceneCommand(reqId, CommandSource.Api, id));
+                }
+            case "select":
+                {
+                    var sel = InputRef.TryParse(S("input"), out var r) ? r : throw new FormatException("bad input ref");
+                    EnsureWanted([sel]);
+                    return Switch(new SelectCameraCommand(reqId, CommandSource.Api, sel));
+                }
+            case "save":
+                return Switch(new SavePreviewCommand(reqId, CommandSource.Api, cmd["sceneId"]?.GetValue<string>(), cmd["name"]?.GetValue<string>()));
+            case "take":
+                return Switch(new TakeCommand(reqId, CommandSource.Api) { ExpectedStateVersion = cmd["expectedVersion"]?.GetValue<long>() });
+            case "cut":
+                return Switch(new TakeCommand(reqId, CommandSource.Api, Transition.Cut));
+            case "fade":
+                return Switch(new TakeCommand(reqId, CommandSource.Api, new Transition(TransitionKind.Fade, cmd["ms"]?.GetValue<int>() ?? 500)));
+            case "quit":
+                return "quit";
+            default:
+                throw new ArgumentException("unknown cmd " + name);
+        }
+
+        float F(string k, float d) => cmd[k]?.GetValue<float>() ?? d;
+    }
+
+    /// <summary>Inputs placed in the preview start receiving immediately so a later Take is ready.</summary>
+    public void EnsureWanted(IEnumerable<InputRef> inputs)
+    {
+        var set = _node.Wanted.ToHashSet();
+        var before = set.Count;
+        foreach (var i in inputs) set.Add(i);
+        if (set.Count != before) _node.SetWanted(set);
+    }
+
+    private Switcher RequireSwitcher() => _node.Switcher ?? throw new InvalidOperationException("this node has no switcher (sender role)");
+
+    private object Switch(SwitcherCommand c)
+    {
+        var r = RequireSwitcher().Execute(c);
+        return new { status = r.Status.ToString(), r.StateVersion, r.Message, missing = r.MissingInputs.Select(m => m.ToString()) };
+    }
+
+    public object Status()
+    {
+        var snap = _node.Switcher?.Snapshot();
+        var comp = _node.Composition?.Stats();
+        return new
+        {
+            _node.Identity.DeviceId,
+            _node.Profile.Name,
+            Role = _node.Profile.Role.ToString(),
+            _node.SendingStopped,
+            Broker = _node.BrokerState.ToString(),
+            Peers = _node.Peers(),
+            Sources = _node.Sources.Sources.Select(s => new { s.Key, s.DisplayName, Status = s.Status.ToString(), s.Present, s.Users, s.FrameCount, Allowed = s.Descriptor.ExplicitlyAllowed, Capture = s.CaptureStats }),
+            Publications = _node.Publications(),
+            Subscriptions = _node.Subscriptions.Count,
+            Remote = _node.RemoteInputs(),
+            Program = snap?.Program.Inputs.Select(i => i.ToString()),
+            Preview = snap?.Preview.Inputs.Select(i => i.ToString()),
+            ProgramScene = snap?.Program.Name,
+            PreviewScene = snap?.Preview.Name,
+            Transition = snap?.TransitionTarget is null ? null : new { mix = snap.TransitionMix },
+            StateVersion = snap?.StateVersion,
+            Composition = comp,
+            CompositionError = _node.Composition?.LastError,
+        };
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (_remote is not null) await _remote.DisposeAsync().ConfigureAwait(false);
+    }
+}
+
+/// <summary>Phone control page server (P7), hosted inside a receiving node.</summary>
+public interface IRemoteControlServer : IAsyncDisposable
+{
+    string? Url { get; }
+    Task StartAsync();
+}

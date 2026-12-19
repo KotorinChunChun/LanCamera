@@ -1,5 +1,86 @@
+using System.IO;
+using System.Threading;
+using System.Windows;
+using LanCamera.Runtime;
+using LanCamera.Runtime.Net;
+
 namespace LanCamera.App;
 
-public partial class App : System.Windows.Application
+[System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1001", Justification = "WPF Application lifetime; disposed in Quit().")]
+public partial class App : Application
 {
+    public const string Version = "v0.0.1";
+    private Mutex? _single;
+    private LanCameraNode? _node;
+    private NodeHost? _host;
+    private TrayIcon? _tray;
+    private MainWindow? _main;
+
+    public static string Title(string window) => $"{window} - LanCamera - {Version}";
+
+    protected override async void OnStartup(StartupEventArgs e)
+    {
+        base.OnStartup(e);
+        var args = e.Args;
+        string? Opt(string n) => Array.IndexOf(args, n) is var i and >= 0 && i + 1 < args.Length ? args[i + 1] : null;
+        var data = Opt("--data") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LanCamera", "default");
+        data = Path.GetFullPath(data);
+        // One app instance per profile directory (A/B/C test terminals each use their own --data).
+        _single = new Mutex(true, "Local\\LanCamera.App." + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(data.ToLowerInvariant())))[..16], out var first);
+        if (!first)
+        {
+            Shutdown(0);
+            return;
+        }
+        Directory.CreateDirectory(data);
+        RuntimeLog.Configure(Path.Combine(data, "logs"), "app");
+        DispatcherUnhandledException += (_, ex) =>
+        {
+            RuntimeLog.Error("ui", ex.Exception);
+            ex.Handled = true;
+        };
+        try
+        {
+            var profile = NodeProfile.LoadOrCreate(Path.Combine(data, "profile.json"), () => new NodeProfile { Name = Environment.MachineName, Role = NodeRole.Both, RemoteControlEnabled = false });
+            if (args.Contains("--test")) profile = profile with { TestProfile = true };
+            RemoteHosting.Register();
+            _node = new LanCameraNode(data, profile);
+            await _node.StartAsync();
+            _host = new NodeHost(_node);
+            await _host.StartAsync();
+        }
+        catch (Exception ex)
+        {
+            RuntimeLog.Error("startup", ex);
+            var err = new StartupErrorWindow(ex.Message);
+            err.Closed += (_, _) => Shutdown(1);
+            err.Show();
+            return;
+        }
+        _main = new MainWindow(_host, data);
+        _tray = new TrayIcon(_node, ShowMain, StopSending, Quit);
+        _main.Show();
+    }
+
+    private void ShowMain()
+    {
+        if (_main is null) return;
+        _main.Show();
+        if (_main.WindowState == WindowState.Minimized) _main.WindowState = WindowState.Normal;
+        _main.Activate();
+    }
+
+    private void StopSending() => _node?.StopAllSending();
+
+    public async void Quit()
+    {
+        _tray?.Dispose();
+        _main?.SavePlacement();
+        _main?.AllowClose();
+        _main?.Close();
+        if (_host is not null) await _host.DisposeAsync();
+        if (_node is not null) await _node.DisposeAsync();
+        _single?.ReleaseMutex();
+        Shutdown(0);
+    }
 }

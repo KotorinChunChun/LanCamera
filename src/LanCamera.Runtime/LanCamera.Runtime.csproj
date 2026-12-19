@@ -6,8 +6,8 @@
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <ProjectReference Include="..\LanCamera.Core\LanCamera.Core.csproj" />
-    <!--T <ProjectReference Include="..\LanCamera.Transport\LanCamera.Transport.csproj" /> T-->
-    <!--B <ProjectReference Include="..\LanCamera.Broker.Client\LanCamera.Broker.Client.csproj" /> B-->
+    <ProjectReference Include="..\LanCamera.Transport\LanCamera.Transport.csproj" />
+    <ProjectReference Include="..\LanCamera.Broker.Client\LanCamera.Broker.Client.csproj" />
   </ItemGroup>
   <ItemGroup>
     <None Include="$(LcmNativeDir)LanCamera.Media.dll" Link="LanCamera.Media.dll" CopyToOutputDirectory="PreserveNewest" Condition="Exists('$(LcmNativeDir)LanCamera.Media.dll')" />
