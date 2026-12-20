@@ -290,6 +290,7 @@ struct lcm_compositor {
 
     // Everything below is owned by the rendering side (render_mutex).
     std::mutex render_mutex;
+    FrameRef last_output;
     bool force_warp = false;
     UploadMode requested_mode = UploadMode::DynamicNv12;
     UploadMode mode = UploadMode::DynamicNv12;
@@ -858,8 +859,20 @@ LCM_API lcm_result LCM_CALL lcm_compositor_render_nv12(lcm_compositor* composito
         SetLastErrorMessage(L"compositor: invalid render arguments");
         return E_INVALIDARG;
     }
-    Frame* f = AllocFrame(width, height);
-    if (!f) return E_OUTOFMEMORY;
+    Frame* f;
+    {
+        // A successful render overwrites the entire NV12 output. Keep one
+        // allocation warm, but never recycle an image still visible to a client.
+        std::lock_guard<std::mutex> lock(compositor->render_mutex);
+        auto& output = compositor->last_output;
+        if (!output || output->refs.load() != 1 || output->width != width || output->height != height) {
+            FrameRef next(AllocFrame(width, height));
+            if (!next) return E_OUTOFMEMORY;
+            output = std::move(next);
+        }
+        f = output.Get();
+        f->refs.fetch_add(1);
+    }
     const HRESULT hr = compositor->Render(a, b, mix, width, height, f, nullptr, 0);
     if (FAILED(hr)) {
         lcm_frame_release(AsHandle(f));

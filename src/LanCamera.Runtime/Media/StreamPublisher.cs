@@ -39,12 +39,23 @@ public sealed class StreamPublisher : IDisposable
 
     private readonly EncoderPool? _pool;
 
-    public StreamPublisher(LocalSource source, QualityProfile quality, Func<SendDecision> policyCheck, EncoderPool? pool = null)
+    private readonly long _created = Stopwatch.GetTimestamp();
+    private readonly bool _congestedStart;
+
+    internal static int StartupCeiling(QualityProfile quality, bool congested, TimeSpan age)
+        => congested && quality == QualityProfile.Thumb && age < TimeSpan.FromSeconds(20)
+            ? 400 : quality.BitrateKbps;
+
+    internal int BitrateCeiling => StartupCeiling(Quality, _congestedStart, Stopwatch.GetElapsedTime(_created));
+
+    public StreamPublisher(LocalSource source, QualityProfile quality, Func<SendDecision> policyCheck, EncoderPool? pool = null,
+        bool congestedStart = false)
     {
         _pool = pool;
         _source = source;
         Quality = quality;
-        _bitrateKbps = quality.BitrateKbps;
+        _congestedStart = congestedStart;
+        _bitrateKbps = BitrateCeiling;
         _policyCheck = policyCheck;
         _source.FrameArrived += OnFrame;
         _lease = source.Acquire();
@@ -304,7 +315,7 @@ public sealed class RemoteInputFeed : IFrameFeed, IDisposable
     private readonly LatestFrameSlot _latest = new();
     private readonly object _gate = new();
     private readonly RollingStats _latencyMs = new();
-    private readonly Queue<(byte[] Data, long Capture, long Sequence, long Epoch)> _queue = new();
+    private readonly Queue<(byte[] Data, long Capture, long Sequence, long Epoch, bool Keyframe)> _queue = new();
     private readonly SemaphoreSlim _signal = new(0);
     private readonly Thread _thread;
     private H264Decoder? _decoder; // owned by the decode thread
@@ -361,7 +372,7 @@ public sealed class RemoteInputFeed : IFrameFeed, IDisposable
                 _waitKeyframe = true;
                 requestKeyframe = true;
             }
-            if (!requestKeyframe) _queue.Enqueue((accessUnit.ToArray(), capture100ns, sequence, _epoch));
+            if (!requestKeyframe) _queue.Enqueue((accessUnit.ToArray(), capture100ns, sequence, _epoch, keyframe));
         }
         if (requestKeyframe) KeyframeNeeded?.Invoke();
         else _signal.Release();
@@ -374,7 +385,7 @@ public sealed class RemoteInputFeed : IFrameFeed, IDisposable
             while (true)
             {
                 _signal.Wait();
-                (byte[] Data, long Capture, long Sequence, long Epoch) item;
+                (byte[] Data, long Capture, long Sequence, long Epoch, bool Keyframe) item;
                 long epoch;
                 lock (_gate)
                 {
@@ -417,7 +428,9 @@ public sealed class RemoteInputFeed : IFrameFeed, IDisposable
                 {
                     DecodeFailures++;
                     // A decoder that keeps failing (e.g. wedged after in-band resolution changes) is replaced.
-                    if (++_consecutiveFailures >= 8)
+                    // A failed recovery IDR is stronger evidence than another
+                    // dependent frame missing its reference after a loss.
+                    if (++_consecutiveFailures >= (item.Keyframe ? 2 : 8))
                     {
                         RuntimeLog.Warn($"decoder {Input} failed {_consecutiveFailures} times in a row: recreating");
                         _decoder.Dispose();

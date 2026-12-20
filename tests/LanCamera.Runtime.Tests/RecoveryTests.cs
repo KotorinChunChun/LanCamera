@@ -9,6 +9,34 @@ namespace LanCamera.Runtime.Tests;
 public sealed class RecoveryTests
 {
     [Fact]
+    public void Congested_start_leaves_room_for_repair_only_during_the_low_quality_hold()
+    {
+        Assert.Equal(400, StreamPublisher.StartupCeiling(QualityProfile.Thumb, true, TimeSpan.Zero));
+        Assert.Equal(500, StreamPublisher.StartupCeiling(QualityProfile.Thumb, false, TimeSpan.Zero));
+        Assert.Equal(500, StreamPublisher.StartupCeiling(QualityProfile.Thumb, true, TimeSpan.FromSeconds(20)));
+        Assert.Equal(1500, StreamPublisher.StartupCeiling(QualityProfile.P540, true, TimeSpan.Zero));
+    }
+
+    [Fact]
+    public void Late_render_does_not_burst_or_shift_the_next_on_time_tick()
+    {
+        Assert.Equal(100, PrecisePacer.Due(100, 60, 40));
+        Assert.Equal(108, PrecisePacer.Due(100, 98, 40));
+        Assert.Equal(140, PrecisePacer.Due(140, 112, 40));
+    }
+
+    [Fact]
+    public void Low_rate_encoders_spread_periodic_keyframes_but_keep_a_bounded_interval()
+    {
+        var a = EncoderPool.GopFrames(640, 360, 15, 1);
+        var b = EncoderPool.GopFrames(640, 360, 15, 2);
+        Assert.InRange(a, 30, 45);
+        Assert.InRange(b, 30, 45);
+        Assert.DoesNotContain(Enumerable.Range(1, 900), i => i % a == 0 && i % b == 0);
+        Assert.Equal(60, EncoderPool.GopFrames(1920, 1080, 30, 1));
+    }
+
+    [Fact]
     public void Early_downshift_coalesces_signals_and_requires_a_new_keyframe()
     {
         var recovery = new BurstRecovery();
@@ -26,6 +54,8 @@ public sealed class RecoveryTests
     {
         var recovery = new BurstRecovery();
         recovery.LowerQualityStarted(TimeSpan.Zero);
+        Assert.True(recovery.IgnorePreviousRate(TimeSpan.FromMilliseconds(599)));
+        Assert.False(recovery.IgnorePreviousRate(TimeSpan.FromMilliseconds(600)));
         var report = new ReceiverReport(.75, 100, TimeSpan.Zero, 500000, null, 155, 8, 1);
         Assert.False(recovery.Observe(report, TimeSpan.FromMilliseconds(350)));
         Assert.False(recovery.Observe(report, TimeSpan.FromMilliseconds(620)));

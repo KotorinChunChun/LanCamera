@@ -122,7 +122,7 @@ void Consumer::Heartbeat() {
 }
 
 HRESULT Consumer::ReadLatest(uint8_t* dst, int32_t width, int32_t height, int64_t stale_after_100ns,
-                             int64_t* last_seq, bool* producer_alive, SlotHeader* out_meta) {
+                             int64_t* last_seq, bool* producer_alive, SlotHeader* out_meta, int32_t dst_stride) {
     if (producer_alive) *producer_alive = false;
     if (!header_ || !dst || width <= 0 || height <= 0 || !last_seq) return S_FALSE;
     const int64_t now = Now100ns();
@@ -142,7 +142,14 @@ HRESULT Consumer::ReadLatest(uint8_t* dst, int32_t width, int32_t height, int64_
         expected > kMaxFrameBytes || meta.data_offset != SlotDataOffset(idx)) {
         return S_FALSE;
     }
-    std::memcpy(dst, reinterpret_cast<const uint8_t*>(header_) + meta.data_offset, static_cast<size_t>(expected));
+    const auto* src = reinterpret_cast<const uint8_t*>(header_) + meta.data_offset;
+    if (!dst_stride || dst_stride == width) {
+        std::memcpy(dst, src, static_cast<size_t>(expected));
+    } else {
+        if (dst_stride < width) return E_INVALIDARG;
+        for (int32_t r = 0; r < height + height / 2; ++r)
+            std::memcpy(dst + static_cast<size_t>(r) * dst_stride, src + static_cast<size_t>(r) * width, width);
+    }
     MemoryBarrier();
     if (header_->slots[idx].seq_begin != latest || header_->slots[idx].seq_end != latest) return S_FALSE;
     *last_seq = latest;
@@ -258,9 +265,14 @@ HRESULT Producer::Write(const uint8_t* y, const uint8_t* uv, int32_t stride, int
     s->seq_begin = seq;
     MemoryBarrier();
     uint8_t* dst = reinterpret_cast<uint8_t*>(header_) + SlotDataOffset(idx);
-    for (int32_t r = 0; r < height; ++r) std::memcpy(dst + static_cast<size_t>(r) * width, y + static_cast<size_t>(r) * stride, width);
     uint8_t* dst_uv = dst + static_cast<size_t>(width) * height;
-    for (int32_t r = 0; r < height / 2; ++r) std::memcpy(dst_uv + static_cast<size_t>(r) * width, uv + static_cast<size_t>(r) * stride, width);
+    if (stride == width) {
+        std::memcpy(dst, y, static_cast<size_t>(width) * height);
+        std::memcpy(dst_uv, uv, static_cast<size_t>(width) * height / 2);
+    } else {
+        for (int32_t r = 0; r < height; ++r) std::memcpy(dst + static_cast<size_t>(r) * width, y + static_cast<size_t>(r) * stride, width);
+        for (int32_t r = 0; r < height / 2; ++r) std::memcpy(dst_uv + static_cast<size_t>(r) * width, uv + static_cast<size_t>(r) * stride, width);
+    }
     s->width = width;
     s->height = height;
     s->stride = width;

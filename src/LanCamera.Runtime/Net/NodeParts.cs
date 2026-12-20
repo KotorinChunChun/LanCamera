@@ -43,6 +43,7 @@ internal sealed class BurstRecovery
     private TimeSpan _ignoreUntil;
 
     public void LowerQualityStarted(TimeSpan now) => _ignoreUntil = now + TimeSpan.FromMilliseconds(600);
+    public bool IgnorePreviousRate(TimeSpan now) => now < _ignoreUntil;
 
     public bool Observe(ReceiverReport report, TimeSpan now)
     {
@@ -107,6 +108,7 @@ internal sealed class Publication(string peerId, string key, long generation, Me
     public ReceiverReport? LastReport { get; set; }
     private readonly BurstRecovery _recovery = new();
     private readonly long _created = Stopwatch.GetTimestamp();
+    public bool IgnorePreviousRate => _recovery.IgnorePreviousRate(Stopwatch.GetElapsedTime(_created));
 
     // Caller holds Sync. The pending encoder can warm up during the drain.
     public void DrainForDownshift()
@@ -132,6 +134,13 @@ internal sealed class Publication(string peerId, string key, long generation, Me
     public bool References(StreamPublisher p)
     {
         lock (Sync) return ReferenceEquals(Publisher, p) || ReferenceEquals(Pending, p);
+    }
+
+    // Take the publisher and rate in one snapshot. Pending has no feedback
+    // of its own until its first IDR replaces the previous stream.
+    public int? RateFor(StreamPublisher publisher)
+    {
+        lock (Sync) return ReferenceEquals(Publisher, publisher) ? Rate?.CurrentKbps : null;
     }
 
     private void OnPacket(StreamPublisher from, EncodedPacket packet)

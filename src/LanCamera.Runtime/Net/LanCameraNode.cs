@@ -528,7 +528,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
 
     /// <summary>Gets or creates the shared publisher for (source, quality) and attaches the publication's sink to it
     /// atomically, so a concurrent release can never dispose it in between.</summary>
-    private StreamPublisher AcquirePublisher(Publication pub, QualityProfile q, LocalSource source)
+    private StreamPublisher AcquirePublisher(Publication pub, QualityProfile q, LocalSource source, bool congestedStart = false)
     {
         lock (_gate)
         {
@@ -536,7 +536,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
             if (!_publishers.TryGetValue(k, out var publisher))
             {
                 var key = pub.Key;
-                publisher = new StreamPublisher(source, q, () => Sources.Sendable(key) ?? SendDecision.Deny("absent"), _encoders);
+                publisher = new StreamPublisher(source, q, () => Sources.Sendable(key) ?? SendDecision.Deny("absent"), _encoders, congestedStart);
                 _publishers[k] = publisher;
             }
             publisher.AddSink(pub.SinkFor(publisher));
@@ -614,7 +614,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
                 else if (pub.Pending is not { } p || p.Quality != q)
                 {
                     stale = pub.Pending;
-                    pub.Pending = AcquirePublisher(pub, q, source); // AddSink requests an IDR
+                    pub.Pending = AcquirePublisher(pub, q, source, b.Drain); // AddSink requests an IDR
                     if (b.Drain && pub.Publisher is { } active && q.BitrateKbps < active.Quality.BitrateKbps)
                         pub.DrainForDownshift();
                 }
@@ -671,14 +671,19 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         pub.ObserveLoss(report);
         pub.LastReport = report;
         StreamPublisher? publisher;
-        lock (pub.Sync) publisher = pub.Publisher;
-        if (publisher is null) return;
         var now = Stopwatch.GetElapsedTime(_started);
-        var max = publisher.Quality.BitrateKbps;
-        pub.Rate = BitrateController.Next(pub.Rate ?? BitrateState.Start(max), report, max, now);
-        int target;
+        int max;
+        lock (pub.Sync)
+        {
+            publisher = pub.Publisher;
+            if (publisher is null || pub.IgnorePreviousRate) return;
+            max = publisher.BitrateCeiling;
+            pub.Rate = BitrateController.Next(pub.Rate ?? BitrateState.Start(max), report, max, now);
+        }
+        var target = max;
         lock (_gate)
-            target = _publications.Values.Where(p => p.References(publisher) && p.Rate is not null).Select(p => p.Rate!.Value.CurrentKbps).DefaultIfEmpty(max).Min();
+            foreach (var p in _publications.Values)
+                if (p.RateFor(publisher) is { } rate) target = Math.Min(target, rate);
         var current = publisher.BitrateKbps;
         if (target == current) return;
         var change = Math.Abs(target - current) / (double)current;

@@ -95,12 +95,12 @@ public:
     bool IsGlobal() const { return global_; }
     void SetRequest(int32_t width, int32_t height, bool active);
     void Heartbeat();
-    // Copies the newest frame into dst (tightly packed NV12 of the given size).
+    // Copies the newest frame into dst (NV12, tightly packed unless dst_stride is supplied).
     // Returns S_OK when a new, valid frame of exactly width x height was copied,
     // S_FALSE otherwise. producer_alive receives whether the producer heartbeat is
     // newer than stale_after_100ns. last_seq is in/out (pass 0 initially).
     HRESULT ReadLatest(uint8_t* dst, int32_t width, int32_t height, int64_t stale_after_100ns,
-                       int64_t* last_seq, bool* producer_alive, SlotHeader* out_meta);
+                       int64_t* last_seq, bool* producer_alive, SlotHeader* out_meta, int32_t dst_stride = 0);
 
 private:
     HANDLE mapping_ = nullptr;

@@ -39,6 +39,31 @@ LCM_TEST("frame.bgra_roundtrip") {
     for (int c = 0; c < 3; ++c) LCM_CHECK_MSG(std::abs(out[(h / 2 * w + w / 2) * 4 + c] - bgra[c]) <= 4, "channel %d: %d vs %d", c, out[(h / 2 * w + w / 2) * 4 + c], bgra[c]);
 }
 
+LCM_TEST("vcam.padded_snapshot_survives_next_read") {
+    lcm_vcam_reader* r = nullptr;
+    lcm_vcam_writer* w = nullptr;
+    LCM_CHECK_HR(lcm_vcam_reader_create(L"UnitTest-Padded", 642, 360, &r));
+    LCM_CHECK_HR(lcm_vcam_writer_create(L"UnitTest-Padded", &w));
+    lcm_frame *f = nullptr, *first = nullptr, *second = nullptr;
+    LCM_CHECK_HR(lcm_frame_alloc(642, 360, &f));
+    LCM_CHECK_HR(lcm_frame_set_meta(f, 123, 41, 5, LCM_FRAME_FLAG_COMPOSITED));
+    LCM_CHECK(lcm_vcam_writer_write(w, f) == S_OK);
+    LCM_CHECK(lcm_vcam_reader_read(r, 500, nullptr, &first) == S_OK);
+    LCM_CHECK_HR(lcm_frame_set_meta(f, 124, 42, 5, LCM_FRAME_FLAG_COMPOSITED));
+    LCM_CHECK(lcm_vcam_writer_write(w, f) == S_OK);
+    LCM_CHECK(lcm_vcam_reader_read(r, 500, nullptr, &second) == S_OK);
+    lcm_frame_info a{}, b{};
+    LCM_CHECK_HR(lcm_frame_get_info(first, &a));
+    LCM_CHECK_HR(lcm_frame_get_info(second, &b));
+    LCM_CHECK(a.sequence == 41 && b.sequence == 42 && first != second);
+    LCM_CHECK(a.stride > 642 && a.uv[179 * a.stride + 641] == 128 && b.y[359 * b.stride + 641] == 16);
+    lcm_frame_release(first);
+    lcm_frame_release(second);
+    lcm_frame_release(f);
+    lcm_vcam_writer_close(w);
+    lcm_vcam_reader_close(r);
+}
+
 LCM_TEST("vcam.channel_write_read_and_stale") {
     lcm_vcam_reader* r = nullptr;
     LCM_CHECK_HR(lcm_vcam_reader_create(L"UnitTest-Chan", 1280, 720, &r));

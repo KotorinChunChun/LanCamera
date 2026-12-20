@@ -17,7 +17,7 @@ struct lcm_vcam_reader {
     int32_t width = 0;
     int32_t height = 0;
     int64_t last_seq = 0;
-    std::unique_ptr<uint8_t[]> buffer;
+    lcm::FrameRef buffer;
 };
 
 using namespace lcm;
@@ -102,7 +102,7 @@ LCM_API lcm_result LCM_CALL lcm_vcam_reader_create(const wchar_t* channel, int32
     if (FAILED(hr)) return Fail(hr, L"cannot create inspector channel");
     r->width = width;
     r->height = height;
-    r->buffer.reset(new (std::nothrow) uint8_t[static_cast<size_t>(width) * height * 3 / 2]);
+    r->buffer = FrameRef(AllocFrame(width, height));
     if (!r->buffer) return E_OUTOFMEMORY;
     r->consumer.SetRequest(width, height, true);
     *out_reader = r.release();
@@ -115,16 +115,18 @@ LCM_API lcm_result LCM_CALL lcm_vcam_reader_read(lcm_vcam_reader* reader, int32_
     reader->consumer.Heartbeat();
     bool alive = false;
     lcvcam::SlotHeader meta{};
-    const HRESULT hr = reader->consumer.ReadLatest(reader->buffer.get(), reader->width, reader->height,
-                                                   static_cast<int64_t>(stale_after_ms) * 10'000, &reader->last_seq, &alive, &meta);
+    // Read into the final aligned frame. Never overwrite an outstanding caller's image.
+    if (reader->buffer->refs.load() != 1) {
+        FrameRef replacement(AllocFrame(reader->width, reader->height));
+        if (!replacement) return E_OUTOFMEMORY;
+        reader->buffer = std::move(replacement);
+    }
+    Frame* f = reader->buffer.Get();
+    const HRESULT hr = reader->consumer.ReadLatest(f->Y(), reader->width, reader->height,
+                                                   static_cast<int64_t>(stale_after_ms) * 10'000, &reader->last_seq, &alive, &meta, f->stride);
     if (producer_alive) *producer_alive = alive ? 1 : 0;
     if (hr != S_OK) return S_FALSE;
-    Frame* f = AllocFrame(reader->width, reader->height);
-    if (!f) return E_OUTOFMEMORY;
-    const uint8_t* src = reader->buffer.get();
-    for (int32_t r = 0; r < reader->height; ++r) memcpy(f->Y() + static_cast<size_t>(r) * f->stride, src + static_cast<size_t>(r) * reader->width, reader->width);
-    const uint8_t* suv = src + static_cast<size_t>(reader->width) * reader->height;
-    for (int32_t r = 0; r < reader->height / 2; ++r) memcpy(f->UV() + static_cast<size_t>(r) * f->stride, suv + static_cast<size_t>(r) * reader->width, reader->width);
+    f->refs.fetch_add(1);
     f->capture_100ns = meta.capture_100ns;
     f->sequence = meta.frame_sequence;
     f->origin_id = meta.origin_id;

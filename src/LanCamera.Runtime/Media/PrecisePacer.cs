@@ -11,6 +11,14 @@ public sealed partial class PrecisePacer : IDisposable
     private readonly nint _timer;
     private readonly long _periodTicks;
     private long _next;
+    private long _published;
+
+    public void Published() => _published = Stopwatch.GetTimestamp();
+
+    // Preserve the nominal timeline; only spread catch-up frames that would
+    // otherwise overwrite the latest output before a consumer can run.
+    internal static long Due(long scheduled, long published, long period)
+        => Math.Max(scheduled, published + period / 4);
 
     public PrecisePacer(double fps)
     {
@@ -33,7 +41,8 @@ public sealed partial class PrecisePacer : IDisposable
             Skipped += missed;
             _next += missed * _periodTicks;
         }
-        var remaining = _next - now;
+        var target = Due(_next, _published, _periodTicks);
+        var remaining = target - now;
         if (remaining > 0)
         {
             var hundredNs = remaining * 10_000_000 / Stopwatch.Frequency;
@@ -47,7 +56,7 @@ public sealed partial class PrecisePacer : IDisposable
             {
                 Thread.Sleep(TimeSpan.FromTicks(hundredNs));
             }
-            while (Stopwatch.GetTimestamp() < _next) Thread.SpinWait(20);
+            while (Stopwatch.GetTimestamp() < target) Thread.SpinWait(20);
         }
         _next += _periodTicks;
         return !ct.IsCancellationRequested;

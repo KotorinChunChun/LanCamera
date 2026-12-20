@@ -179,7 +179,7 @@ public sealed class CompositionEngine : IDisposable
                     _lastSkipped = pacer.Skipped;
                     _pressureUntil = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 2;
                 }
-                RenderTick(tick++ % monitorEvery == 0, previewBuf, programBuf);
+                RenderTick(tick++ % monitorEvery == 0, previewBuf, programBuf, pacer);
                 failures = 0;
                 LastError = null;
             }
@@ -237,7 +237,7 @@ public sealed class CompositionEngine : IDisposable
         return frame;
     }
 
-    private void RenderTick(bool monitors, byte[] previewBuf, byte[] programBuf)
+    private void RenderTick(bool monitors, byte[] previewBuf, byte[] programBuf, PrecisePacer pacer)
     {
         var comp = _compositor!;
         var start = Stopwatch.GetTimestamp();
@@ -287,6 +287,7 @@ public sealed class CompositionEngine : IDisposable
             }
             _lastOutputCapture = capture;
             if (_writer is not null && _writer.Write(frame)) Interlocked.Increment(ref _written);
+            pacer.Published();
             ProgramFrame?.Invoke(frame);
         }
         if (Stopwatch.GetElapsedTime(start).TotalSeconds * _options.Fps >= 0.8)

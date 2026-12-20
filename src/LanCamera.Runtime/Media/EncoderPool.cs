@@ -20,6 +20,7 @@ public sealed class EncoderPool : IDisposable
 
     public int SparesPerSize { get; init; } = 1;
     private int _thumbnailSpares;
+    private int _smallEncoderIndex;
     public long Hits { get; private set; }
     public long Misses { get; private set; }
     public double LastCreateMs { get; private set; }
@@ -60,10 +61,16 @@ public sealed class EncoderPool : IDisposable
         return enc;
     }
 
+    // Independent low-rate streams often start together after a downshift.
+    // Coprime GOP lengths spread periodic IDRs without delaying explicit requests.
+    internal static int GopFrames(int width, int height, int fps, int index)
+        => (width, height, fps) == (640, 360, 15) ? ((index & 1) == 0 ? 37 : 43) : fps * 2;
+
     private H264Encoder Create(int w, int h, int fps, int kbps)
     {
         var sw = Stopwatch.StartNew();
-        var e = new H264Encoder(w, h, fps, kbps, fps * 2);
+        var index = (w, h, fps) == (640, 360, 15) ? Interlocked.Increment(ref _smallEncoderIndex) : 0;
+        var e = new H264Encoder(w, h, fps, kbps, GopFrames(w, h, fps, index));
         LastCreateMs = sw.Elapsed.TotalMilliseconds;
         return e;
     }

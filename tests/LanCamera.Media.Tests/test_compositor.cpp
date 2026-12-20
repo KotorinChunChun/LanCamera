@@ -333,6 +333,24 @@ LCM_TEST("compositor.color_adjust") {
     LCM_CHECK(o.Y(W - 10, 10) > base.Y(W - 10, 10) + 40);
 }
 
+LCM_TEST("compositor.keeps_outstanding_outputs_immutable") {
+    Comp comp;
+    LCM_CHECK_HR(comp.hr);
+    auto s = Scene({Layer(0, kFull)});
+    Out first, next;
+    LCM_CHECK_HR(Render(comp.c, &s, nullptr, 0, 640, 360, first));
+    LCM_CHECK_HR(Render(comp.c, &s, nullptr, 0, 640, 360, next));
+    LCM_CHECK(next.f != first.f);
+    const auto reused = next.f;
+    LCM_CHECK_HR(Render(comp.c, &s, nullptr, 0, 640, 360, next));
+    LCM_CHECK(next.f == reused);
+    lcm_frame_info held{};
+    LCM_CHECK_HR(lcm_frame_get_info(first.f, &held));
+    LCM_CHECK(held.sequence == first.i.sequence && next.i.sequence > held.sequence);
+    LCM_CHECK_HR(Render(comp.c, &s, nullptr, 0, 1280, 720, next));
+    LCM_CHECK(next.i.width == 1280 && next.i.height == 720);
+}
+
 LCM_TEST("compositor.invalid_arguments") {
     Comp comp;
     LCM_CHECK_HR(comp.hr);
