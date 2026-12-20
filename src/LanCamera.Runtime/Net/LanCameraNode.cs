@@ -153,10 +153,9 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         foreach (var p in Profile.ManualPeers) EnsureLink(p.DeviceId).AddEndpoint(p.Host, p.Port, EndpointSource.Manual);
         foreach (var peer in Trust.Peers) EnsureLink(peer.DeviceId);
         ApplyWanted();
-        // Sending nodes keep a warm encoder for the two top ladder levels (first frame and quality switch
-        // do not wait ~1 s for the hardware encoder to be created).
+        // Warm the fallback encoder too, so congestion recovery need not wait for hardware startup.
         if (Profile.Role != NodeRole.Receiver && Sources.Sources.Count > 0)
-            _encoders.Warm(Environment.ProcessorCount <= 2 ? [QualityProfile.Thumb] : [QualityProfile.P1080, QualityProfile.P720]);
+            _encoders.Warm(Environment.ProcessorCount <= 2 ? [QualityProfile.Thumb] : [QualityProfile.P1080, QualityProfile.P720, QualityProfile.Thumb]);
         StartDiscovery();
         await StartBrokerAsync().ConfigureAwait(false);
         _housekeeping = Task.Run(() => HousekeepingLoop(_cts.Token));
@@ -509,8 +508,9 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         {
             StreamPublisher? a, b;
             lock (pub.Sync) { a = pub.Publisher; b = pub.Pending; }
-            a?.RequestKeyframe();
-            b?.RequestKeyframe();
+            // The pending publisher takes over on its first IDR. An extra large IDR at
+            // the previous resolution would compete with the recovery frame.
+            (b ?? a)?.RequestKeyframe();
         };
         sender.ReportReceived += r => OnReceiverReport(pub, r);
         RuntimeLog.Info($"subscribe ok peer={peerId[..8]} key={b.Key} q={b.Quality} gen={sub.Generation}");
@@ -871,7 +871,15 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         var missed = Composition?.MissedTicks ?? 0;
         var overflow = remote.Sum(r => r.Feed.QueueOverflows);
         var missedNow = missed - _lastMissed;
-        var changed = _pressure.Sample(elapsed, missedNow, overflow - _lastOverflow);
+        // Idle time, a stalled stream and a saturated renderer are not proof that the
+        // next level is sustainable. Only count live, timely frames toward recovery.
+        var healthy = Composition is { HasHeadroom: true } && remote.Count > 0 &&
+            remote.All(r =>
+            {
+                var last = r.Feed.LastFrameTimestamp;
+                return last > 0 && Stopwatch.GetElapsedTime(last) < TimeSpan.FromMilliseconds(250);
+            });
+        var changed = _pressure.Sample(elapsed, missedNow, overflow - _lastOverflow, healthy);
         (_lastMissed, _lastOverflow) = (missed, overflow);
         if (changed) RuntimeLog.Info($"render pressure ceiling={_pressure.Ceiling.Name}");
         foreach (var g in remote.GroupBy(r => r.Input.DeviceId))

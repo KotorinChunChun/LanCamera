@@ -90,6 +90,7 @@ public sealed class CompositionEngine : IDisposable
 
     public string? LastError { get; private set; }
     public long MissedTicks => Interlocked.Read(ref _pacerSkipped);
+    internal bool HasHeadroom => Stopwatch.GetTimestamp() >= Volatile.Read(ref _pressureUntil);
 
     public void Start() => _thread.Start();
 

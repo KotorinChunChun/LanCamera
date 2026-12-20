@@ -504,6 +504,18 @@ public class PathEstimatorTests
     }
 
     [Fact]
+    public void Idle_and_stalled_time_never_count_toward_quality_recovery()
+    {
+        var p = new RenderPressure(2);
+        Assert.False(p.Sample(TimeSpan.FromMinutes(5), 0, 0, false));
+        Assert.False(p.Sample(TimeSpan.FromSeconds(10), 0, 0));
+        Assert.False(p.Sample(S, 0, 0, false));
+        Assert.False(p.Sample(TimeSpan.FromSeconds(10), 0, 0));
+        Assert.Equal(QualityProfile.Thumb, p.Ceiling);
+        Assert.True(p.Sample(TimeSpan.FromSeconds(2), 0, 0));
+    }
+
+    [Fact]
     public void Startup_hiccup_does_not_reconfigure_a_new_decoder()
     {
         var p = new RenderPressure();

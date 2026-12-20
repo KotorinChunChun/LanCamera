@@ -37,7 +37,7 @@ public sealed class RenderPressure
     }
     public QualityProfile Ceiling => QualityProfile.Ladder[Volatile.Read(ref _level)];
 
-    public bool Sample(TimeSpan elapsed, long missedTicks, long overflows)
+    public bool Sample(TimeSpan elapsed, long missedTicks, long overflows, bool liveWithHeadroom = true)
     {
         if (elapsed <= TimeSpan.Zero) return false;
         _hold -= elapsed;
@@ -54,7 +54,7 @@ public sealed class RenderPressure
             return true;
         }
         if (_level == 0) return false;
-        _stable = missedTicks > 0 ? TimeSpan.Zero : _stable + elapsed;
+        _stable = missedTicks > 0 || !liveWithHeadroom ? TimeSpan.Zero : _stable + elapsed;
         if (_stable < TimeSpan.FromSeconds(12)) return false;
         _stable = TimeSpan.Zero;
         Volatile.Write(ref _level, _level - 1);
