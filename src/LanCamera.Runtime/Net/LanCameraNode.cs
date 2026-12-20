@@ -950,6 +950,9 @@ public sealed partial class LanCameraNode : IAsyncDisposable
     internal string NameOf(InputRef i) => _peerInputs.GetValueOrDefault(i.DeviceId)?.FirstOrDefault(a => a.Key == i.CameraKey)?.Name ?? i.CameraKey;
     internal bool PeerAdvertises(InputRef i) => _peerInputs.GetValueOrDefault(i.DeviceId)?.Any(a => a.Key == i.CameraKey) ?? false;
 
+    private int _resumePending;
+    public void NotifyResume() => Interlocked.Exchange(ref _resumePending, 1);
+
     private async Task HousekeepingLoop(CancellationToken ct)
     {
         var lastEnum = Stopwatch.GetTimestamp();
@@ -960,7 +963,8 @@ public sealed partial class LanCameraNode : IAsyncDisposable
             try { await Task.Delay(500, ct).ConfigureAwait(false); }
             catch (OperationCanceledException) { break; }
             // Camera hot-plug is also detected natively; periodic re-enumeration catches new devices.
-            if (Profile.PhysicalCamerasEnabled && Stopwatch.GetElapsedTime(lastEnum) > TimeSpan.FromSeconds(5))
+            var resumed = Interlocked.Exchange(ref _resumePending, 0) != 0;
+            if (Profile.PhysicalCamerasEnabled && (resumed || Stopwatch.GetElapsedTime(lastEnum) > TimeSpan.FromSeconds(5)))
             {
                 lastEnum = Stopwatch.GetTimestamp();
                 try { Sources.RefreshCameras(); } catch (Exception ex) when (ex is not OutOfMemoryException) { RuntimeLog.Error("enumerate", ex); }
@@ -970,6 +974,14 @@ public sealed partial class LanCameraNode : IAsyncDisposable
                 List<RemoteInput> remote;
                 lock (_gate) remote = [.. _remote.Values];
                 var now = Stopwatch.GetTimestamp();
+                if (resumed)
+                {
+                    // Do not interpret time asleep as an outage or repeat a subscription.
+                    lock (_gate) _paths.Clear();
+                    foreach (var input in remote) input.RefreshAfterResume(now);
+                    sampled = watched = now;
+                    continue;
+                }
                 UpdatePathEstimates(remote, Stopwatch.GetElapsedTime(sampled, now));
                 sampled = now;
                 if (Stopwatch.GetElapsedTime(watched, now) < TimeSpan.FromSeconds(1)) continue;

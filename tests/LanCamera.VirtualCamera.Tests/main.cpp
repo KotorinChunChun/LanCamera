@@ -3,6 +3,8 @@
 #include "vcam_test_util.h"
 #include <cstring>
 
+void CheckPeerSamples();
+
 namespace lcmtest {
 std::vector<TestCase>& Registry() { static std::vector<TestCase> r; return r; }
 static bool g_failed = false;
@@ -30,6 +32,12 @@ int main(int argc, char** argv) {
     if (!dll.module || !dll.get_class_object) {
         std::printf("cannot load %ls (0x%08lX)\n", dll.path.c_str(), GetLastError());
         return 2;
+    }
+    if (filter && !std::strcmp(filter, "--peer")) {
+        CheckPeerSamples();
+        MFShutdown();
+        CoUninitialize();
+        return lcmtest::CurrentFailed() ? 1 : 0;
     }
     if (dll.unregister_hkcu) dll.unregister_hkcu(); // leftovers of an aborted run
     int passed = 0, failed = 0, skipped = 0;

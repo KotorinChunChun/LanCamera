@@ -289,6 +289,45 @@ LCM_TEST("vcam.producer_frames_reach_samples") {
     LCM_CHECK(Percentile(lat, 0.5) < 50.0);
 }
 
+// Cross-process end-to-end check. Never select the installed camera or write registration.
+void CheckPeerSamples() {
+    wchar_t channel[96]{};
+    DWORD n = GetEnvironmentVariableW(L"LCM_PEER_CHANNEL", channel, ARRAYSIZE(channel));
+    LCM_CHECK(n > 0 && n < ARRAYSIZE(channel));
+    wchar_t tag[12]{};
+    n = GetEnvironmentVariableW(L"LCM_PEER_TAG", tag, ARRAYSIZE(tag));
+    LCM_CHECK(n > 0 && n < ARRAYSIZE(tag));
+    const auto expected = wcstoul(tag, nullptr, 10);
+    LCM_CHECK(expected > 0 && expected <= 65535);
+    Harness h;
+    LCM_CHECK_HR(h.Create(channel));
+    LCM_CHECK_HR(h.Start(0));
+    lcm_frame* frame = nullptr;
+    LCM_CHECK_HR(lcm_frame_alloc(1920, 1080, &frame));
+    std::unique_ptr<lcm_frame, decltype(&lcm_frame_release)> owned(frame, &lcm_frame_release);
+    lcm_frame_info data{};
+    LCM_CHECK_HR(lcm_frame_get_info(frame, &data));
+    std::vector<uint8_t> image;
+    int fresh = 0;
+    int64_t last = -1;
+    for (int i = 0; i < 150 && fresh < 20; ++i) {
+        SampleInfo s;
+        LCM_CHECK(h.GetSample(&s));
+        if (s.kind != kSampleNewFrame) continue;
+        LCM_CHECK(ReadNv12(s.sample.Get(), 1920, 1080, &image));
+        LCM_CHECK(image.size() >= 1920u * 1080u);
+        for (int y = 0; y < 1080; ++y)
+            std::copy_n(image.data() + y * 1920, 1920, data.y + y * data.stride);
+        lcm_meter_result m{};
+        LCM_CHECK_HR(lcm_meter_read(frame, nullptr, &m));
+        if (!m.valid) continue;
+        LCM_CHECK(m.source_tag == expected);
+        if (m.sequence > last) { ++fresh; last = m.sequence; }
+    }
+    LCM_METRIC("peer.fresh", fresh, "frames");
+    LCM_CHECK(fresh == 20);
+}
+
 LCM_TEST("vcam.frame_content_exact") {
     Harness h;
     LCM_CHECK_HR(h.Create());

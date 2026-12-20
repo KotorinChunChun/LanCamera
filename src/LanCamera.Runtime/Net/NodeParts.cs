@@ -621,6 +621,14 @@ internal sealed class RemoteInput : IDisposable
         }
     }
 
+    public void RefreshAfterResume(long now)
+    {
+        var receiver = Volatile.Read(ref _receiver);
+        if (_closed || receiver is null) return;
+        Interlocked.Exchange(ref _subscribedAt, now);
+        receiver.RequestKeyframe();
+    }
+
     public MediaReceiverStats? ReceiverStats => Volatile.Read(ref _receiver)?.Stats;
 
     /// <summary>Previous sample for the per-peer path estimate (owned by the node's housekeeping loop).</summary>

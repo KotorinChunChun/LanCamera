@@ -63,9 +63,12 @@ public sealed class BrokerPathTests
                 OutputChannel = null, ControlPort = 0, MediaPort = 0, DefaultQuality = QualityProfile.P540.Name };
             await using var a = new LanCameraNode(Path.Combine(root.FullName, "a"), profile with
             {
-                Role = NodeRole.Sender, TestSources = [new(1, 960, 540, 30, "A1")],
+                Role = NodeRole.Sender, TestSources = [new(1, 960, 540, 30, "same"), new(2, 960, 540, 30, "same")],
             });
-            await using var b = new LanCameraNode(Path.Combine(root.FullName, "b"), profile);
+            var runner = Environment.GetEnvironmentVariable("LCM_VCAM_TEST_RUNNER");
+            var channel = "LanCamera.Test.Peer." + Guid.NewGuid().ToString("N");
+            await using var b = new LanCameraNode(Path.Combine(root.FullName, "b"),
+                profile with { OutputChannel = runner is null ? null : channel });
             await using var c = new LanCameraNode(Path.Combine(root.FullName, "c"), profile);
             using var cert = DevCertificate.Create(TimeSpan.FromDays(1));
             var config = new BrokerConfig { AllowedDevices = [a.Identity.DeviceId, b.Identity.DeviceId, c.Identity.DeviceId] };
@@ -116,6 +119,44 @@ public sealed class BrokerPathTests
             Assert.Equal(left.Layers.Single(), bs.Snapshot().Program.Layers.Single());
             Assert.Equal(right.Layers.Single(), cs.Snapshot().Program.Layers.Single());
             Assert.Equal("C", cs.Snapshot().Preview.Id);
+            var second = a.LocalInput("test-2");
+            for (var i = 0; i < 2; ++i)
+            {
+                var before = Frames(c);
+                b.SetWanted([input, second, second]);
+                await Eventually(() => b.RemoteInputs().Any(x => x.Input == second && x.Frames > 5));
+                var requests = b.RemoteInputs().Single(x => x.Input == second).KeyframeRequests;
+                b.NotifyResume();
+                b.NotifyResume();
+                await Eventually(() => b.RemoteInputs().Any(x => x.Input == second && x.KeyframeRequests > requests));
+                await Eventually(() => a.Publications().Where(p => p.Key == second.CameraKey).Sum(p => p.Subscribers) == 1);
+                b.SetWanted([input]);
+                await Eventually(() => a.Publications().All(p => p.Key != second.CameraKey));
+                await Eventually(() => Frames(c) > before && Frames(b) > countB);
+                await Eventually(() => a.Sources.Find(second.CameraKey)!.Users == 0); // Publisher closes off the control thread.
+                Assert.Same(sessionB, b.Session(a.Identity.DeviceId));
+                Assert.Same(sessionC, c.Session(a.Identity.DeviceId));
+            }
+            if (runner is not null)
+            {
+                var full = Shot("full", 0, RectF.Full);
+                Assert.True(bs.Execute(new SetPreviewCommand("full", CommandSource.Desktop, full)).Ok);
+                Assert.True(bs.Execute(new TakeCommand("full-take", CommandSource.Desktop)).Ok);
+                var start = new System.Diagnostics.ProcessStartInfo(runner, "--peer")
+                    { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true };
+                start.Environment["LCM_PEER_CHANNEL"] = channel;
+                var tag = (Convert.ToUInt16(a.Identity.DeviceId[..4], 16) & 0xff00) | 1;
+                start.Environment["LCM_PEER_TAG"] = tag.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                using var reader = System.Diagnostics.Process.Start(start)!;
+                try
+                {
+                    await reader.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(20));
+                    var log = await reader.StandardOutput.ReadToEndAsync();
+                    Assert.True(reader.ExitCode == 0, log);
+                    Assert.Contains("peer.fresh", log, StringComparison.Ordinal);
+                }
+                finally { if (!reader.HasExited) reader.Kill(); }
+            }
         }
         finally { root.Delete(true); }
     }

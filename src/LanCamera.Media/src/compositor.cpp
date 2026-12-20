@@ -783,12 +783,11 @@ HRESULT lcm_compositor::Render(const lcm_scene_desc* a, const lcm_scene_desc* b,
 // ---------------------------------------------------------------------------
 
 LCM_API lcm_result LCM_CALL lcm_compositor_create(uint32_t flags, lcm_compositor** out_compositor) {
-    (void)flags; // no flags defined yet (reserved)
     if (!out_compositor) return E_POINTER;
     *out_compositor = nullptr;
     auto* c = new (std::nothrow) lcm_compositor();
     if (!c) return E_OUTOFMEMORY;
-    c->force_warp = GetEnv(L"LCM_COMPOSITOR_FORCE_WARP") == L"1";
+    c->force_warp = (flags & LCM_COMPOSITOR_FORCE_WARP) != 0 || GetEnv(L"LCM_COMPOSITOR_FORCE_WARP") == L"1";
     c->requested_mode = ModeFromEnv();
     HRESULT hr;
     {

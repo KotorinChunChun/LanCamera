@@ -93,7 +93,7 @@ public:
     Harness(const Harness&) = delete;
     Harness& operator=(const Harness&) = delete;
     // Creates a fresh source on a new channel (via DllGetClassObject -> IMFActivate).
-    HRESULT Create();
+    HRESULT Create(const std::wstring& test_channel = {});
     // Selects media type index (0 = 1080p, 1 = 720p) and starts; waits for the start events.
     HRESULT Start(DWORD type_index);
     HRESULT Stop();

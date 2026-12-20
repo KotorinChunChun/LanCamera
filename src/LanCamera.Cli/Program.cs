@@ -29,6 +29,7 @@ internal static class Program
             return args[0] switch
             {
                 "devices" => Devices(),
+                "local-check" => LocalCheck.Run(args[1..]),
                 "node" => await NodeAsync(args[1..]).ConfigureAwait(false),
                 "inspect" => Inspect(args[1..]),
                 "lab" => await Lab.RunAsync(args[1..]).ConfigureAwait(false),
@@ -56,6 +57,7 @@ internal static class Program
 
     private static int Usage()
     {
+        Console.WriteLine("lancam local-check [--physical]   offline 4K pattern or a single physical camera");
         Console.WriteLine("lancam devices | node --data DIR [--name N] [--role sender|receiver|both] [--mode shared|dedicated] [--test] [--control-port P] [--media-port P] [--remote-port P] [--test-source W:H:FPS:LABEL]... [--output CHANNEL|none] [--no-cameras] [--broker URL --broker-cert CER] | inspect --channel NAME [--width W --height H] [--seconds S] [--region x,y,w,h]");
         return 1;
     }

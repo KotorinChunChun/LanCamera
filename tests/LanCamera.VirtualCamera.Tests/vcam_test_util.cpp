@@ -118,10 +118,11 @@ bool EventPump::Ended() {
 Harness::Harness() = default;
 Harness::~Harness() { Shutdown(); }
 
-HRESULT Harness::Create() {
+HRESULT Harness::Create(const std::wstring& test_channel) {
     Dll& d = GetDll();
     if (!d.get_class_object || !d.set_channel) return E_FAIL;
-    channel = NewChannel();
+    channel = test_channel.empty() ? NewChannel() : test_channel;
+    if (!test_channel.empty() && channel.rfind(L"LanCamera.Test.Peer.", 0) != 0) return E_INVALIDARG;
     HRESULT hr = d.set_channel(channel.c_str());
     if (FAILED(hr)) return hr;
     ComPtr<IClassFactory> f;

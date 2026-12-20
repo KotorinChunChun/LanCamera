@@ -337,6 +337,7 @@ typedef struct lcm_compositor_info {
     double last_render_ms;    // GPU+readback time of the last render call
 } lcm_compositor_info;
 
+#define LCM_COMPOSITOR_FORCE_WARP 1u
 LCM_API lcm_result LCM_CALL lcm_compositor_create(uint32_t flags, struct lcm_compositor** out_compositor);
 // Sets / replaces the current image of an input slot. frame = NULL marks the
 // slot as missing: layers using it are drawn as the "接続待ち" placeholder.

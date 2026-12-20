@@ -79,6 +79,7 @@ public partial class App : Application
         }
         _main = new MainWindow(_host, data);
         _tray = new TrayIcon(_node, ShowMain, StopSending, Quit);
+        Microsoft.Win32.SystemEvents.PowerModeChanged += PowerChanged;
         _main.Show();
         if (Opt("--ui-snapshot") is { } snap) _ = _main.SnapshotAsync(Path.GetFullPath(snap));
     }
@@ -93,8 +94,14 @@ public partial class App : Application
 
     private void StopSending() => _node?.StopAllSending();
 
+    private void PowerChanged(object sender, Microsoft.Win32.PowerModeChangedEventArgs e)
+    {
+        if (e.Mode == Microsoft.Win32.PowerModes.Resume) _node?.NotifyResume();
+    }
+
     public async void Quit()
     {
+        Microsoft.Win32.SystemEvents.PowerModeChanged -= PowerChanged;
         _tray?.Dispose();
         _main?.SavePlacement();
         _main?.AllowClose();
