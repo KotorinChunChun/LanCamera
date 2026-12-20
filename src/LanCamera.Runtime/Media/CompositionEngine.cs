@@ -35,7 +35,8 @@ public sealed record CompositionStats(
     int OutputHeight,
     bool ConsumerActive,
     string Adapter,
-    bool GpuHardware);
+    bool GpuHardware,
+    bool OutputOwnerBusy = false);
 
 /// <summary>
 /// Receiver-side render loop. Program and preview are rendered from separate scene snapshots of the
@@ -62,6 +63,7 @@ public sealed class CompositionEngine : IDisposable
     private long _lastOutputCapture;
     private int _outW, _outH;
     private bool _consumerActive;
+    private bool _outputBusy;
     private string _adapter = "";
     private bool _gpuHw;
 
@@ -129,7 +131,7 @@ public sealed class CompositionEngine : IDisposable
         var l = _latency.Summary();
         var r = _render.Summary();
         return new(Interlocked.Read(ref _programFrames), Interlocked.Read(ref _updates), Interlocked.Read(ref _repeats), Interlocked.Read(ref _written),
-            l.P50, l.P95, l.Max, r.P50, r.P95, Interlocked.Read(ref _pacerSkipped), _outW, _outH, _consumerActive, _adapter, _gpuHw);
+            l.P50, l.P95, l.Max, r.P50, r.P95, Interlocked.Read(ref _pacerSkipped), _outW, _outH, _consumerActive, _adapter, _gpuHw, _outputBusy);
     }
 
     private void Run()
@@ -187,6 +189,13 @@ public sealed class CompositionEngine : IDisposable
         {
             var (w, h, active, open) = _writer.Request();
             _consumerActive = open && active;
+            var busy = _writer.OwnerBusy;
+            if (busy != _outputBusy)
+            {
+                _outputBusy = busy;
+                if (busy) RuntimeLog.Warn($"output channel {_writer.Channel} is owned by another process; not writing");
+                else RuntimeLog.Info($"output channel {_writer.Channel} acquired");
+            }
             if (open && w > 0 && h > 0 && (w != _outW || h != _outH))
             {
                 _outW = w;

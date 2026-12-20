@@ -8,6 +8,11 @@
 
 namespace lcvcam {
 
+namespace {
+// A writer whose heartbeat is older than this has stopped (crashed or hung): another process may take over.
+constexpr int64_t kOwnerStale100ns = 20'000'000;
+} // namespace
+
 int64_t Now100ns() {
     static LARGE_INTEGER freq = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f; }();
     LARGE_INTEGER c;
@@ -182,10 +187,23 @@ HRESULT Producer::EnsureOpen() {
             CloseHandle(m);
             continue;
         }
+        // Single writer per channel: a live writer of another process keeps the channel (its heartbeat is newer
+        // than 2 s). The claim is atomic so two processes opening at the same time can not both win.
+        const LONG me = static_cast<LONG>(GetCurrentProcessId());
+        const LONG owner = static_cast<LONG>(h->producer_pid);
+        const bool owner_alive = owner != 0 && owner != me && now - h->producer_heartbeat_100ns < kOwnerStale100ns;
+        if (owner_alive ||
+            InterlockedCompareExchange(reinterpret_cast<volatile LONG*>(&h->producer_pid), me, owner) != owner) {
+            owner_busy_ = true;
+            UnmapViewOfFile(h);
+            CloseHandle(m);
+            return S_FALSE;
+        }
+        owner_busy_ = false;
+        h->producer_heartbeat_100ns = now;
         mapping_ = m;
         header_ = h;
         next_seq_ = h->latest + 1;
-        h->producer_pid = GetCurrentProcessId();
         return S_OK;
     }
     return S_FALSE;
@@ -201,13 +219,29 @@ bool Producer::GetRequest(int32_t* width, int32_t* height, bool* active) {
     return true;
 }
 
+bool Producer::OwnsHeader() const {
+    return header_ && header_->producer_pid == static_cast<uint32_t>(GetCurrentProcessId());
+}
+
 void Producer::Heartbeat() {
-    if (header_) header_->producer_heartbeat_100ns = Now100ns();
+    if (!header_) return;
+    if (!OwnsHeader()) {
+        // Another writer took the channel over (we were stalled > 2 s): stop writing, retry later.
+        owner_busy_ = true;
+        Close();
+        return;
+    }
+    header_->producer_heartbeat_100ns = Now100ns();
 }
 
 HRESULT Producer::Write(const uint8_t* y, const uint8_t* uv, int32_t stride, int32_t width, int32_t height,
                         int64_t capture_100ns, int64_t frame_sequence, uint64_t origin_id, uint32_t flags) {
     if (!header_) return S_FALSE;
+    if (!OwnsHeader()) {
+        owner_busy_ = true;
+        Close();
+        return S_FALSE;
+    }
     if (!y || !uv || width <= 0 || height <= 0 || (width & 1) || (height & 1) || stride < width) return E_INVALIDARG;
     const uint64_t bytes = static_cast<uint64_t>(width) * height * 3 / 2;
     if (width > kMaxWidth || height > kMaxHeight || bytes > kMaxFrameBytes) return E_INVALIDARG;

@@ -92,33 +92,117 @@ LCM_TEST("devices.hardware_key") {
     LCM_CHECK(HardwareKeyFromSymlink(L"garbage").empty());
 }
 
-LCM_TEST("devices.pick_best_format") {
-    auto F = [](int idx, const char* cc, int w, int h, int num, int den) {
-        return lcm_format{idx, LCM_FOURCC(cc[0], cc[1], cc[2], cc[3]), w, h, num, den};
-    };
-    {
-        // 4K30 wins over 1080p60 and 4K15; MJPG preferred over H264 at equal size and rate.
-        std::vector<lcm_format> v{F(0, "YUY2", 640, 480, 30, 1), F(1, "MJPG", 1920, 1080, 60, 1), F(2, "H264", 3840, 2160, 30, 1),
-                                  F(3, "MJPG", 3840, 2160, 30, 1), F(4, "YUY2", 3840, 2160, 15, 1)};
-        LCM_CHECK(PickBestFormat(v.data(), static_cast<int>(v.size())) == 3);
-    }
-    {
-        // Only 4K15: 1080p30 wins (exact 30 fps preferred), YUY2 over MJPG.
-        std::vector<lcm_format> v{F(0, "MJPG", 3840, 2160, 15, 1), F(1, "MJPG", 1920, 1080, 30, 1), F(2, "YUY2", 1920, 1080, 30, 1)};
-        LCM_CHECK(PickBestFormat(v.data(), static_cast<int>(v.size())) == 2);
-    }
-    {
-        // 29.97 counts as 30.
-        std::vector<lcm_format> v{F(0, "MJPG", 1920, 1080, 30000, 1001), F(1, "MJPG", 1280, 720, 60, 1)};
-        LCM_CHECK(PickBestFormat(v.data(), static_cast<int>(v.size())) == 0);
-    }
-    {
-        // Neither: largest area, then highest rate.
-        std::vector<lcm_format> v{F(0, "MJPG", 1280, 720, 30, 1), F(1, "MJPG", 2560, 1440, 15, 1), F(2, "MJPG", 2560, 1440, 24, 1),
-                                  F(3, "YUY2", 640, 480, 30, 1)};
-        LCM_CHECK(PickBestFormat(v.data(), static_cast<int>(v.size())) == 2);
-    }
+namespace {
+
+lcm_format Fmt(int idx, const char* cc, int w, int h, int num, int den = 1) {
+    return lcm_format{idx, LCM_FOURCC(cc[0], cc[1], cc[2], cc[3]), w, h, num, den};
+}
+
+lcm::cap::FormatChoice Choose(const std::vector<lcm_format>& v) { return lcm::cap::ChooseFormat(v.data(), static_cast<int>(v.size())); }
+
+} // namespace
+
+LCM_TEST("format_choice.uhd30_over_fhd30") {
+    const auto c = Choose({Fmt(0, "MJPG", 1920, 1080, 30), Fmt(1, "MJPG", 3840, 2160, 30)});
+    LCM_CHECK(c.pick == 1 && c.reason == LCM_FORMAT_REASON_UHD);
+}
+
+LCM_TEST("format_choice.uhd15_loses_to_fhd30_with_reason") {
+    // 4K15 is deliberately not auto-selected over 1080p30; the reason records the 4K rate.
+    const auto c = Choose({Fmt(0, "MJPG", 3840, 2160, 15), Fmt(1, "MJPG", 1920, 1080, 30)});
+    LCM_CHECK(c.pick == 1);
+    LCM_CHECK(c.reason == LCM_FORMAT_REASON_FHD_UHD_LOW_RATE);
+    LCM_CHECK(std::fabs(c.uhd_best_fps - 15.0) < 1e-9);
+    LCM_CHECK(std::fabs(c.fhd_best_fps - 30.0) < 1e-9);
+}
+
+LCM_TEST("format_choice.uhd15_only_keeps_real_rate") {
+    const auto c = Choose({Fmt(0, "MJPG", 3840, 2160, 15), Fmt(1, "YUY2", 3840, 2160, 10)});
+    LCM_CHECK(c.pick == 0 && c.reason == LCM_FORMAT_REASON_FALLBACK);
+    LCM_CHECK(std::fabs(c.uhd_best_fps - 15.0) < 1e-9);
+}
+
+LCM_TEST("format_choice.uhd30_preferred_over_uhd60") {
+    // 4K30 over 4K60: the output is 30 fps, 60 fps only costs USB bandwidth and decode time.
+    const auto c = Choose({Fmt(0, "MJPG", 3840, 2160, 60), Fmt(1, "MJPG", 3840, 2160, 30), Fmt(2, "MJPG", 1920, 1080, 30)});
+    LCM_CHECK(c.pick == 1 && c.reason == LCM_FORMAT_REASON_UHD);
+    LCM_CHECK(std::fabs(c.uhd_best_fps - 60.0) < 1e-9);
+    // 4K60 only still counts as 4K at full rate.
+    const auto d = Choose({Fmt(0, "MJPG", 1920, 1080, 30), Fmt(1, "MJPG", 3840, 2160, 60)});
+    LCM_CHECK(d.pick == 1 && d.reason == LCM_FORMAT_REASON_UHD);
+}
+
+LCM_TEST("format_choice.fhd30_over_720p60") {
+    const auto c = Choose({Fmt(0, "MJPG", 1280, 720, 60), Fmt(1, "MJPG", 1920, 1080, 30)});
+    LCM_CHECK(c.pick == 1 && c.reason == LCM_FORMAT_REASON_FHD_NO_UHD);
+    LCM_CHECK(c.uhd_best_fps == 0);
+}
+
+LCM_TEST("format_choice.vga30_only") {
+    // This PC's USB2.0 Camera: YUY2 up to 640x480@30.
+    const auto c = Choose({Fmt(0, "YUY2", 640, 480, 30), Fmt(1, "YUY2", 320, 240, 30), Fmt(2, "YUY2", 640, 480, 15), Fmt(3, "YUY2", 160, 120, 30)});
+    LCM_CHECK(c.pick == 0 && c.reason == LCM_FORMAT_REASON_FALLBACK);
+    LCM_CHECK(c.uhd_best_fps == 0 && c.fhd_best_fps == 0);
+}
+
+LCM_TEST("format_choice.subtype_order_on_duplicates") {
+    // Equal size and rate: NV12 < YUY2 < MJPG < other < H264 (SubtypeRank), independent of list order.
+    auto c = Choose({Fmt(0, "H264", 3840, 2160, 30), Fmt(1, "MJPG", 3840, 2160, 30), Fmt(2, "YUY2", 3840, 2160, 30)});
+    LCM_CHECK(c.pick == 2);
+    c = Choose({Fmt(0, "MJPG", 1920, 1080, 30), Fmt(1, "H264", 1920, 1080, 30), Fmt(2, "NV12", 1920, 1080, 30), Fmt(3, "YUY2", 1920, 1080, 30)});
+    LCM_CHECK(c.pick == 2);
+    c = Choose({Fmt(0, "H264", 1920, 1080, 30), Fmt(1, "RGB3", 1920, 1080, 30)});
+    LCM_CHECK(c.pick == 1);
+    // Exact duplicates: the first one is kept.
+    c = Choose({Fmt(0, "MJPG", 1920, 1080, 30), Fmt(1, "MJPG", 1920, 1080, 30)});
+    LCM_CHECK(c.pick == 0);
+    // Existing mixed case: 4K30 MJPG over 1080p60, 4K30 H264 and 4K15 YUY2.
+    c = Choose({Fmt(0, "YUY2", 640, 480, 30), Fmt(1, "MJPG", 1920, 1080, 60), Fmt(2, "H264", 3840, 2160, 30), Fmt(3, "MJPG", 3840, 2160, 30),
+                Fmt(4, "YUY2", 3840, 2160, 15)});
+    LCM_CHECK(c.pick == 3 && c.reason == LCM_FORMAT_REASON_UHD);
+}
+
+LCM_TEST("format_choice.fractional_rates") {
+    // 29.97 (30000/1001) and 30.0003 (10000000/333333) count as 30.
+    auto c = Choose({Fmt(0, "MJPG", 3840, 2160, 30000, 1001), Fmt(1, "MJPG", 1920, 1080, 30)});
+    LCM_CHECK(c.pick == 0 && c.reason == LCM_FORMAT_REASON_UHD);
+    c = Choose({Fmt(0, "MJPG", 3840, 2160, 10000000, 333333), Fmt(1, "MJPG", 1920, 1080, 30)});
+    LCM_CHECK(c.pick == 0 && c.reason == LCM_FORMAT_REASON_UHD);
+    c = Choose({Fmt(0, "MJPG", 1920, 1080, 30000, 1001), Fmt(1, "MJPG", 1280, 720, 60)});
+    LCM_CHECK(c.pick == 0 && c.reason == LCM_FORMAT_REASON_FHD_NO_UHD);
+    // 29.97 and 30 at the same size are equal rates: the subtype decides.
+    c = Choose({Fmt(0, "MJPG", 1920, 1080, 30), Fmt(1, "YUY2", 1920, 1080, 30000, 1001)});
+    LCM_CHECK(c.pick == 1);
+    // 25 fps is not full rate: 4K25 loses to 1080p30.
+    c = Choose({Fmt(0, "MJPG", 3840, 2160, 25), Fmt(1, "MJPG", 1920, 1080, 30)});
+    LCM_CHECK(c.pick == 1 && c.reason == LCM_FORMAT_REASON_FHD_UHD_LOW_RATE);
+    LCM_CHECK(std::fabs(c.uhd_best_fps - 25.0) < 1e-9);
+}
+
+LCM_TEST("format_choice.fallback_order") {
+    // Neither 4K30 nor 1080p30: full rate first, then area, then rate.
+    auto c = Choose({Fmt(0, "MJPG", 1280, 720, 30), Fmt(1, "MJPG", 2560, 1440, 15), Fmt(2, "MJPG", 2560, 1440, 24), Fmt(3, "YUY2", 640, 480, 30)});
+    LCM_CHECK(c.pick == 0 && c.reason == LCM_FORMAT_REASON_FALLBACK);
+    c = Choose({Fmt(0, "MJPG", 2560, 1440, 15), Fmt(1, "MJPG", 2560, 1440, 24)});
+    LCM_CHECK(c.pick == 1);
+    // 4K15 next to 720p30: 720p30 (full rate first); the 4K rate is still reported.
+    c = Choose({Fmt(0, "MJPG", 3840, 2160, 15), Fmt(1, "MJPG", 1280, 720, 30)});
+    LCM_CHECK(c.pick == 1 && c.reason == LCM_FORMAT_REASON_FALLBACK && std::fabs(c.uhd_best_fps - 15.0) < 1e-9);
+    // 1080p15 only next to 720p30: same rule.
+    c = Choose({Fmt(0, "MJPG", 1920, 1080, 15), Fmt(1, "MJPG", 1280, 720, 30)});
+    LCM_CHECK(c.pick == 1 && std::fabs(c.fhd_best_fps - 15.0) < 1e-9);
+}
+
+LCM_TEST("format_choice.empty_and_invalid") {
+    LCM_CHECK(lcm::cap::ChooseFormat(nullptr, 0).pick == -1);
+    LCM_CHECK(lcm::cap::ChooseFormat(nullptr, 0).reason == LCM_FORMAT_REASON_NONE);
+    LCM_CHECK(Choose({}).pick == -1);
     LCM_CHECK(PickBestFormat(nullptr, 0) == -1);
+    // Zero sizes and zero / missing rates are ignored.
+    auto c = Choose({Fmt(0, "MJPG", 0, 0, 30), Fmt(1, "MJPG", 3840, 2160, 0, 0)});
+    LCM_CHECK(c.pick == -1 && c.reason == LCM_FORMAT_REASON_NONE && c.uhd_best_fps == 0);
+    c = Choose({Fmt(0, "MJPG", 3840, 2160, 30, 0), Fmt(1, "YUY2", 640, 480, 30)});
+    LCM_CHECK(c.pick == 1);
 }
 
 LCM_TEST("devices.enumerate_no_crash") {
@@ -271,6 +355,10 @@ LCM_TEST("capture.[camera] usb_camera_physical_formats_and_capture") {
     LCM_METRIC("capture.default.frames_dropped", st.frames_dropped, "frames");
     LCM_CHECK(st.state == LCM_CAPTURE_STATE_RUNNING);
     LCM_CHECK(st.native_subtype == fmts[best].subtype && st.width == fmts[best].width && st.height == fmts[best].height);
+    std::printf("    choice: reason=%d candidates=%d chosen=%dx%d uhd_best=%.2f fhd_best=%.2f\n", st.format_reason, st.format_count, st.chosen_width,
+                st.chosen_height, st.uhd_best_fps, st.fhd_best_fps);
+    LCM_CHECK(st.format_count == n && st.chosen_width == fmts[best].width && st.chosen_height == fmts[best].height);
+    LCM_CHECK(st.format_reason == lcm::cap::ChooseFormat(fmts, std::min(n, 256)).reason);
     LCM_CHECK(ctx.w == st.width && ctx.h == st.height);
     LCM_CHECK_MSG(ctx.after_close == 0, "%d callbacks after close", ctx.after_close.load());
     LCM_CHECK(ctx.bad == 0);

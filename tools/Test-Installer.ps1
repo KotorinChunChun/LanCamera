@@ -5,17 +5,21 @@
 .DESCRIPTION
   検査項目: perMachine (ALLUSERS=1), 版と UpgradeCode, Program Files への配置, 仮想カメラの COM 登録
   (HKLM, InprocServer32 = [#VirtualCamera.dll], ThreadingModel=Both, 自己登録なし), スタート メニューの
-  ショートカット, MajorUpgrade (ダウングレード禁止), .NET 10 Desktop Runtime の起動条件,
+  ショートカット, MajorUpgrade (ダウングレード禁止), .NET 10 共有フレームワークの起動条件 (ステージの
+  *.runtimeconfig.json が要求する全フレームワークに検査と日本語の中止メッセージがあること),
   ファイアウォール規則 (LanCamera.exe 単位・Private のみ・受信 TCP/UDP の 2 件), サービス登録なし, 署名 (任意)。
   1 件でも NG なら終了コード 1。
+  -Stage を省略すると MSI と同じフォルダーの stage を使う。
 .EXAMPLE
-  pwsh tools/Test-Installer.ps1 .artifacts/installer-test/out/LanCamera-0.0.1-x64.msi
+  pwsh tools/Test-Installer.ps1 .artifacts/v0.0.1/release/LanCamera-0.0.1-x64.msi
+  pwsh tools/Test-Installer.ps1 .artifacts/installer-test/out/LanCamera-0.0.1-x64.msi -Stage .artifacts/stage
   pwsh tools/Test-Installer.ps1 <msi> -Thumbprint 0123...   # 署名者の拇印も確認
 #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory, Position = 0)][string]$MsiPath,
-    [string]$Thumbprint = ''
+    [string]$Thumbprint = '',
+    [string]$Stage = ''   # staging folder the MSI was built from (default: <MSI folder>\stage)
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -29,6 +33,7 @@ $NET_FW_IP_PROTOCOL_UDP = 17
 
 $MsiPath = [IO.Path]::GetFullPath($MsiPath)
 if (-not (Test-Path -LiteralPath $MsiPath -PathType Leaf)) { throw "MSI が見つかりません: $MsiPath" }
+$Stage = [IO.Path]::GetFullPath($(if ($Stage) { $Stage } else { Join-Path (Split-Path -Parent $MsiPath) 'stage' }))
 
 $script:failures = 0
 $script:passes = 0
@@ -143,19 +148,55 @@ try {
     $down = @($lc | Where-Object Condition -eq 'NOT WIX_DOWNGRADE_DETECTED')
     Check 'ダウングレード禁止メッセージ (日本語)' ($down.Count -eq 1 -and $down[0].Description -match '[\u3040-\u30FF]') ($down | ForEach-Object Description)
 
-    # --- .NET 10 Desktop Runtime ----------------------------------------------------------
-    $net = @($lc | Where-Object Condition -match 'DOTNETDESKTOP10_CHECK')
-    Check '.NET 10 Desktop Runtime の起動条件 (日本語)' ($net.Count -eq 1 -and $net[0].Description -match '\.NET 10' -and $net[0].Description -match '[\u3040-\u30FF]') ($net | ForEach-Object Condition)
+    # --- .NET 10 shared frameworks ---------------------------------------------------------
+    # Required frameworks come from the stage's *.runtimeconfig.json (every exe, broker\ included), so a framework
+    # added to any project fails this check until the MSI gets a matching check + launch condition.
+    # Japanese name expected in each refusal message, per framework.
+    $fwMessage = @{
+        'Microsoft.NETCore.App'        = '\.NET ランタイム 10'
+        'Microsoft.WindowsDesktop.App' = '\.NET 10 デスクトップ ランタイム'
+        'Microsoft.AspNetCore.App'     = 'ASP\.NET Core ランタイム 10'
+    }
+    $required = [ordered]@{}   # framework name -> list of "file(version)"
+    if (Test-Path -LiteralPath $Stage -PathType Container) {
+        $rcFiles = @(Get-ChildItem -LiteralPath $Stage -Recurse -File -Filter '*.runtimeconfig.json')
+        Check "ステージの runtimeconfig.json あり" ($rcFiles.Count -gt 0) "$($rcFiles.Count) 件: $Stage"
+        foreach ($rc in $rcFiles) {
+            $relRc = [IO.Path]::GetRelativePath($Stage, $rc.FullName)
+            $opt = (Get-Content -LiteralPath $rc.FullName -Raw | ConvertFrom-Json).runtimeOptions
+            $list = @()
+            if ($opt.PSObject.Properties['frameworks']) { $list += @($opt.frameworks) }
+            if ($opt.PSObject.Properties['framework']) { $list += @($opt.framework) }
+            Check "${relRc}: 共有フレームワーク指定あり (framework-dependent)" ($list.Count -gt 0) (($list | ForEach-Object { "$($_.name) $($_.version)" }) -join ', ')
+            foreach ($f in $list) {
+                if (-not $required.Contains($f.name)) { $required[$f.name] = [Collections.Generic.List[string]]::new() }
+                $required[$f.name].Add("$relRc($($f.version))")
+            }
+        }
+    } else { Check "ステージ フォルダーあり (-Stage で指定)" $false $Stage }
+
     $netTable = $tables | Where-Object { $_ -like '*NetFxDotNetCheck*' } | Select-Object -First 1
-    if ($netTable) {
-        $nc = Get-Rows "SELECT ``RuntimeType``,``Platform``,``Version``,``RollForward``,``Property`` FROM ``$netTable``" @('RuntimeType', 'Platform', 'Version', 'RollForward', 'Property')
-        Check ".NET 検査: WindowsDesktop x64 10.0.0 (RollForward=minor)" ([bool]($nc | Where-Object { $_.Property -eq 'DOTNETDESKTOP10_CHECK' -and $_.Platform -eq 'x64' -and $_.Version -eq '10.0.0' -and $_.RollForward -eq 'minor' -and $_.RuntimeType -match 'WindowsDesktop|desktop' })) (($nc | ForEach-Object { "$($_.RuntimeType) $($_.Platform) $($_.Version) $($_.RollForward)" }) -join '; ')
-    } else { Check '.NET 検査テーブルあり' $false }
+    $nc = @(if ($netTable) { (Get-Rows "SELECT ``RuntimeType``,``Platform``,``Version``,``RollForward``,``Property`` FROM ``$netTable``" @('RuntimeType', 'Platform', 'Version', 'RollForward', 'Property')) | ForEach-Object { $_ } })
+    Check '.NET 検査テーブルあり' ([bool]$netTable) (($nc | ForEach-Object { "$($_.Property)=$($_.RuntimeType) $($_.Platform) $($_.Version) $($_.RollForward)" }) -join '; ')
+    foreach ($name in $required.Keys) {
+        $versions = @($required[$name] | ForEach-Object { [version]($_ -replace '^.*\(([^)]+)\)$', '$1') })
+        $maxVer = ($versions | Measure-Object -Maximum).Maximum
+        $needMajor = $maxVer.Major
+        # A check for this framework: x64, same major, not newer than what the exes ask for, roll forward within major.
+        $chk = @($nc | Where-Object {
+                $_.RuntimeType -eq $name -and $_.Platform -eq 'x64' -and $_.RollForward -eq 'minor' -and
+                ([version]$_.Version).Major -eq $needMajor -and [version]$_.Version -le ($versions | Measure-Object -Minimum).Minimum })
+        Check ".NET 検査: $name x64 $needMajor.x (RollForward=minor)" ($chk.Count -ge 1) ("必要: " + ($required[$name] -join ', '))
+        # A launch condition that refuses the install when that check did not succeed, with a Japanese message naming it.
+        $cond = @($lc | Where-Object { $c = $_; $chk | Where-Object { $c.Condition -eq "Installed OR $($_.Property) = `"0`"" } })
+        $pattern = $fwMessage[$name]
+        Check "起動条件: $name が無ければ中止 (日本語で名指し)" ($cond.Count -ge 1 -and $pattern -and ($cond | Where-Object { $_.Description -match $pattern -and $_.Description -match '[\u3040-\u30FF]' -and $_.Description -match 'x64' })) (($cond | ForEach-Object Condition) -join '; ')
+    }
     foreach ($s in 'InstallUISequence', 'InstallExecuteSequence') {
         $rows = Get-Rows "SELECT ``Action``,``Sequence`` FROM ``$s``" @('Action', 'Sequence')
-        $ca = $rows | Where-Object Action -like '*DotNetCompatibilityCheck*' | Select-Object -First 1
+        $cas = @($rows | Where-Object Action -like '*DotNetCompatibilityCheck*')
         $lcRow = $rows | Where-Object Action -eq 'LaunchConditions' | Select-Object -First 1
-        Check "${s}: .NET 検査が LaunchConditions より前" ($ca -and $lcRow -and [int]$ca.Sequence -lt [int]$lcRow.Sequence) "$($ca.Sequence) < $($lcRow.Sequence)"
+        Check "${s}: .NET 検査が LaunchConditions より前" ($cas.Count -ge 1 -and $lcRow -and -not ($cas | Where-Object { [int]$_.Sequence -ge [int]$lcRow.Sequence })) "$(($cas | ForEach-Object Sequence) -join ',') < $($lcRow.Sequence)"
     }
 
     # --- Firewall -------------------------------------------------------------------------

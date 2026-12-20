@@ -52,15 +52,18 @@ public sealed partial class LanCameraNode : IAsyncDisposable
             Composition = new CompositionEngine(Switcher, new CompositionOptions { OutputChannel = Profile.OutputChannel });
             Switcher.StateChanged += snap =>
             {
-                // Whatever placed an input in the preview (desktop, hotkey, phone, API), start receiving it now
-                // so the following Take is ready.
-                List<InputRef> next;
+                // Whatever placed an input in the preview (desktop, hotkey, phone, API) is received now so the
+                // following Take is ready, and whatever is on program (or fading in/out) keeps being received even
+                // if the user unticks it (review R1). These scene inputs are NOT added to the user's explicit list,
+                // so they are neither persisted nor restored at the next start (review R2).
+                var scene = SceneInputs(snap);
+                bool changed;
                 lock (_gate)
                 {
-                    var missing = snap.Preview.Layers.Select(l => l.Input).Where(i => !_wanted.Contains(i)).Distinct().ToList();
-                    next = missing.Count == 0 ? [] : [.. _wanted, .. missing];
+                    changed = !scene.SetEquals(_sceneInputs);
+                    if (changed) _sceneInputs = scene;
                 }
-                if (next.Count > 0) SetWanted(next);
+                if (changed) ApplyWanted();
                 ReplanQuality();
             };
         }
@@ -134,11 +137,20 @@ public sealed partial class LanCameraNode : IAsyncDisposable
 
         Composition?.Start();
         StartVirtualCamera();
-        foreach (var s in Profile.Subscriptions)
-            if (InputRef.TryParse(s, out var r)) _wanted.Add(r);
+        // Dedicated PC: prepare last session's inputs in advance. Shared business PC: capture nothing until the
+        // user (or a scene) asks for it again (design 2: 未使用時の撮影停止; review R2). The saved list is kept.
+        if (Profile.Mode == OperatingMode.Dedicated)
+        {
+            foreach (var s in Profile.Subscriptions)
+                if (InputRef.TryParse(s, out var r)) _wanted.Add(r);
+        }
+        else if (Profile.Subscriptions.Count > 0)
+        {
+            RuntimeLog.Info($"shared mode: {Profile.Subscriptions.Count} saved input(s) not restored at start");
+        }
         foreach (var (id, ep) in LoadKnownEndpoints())
-            if (Trust.TryGet(id, out _)) EnsureLink(id).AddEndpoint(ep);
-        foreach (var p in Profile.ManualPeers) EnsureLink(p.DeviceId).AddEndpoint(p.Host, p.Port);
+            if (Trust.TryGet(id, out _)) EnsureLink(id).AddEndpoint(ep, EndpointSource.Known);
+        foreach (var p in Profile.ManualPeers) EnsureLink(p.DeviceId).AddEndpoint(p.Host, p.Port, EndpointSource.Manual);
         foreach (var peer in Trust.Peers) EnsureLink(peer.DeviceId);
         ApplyWanted();
         // Sending nodes keep a warm encoder for the two top ladder levels (first frame and quality switch
@@ -172,7 +184,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
             Profile = Profile with { ManualPeers = peers };
             Profile.Save(ProfilePath);
         }
-        EnsureLink(deviceId).AddEndpoint(host, port);
+        EnsureLink(deviceId).AddEndpoint(host, port, EndpointSource.Manual);
         Changed?.Invoke();
     }
 
@@ -234,7 +246,8 @@ public sealed partial class LanCameraNode : IAsyncDisposable
             _links.TryGetValue(t.DeviceId, out var link);
             list.Add(new PeerView(t.DeviceId, t.DisplayName, s is not null && !s.Connection.IsClosed,
                 s?.Connection.RemoteEndPoint.ToString() ?? link?.EndpointsText ?? "", s?.PathKind.ToString() ?? "",
-                s?.Connection.LastRtt?.TotalMilliseconds, _peerInputs.GetValueOrDefault(t.DeviceId) ?? [], link?.LastError));
+                s?.Connection.LastRtt?.TotalMilliseconds, _peerInputs.GetValueOrDefault(t.DeviceId) ?? [], link?.LastError,
+                link?.CandidateCount ?? 0, link?.Reason));
         }
         return list;
     }
@@ -288,7 +301,9 @@ public sealed partial class LanCameraNode : IAsyncDisposable
             _sessions[peerId] = session;
         }
         var local = conn.LocalEndPoint?.Address ?? IPAddress.Loopback;
-        session.PathKind = PathSelector.Classify(NetworkInventory.LinkTypeFor(local), LocalLinkType.Other);
+        session.LocalLink = NetworkInventory.LinkTypeFor(local);
+        session.PathKind = PathSelector.Classify(session.LocalLink, LocalLinkType.Other); // refined by the peer's hello
+        EnsureLink(peerId).SessionStarted(conn.RemoteEndPoint, initiatedBySelf, session.LocalLink);
         conn.MessageReceived += (c, m) => _ = HandleMessageAsync(session, m);
         conn.Closed += (c, reason) => OnDisconnected(session, reason);
         RuntimeLog.Info($"connected {peerId[..8]} {(initiatedBySelf ? "out" : "in")} {conn.RemoteEndPoint}");
@@ -303,7 +318,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         _sessions.TryRemove(peerId, out _);
         RuntimeLog.Info($"disconnected {peerId[..8]} reason={reason}");
         EndPeer(peerId, reason);
-        if (_links.TryGetValue(peerId, out var link)) link.Wake();
+        if (_links.TryGetValue(peerId, out var link)) link.SessionEnded(reason);
     }
 
     private void EndPeer(string peerId, string reason)
@@ -329,7 +344,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
     {
         try
         {
-            var hello = new HelloBody(1, Profile.Name, Profile.Role.ToString(), s.PathKind.ToString(), MediaEndPoint!.Port, AdvertisedInputs(), false, ControlEndPoint?.Port ?? 0);
+            var hello = new HelloBody(1, Profile.Name, Profile.Role.ToString(), s.LocalLink.ToString(), MediaEndPoint!.Port, AdvertisedInputs(), false, ControlEndPoint?.Port ?? 0);
             await s.Connection.SendAsync(ControlMessage.Create(MessageTypes.Hello, hello), _cts.Token).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException or TransportProtocolException)
@@ -382,7 +397,8 @@ public sealed partial class LanCameraNode : IAsyncDisposable
                         if (h is null) return;
                         s.RemoteMediaPort = h.MediaPort;
                         if (h.ControlPort is > 0 and <= 65535) LearnEndpoint(s.Connection.RemoteDeviceId, new IPEndPoint(s.Connection.RemoteEndPoint.Address, h.ControlPort));
-                        if (Enum.TryParse<PathKind>(h.Link, out _)) { }
+                        // The hello carries the sender's local link type; with ours it gives the path kind (e.g. wired+Wi-Fi).
+                        if (Enum.TryParse<LocalLinkType>(h.Link, out var remoteLink) && Enum.IsDefined(remoteLink)) s.PathKind = PathSelector.Classify(s.LocalLink, remoteLink);
                         _peerInputs[s.Connection.RemoteDeviceId] = h.Inputs ?? [];
                         Changed?.Invoke();
                         ResubscribePeer(s.Connection.RemoteDeviceId);
@@ -724,13 +740,54 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         get { lock (_gate) return [.. _wanted]; }
     }
 
+    private HashSet<InputRef> _sceneInputs = [];
+
+    /// <summary>Inputs the program, the preview or a running transition refer to: these are always received.</summary>
+    public static HashSet<InputRef> SceneInputs(SwitcherSnapshot snap)
+    {
+        ArgumentNullException.ThrowIfNull(snap);
+        var set = new HashSet<InputRef>(snap.Program.Inputs);
+        set.UnionWith(snap.Preview.Inputs);
+        if (snap.TransitionTarget is { } t) set.UnionWith(t.Inputs);
+        return set;
+    }
+
+    /// <summary>Inputs actually received/captured now: the explicit selection plus every scene input.</summary>
+    public IReadOnlyCollection<InputRef> ActiveInputs
+    {
+        get { lock (_gate) return [.. _wanted.Union(_sceneInputs)]; }
+    }
+
+    /// <summary>True when the input is on program or in a running transition (protected from unticking).</summary>
+    public bool IsOnAir(InputRef input)
+    {
+        if (Switcher?.Snapshot() is not { } s) return false;
+        return s.Program.Inputs.Contains(input) || (s.TransitionTarget?.Inputs.Contains(input) ?? false);
+    }
+
     public InputRef LocalInput(string key) => new(Identity.DeviceId, key);
 
+    private readonly object _applyGate = new();
+
+    /// <summary>
+    /// Brings captures, feeds and subscriptions in line with the explicit selection plus the scene inputs.
+    /// Serialized: two concurrent passes (e.g. a scene change dropping a local input while the next one re-adds
+    /// it) could otherwise release a capture right after the other pass re-acquired it, leaving the input
+    /// wanted but never fed again.
+    /// </summary>
     private void ApplyWanted()
     {
         if (Composition is null) return;
+        lock (_applyGate) ApplyWantedCore();
+        ReplanQuality();
+        Changed?.Invoke();
+    }
+
+    private void ApplyWantedCore()
+    {
+        if (Composition is null) return;
         HashSet<InputRef> wanted;
-        lock (_gate) wanted = [.. _wanted];
+        lock (_gate) wanted = [.. _wanted.Union(_sceneInputs)];
         // Local inputs: one capture shared with sending (提案3).
         foreach (var w in wanted.Where(w => w.DeviceId == Identity.DeviceId))
         {
@@ -782,8 +839,6 @@ public sealed partial class LanCameraNode : IAsyncDisposable
             Composition.UnregisterFeed(d.Input);
             _ = d.CloseAsync();
         }
-        ReplanQuality();
-        Changed?.Invoke();
     }
 
     private void ResubscribePeer(string peerId)
@@ -820,6 +875,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
                 if (!_paths.TryGetValue(g.Key, out est!)) _paths[g.Key] = est = new PathEstimator();
             }
             var kbps = bytes * 8 / 1000 / elapsed.TotalSeconds;
+            if (_links.TryGetValue(g.Key, out var link)) link.ReportLoss(lost / (packets + lost));
             if (est.Update(elapsed, kbps, lost / (packets + lost), Profile.ReceiveBudgetKbps))
             {
                 RuntimeLog.Info($"path {g.Key[..8]} cap={(est.CapKbps is { } c ? $"{c}kbps" : "none")} (received {kbps:0}kbps, loss {lost / (packets + lost):P1})");
@@ -887,6 +943,8 @@ public sealed partial class LanCameraNode : IAsyncDisposable
                 lock (_gate) remote = [.. _remote.Values];
                 foreach (var r in remote) r.Watchdog();
                 UpdatePathEstimates(remote, TimeSpan.FromSeconds(1));
+                foreach (var (peerId, link) in _links)
+                    if (Session(peerId) is { } session) link.ReportRtt(session.Connection.LastRtt);
                 BrokerTick();
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
@@ -910,7 +968,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
     {
         if (!Trust.TryGet(deviceId, out _)) return;
         if (Profile.TestProfile && !IPAddress.IsLoopback(ep.Address)) return;
-        EnsureLink(deviceId).AddEndpoint(ep);
+        EnsureLink(deviceId).AddEndpoint(ep, EndpointSource.Learned);
         if (_known.TryGetValue(deviceId, out var cur) && cur.Equals(ep)) return;
         _known[deviceId] = ep;
         try

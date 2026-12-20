@@ -664,7 +664,14 @@ LCM_TEST("vcam.provided_allocator") {
     }
     LCM_CHECK_MSG(CheckPlaceholder(img, 1920, 1080, why, sizeof(why)), "%s", why);
     held.clear();
-    // After release, pooled samples are used again.
+    // After release, pooled samples are used again. The allocator gets them back via
+    // the tracked-sample callback, so wait until its pool reports them free (the
+    // source only takes a pooled sample when that cannot block).
+    ComPtr<IMFVideoSampleAllocatorCallback> pool;
+    LCM_CHECK_HR(alloc.As(&pool));
+    LONG free_count = 0;
+    for (int i = 0; i < 200 && (FAILED(pool->GetFreeSampleCount(&free_count)) || free_count < 5); ++i) Sleep(5);
+    LCM_CHECK_MSG(free_count >= 5, "provided allocator has %ld free samples after release", free_count);
     const uint64_t before = h.Stats().allocator_fallbacks;
     for (int i = 0; i < 5; ++i) {
         SampleInfo s;
@@ -730,7 +737,21 @@ LCM_TEST("vcam.registration_api_unregistered") {
 LCM_TEST("vcam.dll_registration") {
     Dll& d = GetDll();
     const std::wstring hkcu_key = L"Software\\Classes\\CLSID\\" LCM_VCAM_SOURCE_CLSID_STRING;
-    if (!IsElevated()) {
+    // Machine-wide registration present (installed by the MSI or Register-VirtualCamera.ps1):
+    // check it through the registration API and leave it untouched (no DllRegisterServer /
+    // DllUnregisterServer calls, nothing written to HKLM).
+    wchar_t machine_dll[MAX_PATH * 2] = {};
+    DWORD machine_bytes = sizeof(machine_dll);
+    const bool machine = RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Classes\\CLSID\\" LCM_VCAM_SOURCE_CLSID_STRING L"\\InprocServer32", nullptr,
+                                      RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_SUBKEY_WOW6464KEY, nullptr, machine_dll, &machine_bytes) == ERROR_SUCCESS;
+    if (machine) {
+        const DWORD attr = GetFileAttributesW(machine_dll);
+        LCM_CHECK_MSG(attr != INVALID_FILE_ATTRIBUTES && !(attr & FILE_ATTRIBUTE_DIRECTORY), "machine registration points to a missing file: %ls", machine_dll);
+        LCM_CHECK(lcm_virtual_camera_source_registered() == 1);
+        std::printf("    SKIP DllRegisterServer / unregistered checks: registered machine-wide (%ls)\n", machine_dll);
+        HKEY k = nullptr;
+        LCM_CHECK(RegOpenKeyExW(HKEY_CURRENT_USER, hkcu_key.c_str(), 0, KEY_READ, &k) == ERROR_FILE_NOT_FOUND); // no stale test registration
+    } else if (!IsElevated()) {
         // Machine-wide registration needs elevation and must not silently fall back to HKCU.
         const HRESULT r = d.register_server();
         LCM_CHECK_MSG(r == HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED), "hr=0x%08X", static_cast<unsigned>(r));

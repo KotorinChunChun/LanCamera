@@ -155,7 +155,66 @@ public enum CaptureState
     Stopped = 6,
 }
 
-public sealed record CaptureStatistics(CaptureState State, string Subtype, int Width, int Height, double NominalFps, double MeasuredFps, long Delivered, long Dropped, bool HwDecode, int Restarts);
+/// <summary>
+/// Capture statistics. Width/Height are what actually arrives (after decode); ChosenWidth/ChosenHeight are what was
+/// requested from the device. Candidates is a compact list of the offered sizes with their best rate, Reason the
+/// native decision (<see cref="CaptureFormatReason"/>) and ReasonText the Japanese display text.
+/// </summary>
+public sealed record CaptureStatistics(CaptureState State, string Subtype, int Width, int Height, double NominalFps, double MeasuredFps, long Delivered, long Dropped, bool HwDecode, int Restarts,
+    int ChosenWidth = 0, int ChosenHeight = 0, int CandidateCount = 0, string Candidates = "", string Reason = "", string ReasonText = "");
+
+/// <summary>Mirrors LCM_FORMAT_REASON_*. The decision itself is made only in native code (ChooseFormat in cap_device_classify.h).</summary>
+public enum CaptureFormatReason
+{
+    None = 0,
+    Explicit = 1,
+    Uhd = 2,
+    FhdNoUhd = 3,
+    FhdUhdLowRate = 4,
+    Fallback = 5,
+}
+
+/// <summary>Display text for the native format choice (pure; no device access).</summary>
+public static class CaptureFormatText
+{
+    public static string Fps(double fps) => Math.Round(fps, 2).ToString("0.##", System.Globalization.CultureInfo.InvariantCulture);
+
+    public static string Size(int w, int h) => w == 3840 && h == 2160 ? "4K" : w == 1920 && h == 1080 ? "1080p" : $"{w}×{h}";
+
+    /// <summary>
+    /// Japanese reason, e.g. 「4K は 15fps のみのため 1080p30 で取得」. When the delivered size is smaller than the requested
+    /// one the text says so: an upscaled lower resolution is never reported as 4K input.
+    /// </summary>
+    public static string Reason(CaptureFormatReason reason, int chosenW, int chosenH, double chosenFps, double uhdBestFps, int deliveredW = 0, int deliveredH = 0)
+    {
+        var chosen = $"{Size(chosenW, chosenH)} {Fps(chosenFps)}fps";
+        var text = reason switch
+        {
+            CaptureFormatReason.Uhd => $"4K を優先して {chosen} で取得",
+            CaptureFormatReason.FhdNoUhd => $"4K 非対応のため {chosen} で取得",
+            CaptureFormatReason.FhdUhdLowRate => $"4K は {Fps(uhdBestFps)}fps のみのため {chosen} で取得",
+            CaptureFormatReason.Fallback when uhdBestFps > 0 => $"4K は {Fps(uhdBestFps)}fps のみのため {chosen} で取得",
+            CaptureFormatReason.Fallback => $"4K・1080p30 非対応のため {chosen} で取得",
+            CaptureFormatReason.Explicit => $"指定形式 {chosen} で取得",
+            _ => "取得できる形式がありません",
+        };
+        if (reason != CaptureFormatReason.None && deliveredW > 0 && deliveredH > 0 && (deliveredW < chosenW || deliveredH < chosenH))
+            text += $"（実際の入力は {deliveredW}×{deliveredH}）";
+        return text;
+    }
+
+    /// <summary>Offered sizes, largest first, each with its best rate: "3840×2160@15, 1920×1080@30, 640×480@30".</summary>
+    public static string Summary(IEnumerable<CaptureFormat> formats, int maxSizes = 6)
+    {
+        var sizes = formats.Where(f => f.Width > 0 && f.Height > 0 && f.Fps > 0)
+            .GroupBy(f => (f.Width, f.Height))
+            .Select(g => (g.Key.Width, g.Key.Height, Fps: g.Max(f => f.Fps)))
+            .OrderByDescending(x => (long)x.Width * x.Height).ThenByDescending(x => x.Fps)
+            .ToList();
+        var shown = string.Join(", ", sizes.Take(maxSizes).Select(x => $"{x.Width}×{x.Height}@{Fps(x.Fps)}"));
+        return sizes.Count > maxSizes ? $"{shown} ほか{sizes.Count - maxSizes}種" : shown;
+    }
+}
 
 /// <summary>Base for native objects that call back into managed code through a GCHandle.</summary>
 public abstract class NativeCallbackObject : IDisposable
@@ -211,7 +270,22 @@ public sealed unsafe class CameraCapture : NativeCallbackObject
     {
         if (Native == 0) return new(CaptureState.Stopped, "", 0, 0, 0, 0, 0, 0, false, 0);
         Lcm.lcm_capture_get_stats(Native, out var s);
-        return new((CaptureState)s.State, Lcm.FourCC(s.NativeSubtype), s.Width, s.Height, s.FpsDen == 0 ? 0 : (double)s.FpsNum / s.FpsDen, s.MeasuredFps, s.FramesDelivered, s.FramesDropped, s.HwDecode != 0, s.Restarts);
+        var nominal = s.FpsDen == 0 ? 0 : (double)s.FpsNum / s.FpsDen;
+        var reason = (CaptureFormatReason)s.FormatReason;
+        return new((CaptureState)s.State, Lcm.FourCC(s.NativeSubtype), s.Width, s.Height, nominal, s.MeasuredFps, s.FramesDelivered, s.FramesDropped, s.HwDecode != 0, s.Restarts,
+            s.ChosenWidth, s.ChosenHeight, s.FormatCount, CaptureFormatText.Summary(Formats()), reason.ToString(),
+            s.FormatCount == 0 && reason == CaptureFormatReason.None ? "" : CaptureFormatText.Reason(reason, s.ChosenWidth, s.ChosenHeight, nominal, s.UhdBestFps, s.Width, s.Height));
+    }
+
+    /// <summary>Candidate formats the device offered in the current (or last) session.</summary>
+    public IReadOnlyList<CaptureFormat> Formats()
+    {
+        if (Native == 0) return [];
+        var buf = new Lcm.Format[512];
+        int count;
+        fixed (Lcm.Format* p = buf)
+            if (Lcm.lcm_capture_get_formats(Native, p, buf.Length, out count) < 0) return [];
+        return buf.Take(Math.Min(count, buf.Length)).Select(f => new CaptureFormat(f.Index, Lcm.FourCC(f.Subtype), f.Width, f.Height, f.FpsNum, f.FpsDen)).ToList();
     }
 
     protected override void CloseNative(nint native) => Lcm.lcm_capture_close(native);
@@ -420,6 +494,9 @@ public sealed unsafe class VirtualCameraWriter : IDisposable
         Lcm.Check(hr, "lcm_vcam_writer_write");
         return hr == Lcm.SOk;
     }
+
+    /// <summary>Another live process owns this output channel; nothing is written until it stops (review R3).</summary>
+    public bool OwnerBusy => _native != 0 && Lcm.lcm_vcam_writer_owner_busy(_native) != 0;
 
     public (int Width, int Height, bool Active, bool Open) Request()
     {

@@ -13,6 +13,9 @@ internal sealed class PeerSession(ControlConnection connection, bool initiatedBy
     public bool InitiatedBySelf { get; } = initiatedBySelf;
     public int RemoteMediaPort { get; set; }
     public PathKind PathKind { get; set; } = PathKind.Unknown;
+
+    /// <summary>Kind of the local interface this connection leaves through (sent to the peer in the hello).</summary>
+    public LocalLinkType LocalLink { get; set; } = LocalLinkType.Other;
 }
 
 /// <summary>
@@ -82,45 +85,111 @@ internal sealed class Publication(string peerId, string key, long generation, Me
 }
 
 /// <summary>
-/// Keeps trying to connect to one trusted peer: last/manual endpoints first, then discovered and
-/// broker-provided ones. Exponential back-off 200 ms .. 3 s; woken immediately on disconnect.
+/// The single decision point for how to reach one trusted peer. Every endpoint source (previous successful, the
+/// peer's own hello, discovery, manual entry, broker hint) only adds candidates here; each connection round orders
+/// them with <see cref="PathSelector.RankForConnect"/> from what is knowable before connecting (local interface kind
+/// of the route, same subnet, measured RTT/loss while the endpoint was active, consecutive failures, last success)
+/// and tries them in that order. Exponential back-off 200 ms .. 3 s; woken immediately on disconnect.
+/// <para>
+/// While connected the active endpoint's quality is recorded (heartbeat RTT, media loss). The path is changed only
+/// after the current one failed: a make-before-break move to a better endpoint is not possible with the current
+/// session design (media addresses are bound to the control connection at subscribe time, a second control
+/// connection to the same peer is resolved by the duplicate tie-break and duplicate subscriptions are refused).
+/// </para>
 /// </summary>
 internal sealed class PeerLink : IDisposable
 {
-    private readonly LanCameraNode _node;
+    internal const int MaxEndpoints = 8;
+    private const double RttWeight = 0.3;
+
+    private readonly Func<bool> _isConnected;
+    private readonly Func<IPEndPoint, CancellationToken, Task<ControlConnection>> _connect;
+    private readonly Action<ControlConnection> _onConnected;
+    private readonly IRouteInspector _routes;
+    private readonly TimeProvider _time;
     private readonly object _gate = new();
-    private readonly List<IPEndPoint> _endpoints = [];
+    private readonly List<EndpointState> _endpoints = [];
     private readonly SemaphoreSlim _wake = new(0);
     private CancellationTokenSource? _cts;
+    private long _seq;
+    private EndpointState? _active;
+    private IPAddress? _activeAddress;
+    private bool _lastEndedByPathFailure;
+    private string? _reason;
 
     public PeerLink(LanCameraNode node, string deviceId)
+        : this(deviceId, () => node.Session(deviceId) is not null,
+            (ep, ct) => ControlConnector.ConnectAsync(ep, node.Identity, node.Trust, deviceId, ct),
+            c => node.OnConnected(c, initiatedBySelf: true), SystemRouteInspector.Instance, null)
     {
-        _node = node;
+    }
+
+    internal PeerLink(string deviceId, Func<bool> isConnected, Func<IPEndPoint, CancellationToken, Task<ControlConnection>> connect,
+        Action<ControlConnection> onConnected, IRouteInspector routes, TimeProvider? time)
+    {
         DeviceId = deviceId;
+        _isConnected = isConnected;
+        _connect = connect;
+        _onConnected = onConnected;
+        _routes = routes;
+        _time = time ?? TimeProvider.System;
     }
 
     public string DeviceId { get; }
     public string? LastError { get; private set; }
     public long Attempts { get; private set; }
 
-    public string EndpointsText
+    /// <summary>Per-attempt timeout (tests shorten it).</summary>
+    internal TimeSpan AttemptTimeout { get; init; } = TimeSpan.FromSeconds(3);
+
+    /// <summary>Raised before each connection attempt with the endpoint (tests observe the order).</summary>
+    internal event Action<IPEndPoint>? Attempting;
+
+    public int CandidateCount
     {
-        get { lock (_gate) return string.Join(", ", _endpoints); }
+        get { lock (_gate) return _endpoints.Count; }
     }
 
-    public void AddEndpoint(string host, int port)
+    /// <summary>Short Japanese reason of the last selection or switch, or null before the first one.</summary>
+    public string? Reason
+    {
+        get { lock (_gate) return _reason; }
+    }
+
+    /// <summary>Candidates in the order the next round would try them.</summary>
+    public string EndpointsText => string.Join(", ", Rank().Select(r => r.Candidate.Remote));
+
+    public void AddEndpoint(string host, int port, EndpointSource source)
     {
         if (!IPAddress.TryParse(host, out var a)) return;
-        AddEndpoint(new IPEndPoint(a, port));
+        AddEndpoint(new IPEndPoint(a, port), source);
     }
 
-    public void AddEndpoint(IPEndPoint ep)
+    public void AddEndpoint(IPEndPoint ep, EndpointSource source)
     {
+        ArgumentNullException.ThrowIfNull(ep);
         lock (_gate)
         {
-            _endpoints.RemoveAll(e => e.Equals(ep));
-            _endpoints.Insert(0, ep);
-            if (_endpoints.Count > 8) _endpoints.RemoveAt(_endpoints.Count - 1);
+            var e = _endpoints.Find(x => x.Endpoint.Equals(ep));
+            if (e is null)
+            {
+                e = new EndpointState(ep, source);
+                _endpoints.Add(e);
+            }
+            else if (e.Source != EndpointSource.Manual)
+            {
+                e.Source = source; // a manual entry stays manual (never evicted)
+            }
+            e.Seq = ++_seq;
+            while (_endpoints.Count > MaxEndpoints)
+            {
+                // Evict the weakest: never the active, last successful or manual one; most failures, then oldest.
+                var victim = _endpoints
+                    .Where(x => !x.LastSuccessful && x.Source != EndpointSource.Manual && !ReferenceEquals(x, _active))
+                    .OrderByDescending(x => x.Failures).ThenBy(x => x.Seq).FirstOrDefault()
+                    ?? _endpoints.Where(x => !ReferenceEquals(x, _active)).OrderBy(x => x.Seq).First();
+                _endpoints.Remove(victim);
+            }
         }
         Wake();
     }
@@ -128,6 +197,101 @@ internal sealed class PeerLink : IDisposable
     public void Wake()
     {
         if (_wake.CurrentCount == 0) _wake.Release();
+    }
+
+    /// <summary>Ranking of the current candidates (route lookups run outside the lock).</summary>
+    internal IReadOnlyList<(ConnectCandidate Candidate, double Score, string? Excluded)> Rank()
+    {
+        List<(IPEndPoint Ep, EndpointSource Source, long Seq, bool Last, int Failures, PathMetrics? History)> snap;
+        long newest;
+        lock (_gate)
+        {
+            snap = [.. _endpoints.Select(e => (e.Endpoint, e.Source, e.Seq, e.LastSuccessful, e.Failures, e.History))];
+            newest = _seq;
+        }
+        var candidates = new List<ConnectCandidate>(snap.Count);
+        foreach (var e in snap)
+        {
+            var route = _routes.Inspect(e.Ep.Address);
+            candidates.Add(new ConnectCandidate(e.Ep, route.Link, route.SameSubnet, e.Source, (int)(newest - e.Seq))
+            {
+                Routable = route.Routable,
+                LastSuccessful = e.Last,
+                ConsecutiveFailures = e.Failures,
+                History = e.History,
+                BreaksMeetingUplink = route.BreaksMeetingUplink,
+            });
+        }
+        return PathSelector.RankForConnect(candidates);
+    }
+
+    /// <summary>The node accepted a session with this peer (outgoing from this link or incoming from the peer).</summary>
+    public void SessionStarted(IPEndPoint remote, bool initiatedBySelf, LocalLinkType localLink)
+    {
+        ArgumentNullException.ThrowIfNull(remote);
+        lock (_gate)
+        {
+            _activeAddress = remote.Address;
+            _active = initiatedBySelf ? _endpoints.Find(e => e.Endpoint.Equals(remote)) : _endpoints.Find(e => e.Endpoint.Address.Equals(remote.Address));
+            if (!initiatedBySelf)
+            {
+                _reason = $"相手からの接続を使用（{PathSelector.LinkNameJa(localLink)}経由）";
+                _lastEndedByPathFailure = false;
+            }
+        }
+    }
+
+    /// <summary>The session ended. A heartbeat timeout or I/O error counts as a failure of the path that carried it,
+    /// so the next round prefers an alternative; an orderly close (peer restart, local stop) does not.</summary>
+    public void SessionEnded(string reason)
+    {
+        lock (_gate)
+        {
+            var pathFailure = reason is "heartbeat-timeout" or "io-error";
+            var a = _active ?? (_activeAddress is null ? null : _endpoints.Find(e => e.Endpoint.Address.Equals(_activeAddress)));
+            if (pathFailure && a is not null) a.Failures++;
+            _lastEndedByPathFailure = pathFailure;
+            _active = null;
+            _activeAddress = null;
+        }
+        Wake();
+    }
+
+    /// <summary>Heartbeat RTT of the active control connection (smoothed into the endpoint's record).</summary>
+    public void ReportRtt(TimeSpan? rtt)
+    {
+        if (rtt is not { } r) return;
+        lock (_gate)
+        {
+            var a = ActiveState();
+            if (a is null) return;
+            var old = a.History;
+            var ms = r.TotalMilliseconds;
+            var smoothed = old is null || double.IsNaN(old.RttMs) ? ms : (1 - RttWeight) * old.RttMs + RttWeight * ms;
+            a.History = new PathMetrics(smoothed, double.NaN, old?.LossRate ?? double.NaN, double.NaN, null, _time.GetUtcNow());
+        }
+    }
+
+    /// <summary>Media loss fraction received from this peer over the last interval.</summary>
+    public void ReportLoss(double loss)
+    {
+        lock (_gate)
+        {
+            var a = ActiveState();
+            if (a is null) return;
+            var old = a.History;
+            var smoothed = old is null || double.IsNaN(old.LossRate) ? loss : (1 - RttWeight) * old.LossRate + RttWeight * loss;
+            a.History = new PathMetrics(old?.RttMs ?? double.NaN, double.NaN, smoothed, double.NaN, null, _time.GetUtcNow());
+        }
+    }
+
+    private EndpointState? ActiveState()
+    {
+        if (_active is not null && _endpoints.Contains(_active)) return _active;
+        if (_activeAddress is null) return null;
+        // Incoming session: the peer's listener endpoint arrives later with its hello.
+        _active = _endpoints.Find(e => e.Endpoint.Address.Equals(_activeAddress));
+        return _active;
     }
 
     public void Start(CancellationToken stopping)
@@ -141,54 +305,88 @@ internal sealed class PeerLink : IDisposable
         var delay = TimeSpan.FromMilliseconds(200);
         while (!ct.IsCancellationRequested)
         {
-            if (_node.Session(DeviceId) is not null)
+            if (_isConnected())
             {
                 delay = TimeSpan.FromMilliseconds(200);
                 try { await _wake.WaitAsync(TimeSpan.FromSeconds(2), ct).ConfigureAwait(false); } catch (OperationCanceledException) { return; }
                 continue;
             }
-            IPEndPoint[] eps;
-            lock (_gate) eps = [.. _endpoints];
-            var connected = false;
-            foreach (var ep in eps)
-            {
-                if (ct.IsCancellationRequested) return;
-                Attempts++;
-                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                timeout.CancelAfter(TimeSpan.FromSeconds(3));
-                try
-                {
-                    var conn = await ControlConnector.ConnectAsync(ep, _node.Identity, _node.Trust, DeviceId, timeout.Token).ConfigureAwait(false);
-                    _node.OnConnected(conn, initiatedBySelf: true);
-                    LastError = null;
-                    lock (_gate)
-                    {
-                        _endpoints.Remove(ep);
-                        _endpoints.Insert(0, ep);
-                    }
-                    connected = true;
-                    break;
-                }
-                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-                {
-                    LastError = "timeout";
-                }
-                catch (OperationCanceledException)
-                {
-                    return;
-                }
-                catch (TransportAuthenticationException ex)
-                {
-                    LastError = "auth: " + ex.Message;
-                }
-                catch (Exception ex) when (ex is System.Net.Sockets.SocketException or IOException or TransportProtocolException)
-                {
-                    LastError = ex.Message;
-                }
-            }
-            if (connected) continue;
+            if (await RoundAsync(ct).ConfigureAwait(false)) continue;
+            if (ct.IsCancellationRequested) return;
             try { await _wake.WaitAsync(delay, ct).ConfigureAwait(false); } catch (OperationCanceledException) { return; }
             delay = TimeSpan.FromMilliseconds(Math.Min(3000, delay.TotalMilliseconds * 2));
+        }
+    }
+
+    /// <summary>One connection round over the ranked candidates; true when connected.</summary>
+    private async Task<bool> RoundAsync(CancellationToken ct)
+    {
+        var ranking = Rank();
+        var excluded = ranking.Count(r => r.Excluded is not null);
+        var failedBefore = 0;
+        foreach (var (c, _, ex) in ranking)
+        {
+            if (ex is not null) continue;
+            if (ct.IsCancellationRequested) return false;
+            Attempts++;
+            Attempting?.Invoke(c.Remote);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(AttemptTimeout);
+            try
+            {
+                var conn = await _connect(c.Remote, timeout.Token).ConfigureAwait(false);
+                OnAttemptSucceeded(c, failedBefore, excluded);
+                _onConnected(conn);
+                LastError = null;
+                return true;
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                LastError = "timeout";
+            }
+            catch (OperationCanceledException)
+            {
+                return false;
+            }
+            catch (TransportAuthenticationException e)
+            {
+                LastError = "auth: " + e.Message;
+            }
+            catch (Exception e) when (e is System.Net.Sockets.SocketException or IOException or TransportProtocolException)
+            {
+                LastError = e.Message;
+            }
+            failedBefore++;
+            lock (_gate)
+            {
+                var s = _endpoints.Find(x => x.Endpoint.Equals(c.Remote));
+                if (s is not null) s.Failures++;
+            }
+        }
+        if (excluded > 0 && failedBefore == 0)
+            lock (_gate) _reason = $"会議回線を切る経路{excluded}件を除外";
+        return false;
+    }
+
+    private void OnAttemptSucceeded(ConnectCandidate c, int failedBefore, int excluded)
+    {
+        lock (_gate)
+        {
+            var switched = _lastEndedByPathFailure && c.LastSuccessful is false;
+            var text = (switched ? "切替（前の経路が切断）: " : "選択: ") + PathSelector.DescribeJa(c);
+            if (failedBefore > 0) text += $"（上位{failedBefore}件は接続失敗）";
+            if (excluded > 0) text += $"（会議回線を切る経路{excluded}件を除外）";
+            _reason = text;
+            _lastEndedByPathFailure = false;
+            foreach (var e in _endpoints) e.LastSuccessful = false;
+            var s = _endpoints.Find(x => x.Endpoint.Equals(c.Remote));
+            if (s is not null)
+            {
+                s.LastSuccessful = true;
+                s.Failures = 0;
+            }
+            _active = s;
+            _activeAddress = c.Remote.Address;
         }
     }
 
@@ -196,6 +394,16 @@ internal sealed class PeerLink : IDisposable
     {
         _cts?.Cancel();
         _cts?.Dispose();
+    }
+
+    private sealed class EndpointState(IPEndPoint endpoint, EndpointSource source)
+    {
+        public IPEndPoint Endpoint { get; } = endpoint;
+        public EndpointSource Source { get; set; } = source;
+        public long Seq { get; set; }
+        public bool LastSuccessful { get; set; }
+        public int Failures { get; set; }
+        public PathMetrics? History { get; set; }
     }
 }
 

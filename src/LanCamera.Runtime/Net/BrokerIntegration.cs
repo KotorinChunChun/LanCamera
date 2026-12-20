@@ -123,7 +123,7 @@ public sealed partial class LanCameraNode
             if (!IPEndPoint.TryParse(e, out var ep) || ep.Port <= 0) continue;
             if (Profile.TestProfile && !IPAddress.IsLoopback(ep.Address)) continue; // never leave the PC in tests
             if (ep.Address.Equals(IPAddress.Any) || ep.Address.Equals(IPAddress.Broadcast)) continue;
-            link.AddEndpoint(ep);
+            link.AddEndpoint(ep, Core.EndpointSource.Broker);
         }
         BrokerHintsAccepted++;
     }

@@ -31,8 +31,8 @@ internal static class Lab
         try
         {
             var A = await lab.StartNode("A", "sender", [$"--test-source", $"{res}:A1", "--test-source", $"{res}:A2", "--output", "none"]).ConfigureAwait(false);
-            var B = await lab.StartNode("B", "both", ["--test-source", $"{res}:B1", "--output", "LanCamera.Lab.B"]).ConfigureAwait(false);
-            var C = await lab.StartNode("C", "receiver", ["--output", "LanCamera.Lab.C"]).ConfigureAwait(false);
+            var B = await lab.StartNode("B", "both", ["--test-source", $"{res}:B1", "--output", ChanB]).ConfigureAwait(false);
+            var C = await lab.StartNode("C", "receiver", ["--output", ChanC]).ConfigureAwait(false);
             await LabRun.Pair(B, A).ConfigureAwait(false);
             await LabRun.Pair(C, A).ConfigureAwait(false);
             await LabRun.Pair(C, B).ConfigureAwait(false);
@@ -44,7 +44,7 @@ internal static class Lab
             var b1 = B.Input("test-1");
 
             // --- S1: B shows A1|A2 side by side; measure first frame, latency, stability.
-            using (var inspB = new VirtualCameraInspector("LanCamera.Lab.B", 1920, 1080))
+            using (var inspB = new VirtualCameraInspector(ChanB, 1920, 1080))
             {
                 var t0 = Stopwatch.GetTimestamp();
                 await B.Cmd(new JsonObject { ["cmd"] = "want", ["inputs"] = new JsonArray(a1, a2) }).ConfigureAwait(false);
@@ -66,7 +66,7 @@ internal static class Lab
             }
 
             // --- S2: C composes A1 + B1 independently of B; B must not offer A's decoded video.
-            using (var inspC = new VirtualCameraInspector("LanCamera.Lab.C", 1920, 1080))
+            using (var inspC = new VirtualCameraInspector(ChanC, 1920, 1080))
             {
                 var statusC = await C.Cmd(new JsonObject { ["cmd"] = "status" }).ConfigureAwait(false);
                 var offeredByB = statusC?["Peers"]?.AsArray().FirstOrDefault(p => p?["DeviceId"]?.GetValue<string>() == B.DeviceId)?["Inputs"]?.AsArray().Select(i => i?["Key"]?.GetValue<string>()).ToList() ?? [];
@@ -91,7 +91,17 @@ internal static class Lab
             // --- S3: preview edit never touches program; NotReady keeps program.
             {
                 var before = await B.Cmd(new JsonObject { ["cmd"] = "status" }).ConfigureAwait(false);
+                // Program (A1|A2 from S1) is read frame by frame while preview is edited, saved and recalled
+                // (review R1: comparing program IDs alone misses a cut with an unchanged ID).
+                using var inspS3 = new VirtualCameraInspector(ChanB, 1920, 1080);
+                Measure.WaitForTags(inspS3, [A.Tag(1), A.Tag(2)], [Left, Right], TimeSpan.FromSeconds(10));
+                var during = Task.Run(() => Measure.Run(inspS3, [Left, Right], TimeSpan.FromSeconds(4)));
                 await B.Cmd(new JsonObject { ["cmd"] = "preview", ["layout"] = "Single", ["inputs"] = new JsonArray(b1) }).ConfigureAwait(false);
+                await B.Cmd(new JsonObject { ["cmd"] = "adjust", ["input"] = b1, ["brightness"] = 0.2 }).ConfigureAwait(false);
+                await B.Cmd(new JsonObject { ["cmd"] = "save", ["sceneId"] = "s3-b1", ["name"] = "S3 B1" }).ConfigureAwait(false);
+                await B.Cmd(new JsonObject { ["cmd"] = "preview", ["layout"] = "SplitLeftRight", ["inputs"] = new JsonArray(b1, a1) }).ConfigureAwait(false);
+                await B.Cmd(new JsonObject { ["cmd"] = "recall", ["sceneId"] = "s3-b1" }).ConfigureAwait(false);
+                var programDuringEdits = await during.ConfigureAwait(false);
                 var mid = await B.Cmd(new JsonObject { ["cmd"] = "status" }).ConfigureAwait(false);
                 var bogus = $"{A.DeviceId}/cam-000000000000";
                 await B.Cmd(new JsonObject { ["cmd"] = "preview", ["layout"] = "Single", ["inputs"] = new JsonArray(bogus) }).ConfigureAwait(false);
@@ -105,6 +115,8 @@ internal static class Lab
                 {
                     ["programBefore"] = before?["Program"]?.DeepClone(),
                     ["programAfterPreviewEdit"] = mid?["Program"]?.DeepClone(),
+                    ["programOutputDuringEdits"] = programDuringEdits,
+                    ["programFramesUntouched"] = Clean(programDuringEdits) && HasTags(programDuringEdits, A.Tag(1), A.Tag(2)),
                     ["notReadyTake"] = notReady,
                     ["programAfterNotReady"] = after?["Program"]?.DeepClone(),
                     ["duplicateTake1"] = dup1,
@@ -114,10 +126,35 @@ internal static class Lab
                 };
             }
 
+            // --- S3b: unticking ("使用" off) the inputs on program must not cut program (review R1); they are
+            // released only after they leave program.
+            {
+                await B.Cmd(new JsonObject { ["cmd"] = "preview", ["layout"] = "SplitLeftRight", ["inputs"] = new JsonArray(a1, b1) }).ConfigureAwait(false);
+                await LabRun.TakeWhenReady(B, TimeSpan.FromSeconds(15)).ConfigureAwait(false);
+                using var inspB = new VirtualCameraInspector(ChanB, 1920, 1080);
+                Measure.WaitForTags(inspB, [A.Tag(1), B.Tag(1)], [Left, Right], TimeSpan.FromSeconds(10));
+                await B.Cmd(new JsonObject { ["cmd"] = "want", ["inputs"] = new JsonArray() }).ConfigureAwait(false);
+                var unticked = Measure.Run(inspB, [Left, Right], TimeSpan.FromSeconds(2));
+                var whileOnAir = await B.Cmd(new JsonObject { ["cmd"] = "status" }).ConfigureAwait(false);
+                await B.Cmd(new JsonObject { ["cmd"] = "preview", ["layout"] = "Single", ["inputs"] = new JsonArray(b1) }).ConfigureAwait(false);
+                await LabRun.TakeWhenReady(B, TimeSpan.FromSeconds(15)).ConfigureAwait(false);
+                await Task.Delay(500).ConfigureAwait(false);
+                var afterLeave = await B.Cmd(new JsonObject { ["cmd"] = "status" }).ConfigureAwait(false);
+                var active = Strings(afterLeave?["ActiveInputs"]);
+                report["s3b_untick_on_air"] = new JsonObject
+                {
+                    ["outputAfterUntick"] = unticked,
+                    ["programKept"] = Clean(unticked) && HasTags(unticked, A.Tag(1), B.Tag(1)),
+                    ["activeWhileOnAir"] = whileOnAir?["ActiveInputs"]?.DeepClone(),
+                    ["activeAfterLeavingProgram"] = afterLeave?["ActiveInputs"]?.DeepClone(),
+                    ["releasedAfterLeavingProgram"] = !active.Contains(a1) && active.Contains(b1),
+                };
+            }
+
             // --- S4: sender A restarts; B keeps output (placeholder in A's slots) and recovers.
             await B.Cmd(new JsonObject { ["cmd"] = "preview", ["layout"] = "SplitLeftRight", ["inputs"] = new JsonArray(a1, b1) }).ConfigureAwait(false);
             await LabRun.TakeWhenReady(B, TimeSpan.FromSeconds(15)).ConfigureAwait(false);
-            using (var inspB = new VirtualCameraInspector("LanCamera.Lab.B", 1920, 1080))
+            using (var inspB = new VirtualCameraInspector(ChanB, 1920, 1080))
             {
                 Measure.WaitForTags(inspB, [A.Tag(1), B.Tag(1)], [Left, Right], TimeSpan.FromSeconds(10));
                 var aPort = A.Control!.Split(':')[1];
@@ -138,7 +175,7 @@ internal static class Lab
             }
 
             // --- S5: emergency stop on A ends delivery immediately, B shows placeholder; resume recovers.
-            using (var inspB = new VirtualCameraInspector("LanCamera.Lab.B", 1920, 1080))
+            using (var inspB = new VirtualCameraInspector(ChanB, 1920, 1080))
             {
                 await A.Cmd(new JsonObject { ["cmd"] = "stop-sending" }).ConfigureAwait(false);
                 var stopped = Measure.Run(inspB, [Left, Right], TimeSpan.FromSeconds(3));
@@ -153,7 +190,50 @@ internal static class Lab
                     ["recoveredAfterResumeMs"] = back < 0 ? null : Math.Round(back),
                 };
             }
-            report["result"] = "completed";
+            // --- S6: restart of a receiver (review R2). Shared mode (default) prepares nothing at start; dedicated
+            // mode restores the saved inputs in advance. C saved [A1, B1] in S2.
+            {
+                await C.Kill().ConfigureAwait(false);
+                C = await lab.StartNode("C", "receiver", ["--output", ChanC]).ConfigureAwait(false);
+                await Task.Delay(1500).ConfigureAwait(false);
+                var shared = await C.Cmd(new JsonObject { ["cmd"] = "status" }).ConfigureAwait(false);
+                await C.Kill().ConfigureAwait(false);
+                C = await lab.StartNode("C", "receiver", ["--output", ChanC, "--mode", "dedicated"]).ConfigureAwait(false);
+                await Task.Delay(1500).ConfigureAwait(false);
+                var dedicated = await C.Cmd(new JsonObject { ["cmd"] = "status" }).ConfigureAwait(false);
+                var sharedActive = Strings(shared?["ActiveInputs"]);
+                var dedicatedActive = Strings(dedicated?["ActiveInputs"]);
+                report["s6_restart_mode"] = new JsonObject
+                {
+                    ["sharedActiveInputs"] = shared?["ActiveInputs"]?.DeepClone(),
+                    ["sharedRemote"] = shared?["Remote"]?.DeepClone(),
+                    ["dedicatedActiveInputs"] = dedicated?["ActiveInputs"]?.DeepClone(),
+                    ["sharedPreparesNothing"] = sharedActive.Count == 0 && (shared?["Remote"]?.AsArray().Count ?? 0) == 0,
+                    ["dedicatedRestores"] = dedicatedActive.Contains(a1) && dedicatedActive.Contains(b1),
+                };
+            }
+
+            // "completed" alone only means every step ran (review §4): the verdict also needs the video checks.
+            var checks = new JsonObject
+            {
+                ["s1_firstValidOutput"] = report["s1_split_A1_A2_on_B"]?["wantToFirstValidOutputMs"] is not null,
+                ["s1_steadyClean"] = Clean(report["s1_split_A1_A2_on_B"]?["steady"]),
+                ["s2_firstFrame"] = report["s2_C_composes_A1_B1"]?["firstFrameAfterTakeMs"] is not null,
+                ["s2_steadyClean"] = Clean(report["s2_C_composes_A1_B1"]?["steady"]),
+                ["s2_bOffersOnlyOwnSources"] = report["s2_C_composes_A1_B1"]?["bOffersOnlyOwnSources"]?.GetValue<bool>() == true,
+                ["s3_programUnchangedByPreview"] = JsonNode.DeepEquals(report["s3_preview_isolation"]?["programBefore"], report["s3_preview_isolation"]?["programAfterPreviewEdit"])
+                    && JsonNode.DeepEquals(report["s3_preview_isolation"]?["programBefore"], report["s3_preview_isolation"]?["programAfterNotReady"]),
+                ["s3_programFramesUntouched"] = report["s3_preview_isolation"]?["programFramesUntouched"]?.GetValue<bool>() == true,
+                ["s3b_programKept"] = report["s3b_untick_on_air"]?["programKept"]?.GetValue<bool>() == true,
+                ["s3b_released"] = report["s3b_untick_on_air"]?["releasedAfterLeavingProgram"]?.GetValue<bool>() == true,
+                ["s4_recovered"] = report["s4_sender_restart"]?["recoveredAfterSenderBackMs"] is not null,
+                ["s4_steadyClean"] = Clean(report["s4_sender_restart"]?["steadyAfterRecovery"]),
+                ["s5_recovered"] = report["s5_emergency_stop"]?["recoveredAfterResumeMs"] is not null,
+                ["s6_sharedPreparesNothing"] = report["s6_restart_mode"]?["sharedPreparesNothing"]?.GetValue<bool>() == true,
+                ["s6_dedicatedRestores"] = report["s6_restart_mode"]?["dedicatedRestores"]?.GetValue<bool>() == true,
+            };
+            report["checks"] = checks;
+            report["result"] = checks.All(c => c.Value?.GetValue<bool>() == true) ? "completed" : "failed";
         }
         catch (Exception ex) when (ex is TimeoutException or InvalidOperationException or IOException or JsonException or NativeMediaException)
         {
@@ -174,7 +254,7 @@ internal static class Lab
     private static async Task<int> RemoteDemoAsync(LabRun lab, string root, string res, int minutes, string port)
     {
         var A = await lab.StartNode("A", "sender", ["--test-source", $"{res}:A1", "--test-source", $"{res}:A2", "--output", "none"]).ConfigureAwait(false);
-        var B = await lab.StartNode("B", "both", ["--test-source", $"{res}:B1", "--output", "LanCamera.Lab.B", "--remote", "--remote-http", "--remote-port", port]).ConfigureAwait(false);
+        var B = await lab.StartNode("B", "both", ["--test-source", $"{res}:B1", "--output", ChanB, "--remote", "--remote-http", "--remote-port", port]).ConfigureAwait(false);
         await LabRun.Pair(B, A).ConfigureAwait(false);
         await LabRun.WaitConnected(B, 1).ConfigureAwait(false);
         await B.Cmd(new JsonObject { ["cmd"] = "want", ["inputs"] = new JsonArray(A.Input("test-1"), A.Input("test-2"), B.Input("test-1")) }).ConfigureAwait(false);
@@ -202,8 +282,8 @@ internal static class Lab
     private static async Task<int> NetworkScenariosAsync(LabRun lab, string root, string res, string scenario, int seconds, double minutes)
     {
         var A = await lab.StartNode("A", "sender", ["--test-source", $"{res}:A1", "--test-source", $"{res}:A2", "--output", "none"]).ConfigureAwait(false);
-        var B = await lab.StartNode("B", "both", ["--test-source", $"{res}:B1", "--output", "LanCamera.Lab.B"]).ConfigureAwait(false);
-        var C = await lab.StartNode("C", "receiver", ["--output", "LanCamera.Lab.C"]).ConfigureAwait(false);
+        var B = await lab.StartNode("B", "both", ["--test-source", $"{res}:B1", "--output", ChanB]).ConfigureAwait(false);
+        var C = await lab.StartNode("C", "receiver", ["--output", ChanC]).ConfigureAwait(false);
         await LabRun.Pair(B, A).ConfigureAwait(false);
         await LabRun.Pair(C, A).ConfigureAwait(false);
         await LabRun.Pair(C, B).ConfigureAwait(false);
@@ -213,8 +293,8 @@ internal static class Lab
         await LabRun.TakeWhenReady(B, TimeSpan.FromSeconds(15)).ConfigureAwait(false);
         await C.Cmd(new JsonObject { ["cmd"] = "preview", ["layout"] = "SplitLeftRight", ["inputs"] = new JsonArray(A.Input("test-1"), B.Input("test-1")) }).ConfigureAwait(false);
         await LabRun.TakeWhenReady(C, TimeSpan.FromSeconds(15)).ConfigureAwait(false);
-        using var inspB = new VirtualCameraInspector("LanCamera.Lab.B", 1920, 1080);
-        using var inspC = new VirtualCameraInspector("LanCamera.Lab.C", 1920, 1080);
+        using var inspB = new VirtualCameraInspector(ChanB, 1920, 1080);
+        using var inspC = new VirtualCameraInspector(ChanC, 1920, 1080);
         Measure.WaitForTags(inspB, [A.Tag(1), A.Tag(2)], [Left, Right], TimeSpan.FromSeconds(10));
         var report = new JsonObject { ["scenario"] = scenario, ["started"] = DateTimeOffset.Now.ToString("O") };
         if (scenario == "impair")
@@ -257,13 +337,17 @@ internal static class Lab
             var samples = 0;
             while (DateTime.UtcNow < until && !File.Exists(Path.Combine(root, "stop")))
             {
+                // B and C are measured at the same time, back to back: every output frame of the run is inspected
+                // (review §3.3; the earlier 5 s + 5 s per 30 s covered only ~17 %).
                 var row = new JsonObject { ["t"] = DateTimeOffset.Now.ToString("O") };
-                row["B"] = Measure.Run(inspB, [Left, Right], TimeSpan.FromSeconds(5));
-                row["C"] = Measure.Run(inspC, [Left, Right], TimeSpan.FromSeconds(5));
+                var mB = Task.Run(() => Measure.Run(inspB, [Left, Right], TimeSpan.FromSeconds(10)));
+                var mC = Task.Run(() => Measure.Run(inspC, [Left, Right], TimeSpan.FromSeconds(10)));
+                row["B"] = await mB.ConfigureAwait(false);
+                row["C"] = await mC.ConfigureAwait(false);
                 foreach (var n in new[] { A, B, C }) row["proc" + n.Name] = await n.Cmd(new JsonObject { ["cmd"] = "process" }).ConfigureAwait(false);
+                row["cpuTotalPercent"] = SystemCpu.Sample();
                 await File.AppendAllTextAsync(log, row.ToJsonString() + Environment.NewLine).ConfigureAwait(false);
                 samples++;
-                await Task.Delay(TimeSpan.FromSeconds(20)).ConfigureAwait(false);
             }
             report["samples"] = samples;
             report["statusB"] = await B.Cmd(new JsonObject { ["cmd"] = "status" }).ConfigureAwait(false);
@@ -273,6 +357,35 @@ internal static class Lab
         Console.WriteLine(Path.Combine(root, $"{scenario}-report.json"));
         return 0;
     }
+
+    /// <summary>No placeholder and no invalid region frame in a measurement.</summary>
+    private static bool Clean(JsonNode? m) =>
+        m is not null && Num(m["placeholderFrames"]) == 0 && Num(m["outputFrames"]) > 0 &&
+        (m["regions"]?.AsArray().All(r => Num(r?["invalidOrPlaceholder"]) == 0) ?? false);
+
+    private static double Num(JsonNode? n) =>
+        n is null ? -1 : double.Parse(n.ToJsonString(), CultureInfo.InvariantCulture);
+
+    /// <summary>Region i shows only tag i (the expected source in the expected place).</summary>
+    private static bool HasTags(JsonNode? m, params uint[] tags)
+    {
+        var regions = m?["regions"]?.AsArray();
+        if (regions is null || regions.Count < tags.Length) return false;
+        for (var i = 0; i < tags.Length; i++)
+        {
+            var seen = regions[i]?["tags"]?.AsObject();
+            if (seen is null || seen.Count != 1 || !seen.ContainsKey(tags[i].ToString("X4", CultureInfo.InvariantCulture))) return false;
+        }
+        return true;
+    }
+
+    private static List<string> Strings(JsonNode? n) => n?.AsArray().Select(x => x?.GetValue<string>() ?? "").ToList() ?? [];
+
+    // Output channels are unique per lab run: two labs in the same logon session (parallel work) must never
+    // share an inspection channel, or one would measure the other's video.
+    private static readonly string RunId = Guid.NewGuid().ToString("N")[..8];
+    private static readonly string ChanB = $"LanCamera.Lab.{RunId}.B";
+    private static readonly string ChanC = $"LanCamera.Lab.{RunId}.C";
 
     private static readonly Core.RectF Left = new(0f, 0.25f, 0.5f, 0.5f);
     private static readonly Core.RectF Right = new(0.5f, 0.25f, 0.5f, 0.5f);
@@ -539,5 +652,25 @@ internal static class Measure
                 ["latencyMsMax"] = s.Length == 0 ? null : Math.Round(s[^1], 1),
             };
         }
+    }
+}
+
+/// <summary>Whole-machine CPU use since the previous call (to tell external load from our own, review §3.3).</summary>
+internal static partial class SystemCpu
+{
+    private static long _idle, _kernel, _user;
+
+    [System.Runtime.InteropServices.LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    private static partial bool GetSystemTimes(out long idle, out long kernel, out long user);
+
+    public static double? Sample()
+    {
+        if (!GetSystemTimes(out var idle, out var kernel, out var user)) return null;
+        var di = idle - _idle;
+        var total = kernel - _kernel + (user - _user); // kernel time includes idle time
+        var first = _kernel == 0;
+        (_idle, _kernel, _user) = (idle, kernel, user);
+        return first || total <= 0 ? null : Math.Round(100.0 * (total - di) / total, 1);
     }
 }

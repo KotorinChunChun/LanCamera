@@ -36,15 +36,33 @@
     <MajorUpgrade DowngradeErrorMessage="より新しいバージョンの LanCamera が既にインストールされています。ダウングレードはできません。先に新しいバージョンをアンインストールしてください。" />
     <MediaTemplate EmbedCab="yes" />
 
-    <!-- .NET 10 Desktop Runtime (x64) check. Sets DOTNETDESKTOP10_CHECK to "0" when a compatible runtime
-         (10.x, roll forward within major 10) is installed. Runs before LaunchConditions in both sequences. -->
+    <!-- .NET 10 shared framework checks (x64). One check + one launch condition per framework listed in the
+         shipped *.runtimeconfig.json files (LanCamera.exe: NETCore + WindowsDesktop + AspNetCore;
+         lancam.exe and broker\LanCamera.Broker.exe: NETCore + AspNetCore), so the refusal message names the
+         missing runtime. Each sets its property to "0" when a compatible runtime (10.x, roll forward within
+         major 10) is installed. They run before LaunchConditions in both sequences.
+         tools/Test-Installer.ps1 cross-checks this list against the stage's runtimeconfig files. -->
+    <netfx:DotNetCompatibilityCheck Property="DOTNETCORE10_CHECK"
+                                    RuntimeType="core"
+                                    Platform="x64"
+                                    Version="10.0.0"
+                                    RollForward="minor" />
     <netfx:DotNetCompatibilityCheck Property="DOTNETDESKTOP10_CHECK"
                                     RuntimeType="desktop"
                                     Platform="x64"
                                     Version="10.0.0"
                                     RollForward="minor" />
+    <netfx:DotNetCompatibilityCheck Property="ASPNETCORE10_CHECK"
+                                    RuntimeType="aspnet"
+                                    Platform="x64"
+                                    Version="10.0.0"
+                                    RollForward="minor" />
+    <Launch Condition="Installed OR DOTNETCORE10_CHECK = &quot;0&quot;"
+            Message="LanCamera の実行には .NET ランタイム 10 (x64) が必要です。https://dotnet.microsoft.com/download/dotnet/10.0 から「.NET Desktop Runtime 10」(x64) をインストールしてから (.NET ランタイムも含まれます)、もう一度このインストーラーを実行してください。" />
     <Launch Condition="Installed OR DOTNETDESKTOP10_CHECK = &quot;0&quot;"
             Message="LanCamera の実行には .NET 10 デスクトップ ランタイム (x64) が必要です。https://dotnet.microsoft.com/download/dotnet/10.0 から「.NET Desktop Runtime 10」(x64) をインストールしてから、もう一度このインストーラーを実行してください。" />
+    <Launch Condition="Installed OR ASPNETCORE10_CHECK = &quot;0&quot;"
+            Message="LanCamera の実行には ASP.NET Core ランタイム 10 (x64) が必要です。https://dotnet.microsoft.com/download/dotnet/10.0 から「ASP.NET Core Runtime 10」の Windows 用 x64 インストーラーをインストールしてから、もう一度このインストーラーを実行してください。" />
 
     <Property Id="ARPNOMODIFY" Value="1" />
 

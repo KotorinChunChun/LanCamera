@@ -31,6 +31,13 @@ internal sealed class SettingsBuilder(MainWindow owner, NodeHost host, StackPane
         body.Children.Add(Line($"名前: {_node.Profile.Name}　役割: {_node.Profile.Role}"));
         body.Children.Add(Line($"端末ID: {_node.Identity.DeviceId}", sub: true));
         body.Children.Add(Line($"指紋: {Group(_node.Identity.FingerprintHex)}", sub: true));
+        var dedicated = new CheckBox
+        {
+            Content = "専用 PC（起動時に前回の入力を準備する。外すと使うときだけ撮影）",
+            IsChecked = _node.Profile.Mode == OperatingMode.Dedicated,
+        };
+        dedicated.Click += (_, _) => _node.UpdateProfile(p => p with { Mode = dedicated.IsChecked == true ? OperatingMode.Dedicated : OperatingMode.Shared });
+        body.Children.Add(dedicated);
         body.Children.Add(Line($"待受: 制御 {_node.ControlEndPoint}　映像 {_node.MediaEndPoint}{(_node.Profile.TestProfile ? "（試験プロファイル: この PC 内のみ）" : "")}", sub: true));
 
         // Pairing: accept

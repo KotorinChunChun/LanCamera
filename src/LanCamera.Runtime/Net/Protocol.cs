@@ -41,7 +41,8 @@ public sealed record PtzBody(string Key, string Axis, int Value);
 public sealed record PtzResultBody(bool Ok, string Reason);
 
 /// <summary>Snapshot of a connected or known peer for UIs.</summary>
-public sealed record PeerView(string DeviceId, string Name, bool Connected, string Endpoint, string PathKind, double? RttMs, IReadOnlyList<AdvertisedInput> Inputs, string? LastError);
+public sealed record PeerView(string DeviceId, string Name, bool Connected, string Endpoint, string PathKind, double? RttMs, IReadOnlyList<AdvertisedInput> Inputs, string? LastError,
+    int Candidates = 0, string? PathReason = null);
 
 /// <summary>Snapshot of a remote input subscription on the receiver.</summary>
 public sealed record RemoteInputView(InputRef Input, string Name, string Quality, bool Receiving, long Frames, long Lost, long Recovered, long Dropped, double CaptureToDecodeP50, double CaptureToDecodeP95, string State, long Delivered = 0, long Packets = 0, long DecodeFailures = 0, long QueueOverflows = 0, bool WaitingKeyframe = false, long KeyframeRequests = 0);

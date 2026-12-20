@@ -56,7 +56,7 @@ internal static class Program
 
     private static int Usage()
     {
-        Console.WriteLine("lancam devices | node --data DIR [--name N] [--role sender|receiver|both] [--test] [--control-port P] [--media-port P] [--remote-port P] [--test-source W:H:FPS:LABEL]... [--output CHANNEL|none] [--no-cameras] [--broker URL --broker-cert CER] | inspect --channel NAME [--width W --height H] [--seconds S] [--region x,y,w,h]");
+        Console.WriteLine("lancam devices | node --data DIR [--name N] [--role sender|receiver|both] [--mode shared|dedicated] [--test] [--control-port P] [--media-port P] [--remote-port P] [--test-source W:H:FPS:LABEL]... [--output CHANNEL|none] [--no-cameras] [--broker URL --broker-cert CER] | inspect --channel NAME [--width W --height H] [--seconds S] [--region x,y,w,h]");
         return 1;
     }
 
@@ -103,6 +103,7 @@ internal static class Program
         {
             Name = Opt(a, "--name") ?? profile.Name,
             Role = role,
+            Mode = Opt(a, "--mode") is { } mode ? Enum.Parse<OperatingMode>(mode, ignoreCase: true) : profile.Mode,
             TestProfile = test || profile.TestProfile,
             ControlPort = int.TryParse(Opt(a, "--control-port"), out var cp) ? cp : (test ? 0 : profile.ControlPort),
             MediaPort = int.TryParse(Opt(a, "--media-port"), out var mp) ? mp : (test ? 0 : profile.MediaPort),

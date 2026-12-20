@@ -5,6 +5,7 @@
 // offered as sendable inputs by default. Rules are conservative: anything that is
 // not clearly a hardware bus device is NOT physical (UNKNOWN when unsure).
 #pragma once
+#include <algorithm>
 #include <cwctype>
 #include <string>
 #include <utility>
@@ -105,32 +106,81 @@ inline int SubtypeRank(uint32_t fourcc) {
 
 inline double FormatFps(const lcm_format& f) { return f.fps_den > 0 ? static_cast<double>(f.fps_num) / f.fps_den : 0.0; }
 
-// Best format for format_index = -1: 3840x2160@30, else 1920x1080@30, else the
-// largest area and then the highest rate. Returns the position in the array or -1.
-inline int PickBestFormat(const lcm_format* items, int count) {
-    auto is30 = [](const lcm_format& f) { const double r = FormatFps(f); return r > 29.5 && r < 30.5; };
-    auto better_subtype = [](const lcm_format& a, const lcm_format& b) { return SubtypeRank(a.subtype) < SubtypeRank(b.subtype); };
+// A rate that counts as "30 fps" for the automatic choice: 30, 29.97 (30000/1001) and
+// driver rounding such as 30.0003 (10000000/333333). Higher rates also qualify.
+inline constexpr double kFullRateMinFps = 29.9;
+inline bool IsFullRate(double fps) { return fps >= kFullRateMinFps; }
+
+// Result of the automatic format choice (the single decision point; the managed
+// runtime always opens physical cameras with format_index = -1 and only displays this).
+struct FormatChoice {
+    int pick = -1;                          // position in the array, -1 if none
+    int32_t reason = LCM_FORMAT_REASON_NONE; // LCM_FORMAT_REASON_*
+    double uhd_best_fps = 0;                // best 3840x2160 rate offered (0 = no 4K)
+    double fhd_best_fps = 0;                // best 1920x1080 rate offered (0 = no 1080p)
+};
+
+// Ordering inside one candidate group. Full-rate formats first; among full-rate formats
+// the rate closest to 30 wins (4K60 is not taken over 4K30: the output is 30 fps and
+// 60 fps only costs USB bandwidth and decode time); below full rate the higher rate
+// wins. Then the subtype rank, then the earlier entry (stable).
+inline bool BetterRate(const lcm_format& a, const lcm_format& b) {
+    const double ra = FormatFps(a), rb = FormatFps(b);
+    const bool fa = IsFullRate(ra), fb = IsFullRate(rb);
+    if (fa != fb) return fa;
+    if (ra < rb - 0.01 || ra > rb + 0.01) return fa ? ra < rb : ra > rb;
+    return SubtypeRank(a.subtype) < SubtypeRank(b.subtype);
+}
+
+// Automatic choice for format_index = -1:
+//   1. 3840x2160 at >= 29.97 fps (UHD),
+//   2. else 1920x1080 at >= 29.97 fps (FHD_NO_UHD, or FHD_UHD_LOW_RATE when 4K exists only
+//      at a lower rate: 4K15 is deliberately not taken over 1080p30, the reason says so),
+//   3. else the best remaining format: full rate first, then the largest area, then the rate (FALLBACK).
+// Entries with a non-positive size or rate are ignored.
+inline FormatChoice ChooseFormat(const lcm_format* items, int count) {
+    FormatChoice r;
+    if (!items || count <= 0) return r;
+    auto valid = [](const lcm_format& f) { return f.width > 0 && f.height > 0 && FormatFps(f) > 0; };
+    for (int i = 0; i < count; ++i) {
+        const auto& f = items[i];
+        if (!valid(f)) continue;
+        if (f.width == 3840 && f.height == 2160) r.uhd_best_fps = (std::max)(r.uhd_best_fps, FormatFps(f));
+        if (f.width == 1920 && f.height == 1080) r.fhd_best_fps = (std::max)(r.fhd_best_fps, FormatFps(f));
+    }
     for (const auto [w, h] : {std::pair{3840, 2160}, std::pair{1920, 1080}}) {
         int best = -1;
         for (int i = 0; i < count; ++i) {
             const auto& f = items[i];
-            if (f.width == w && f.height == h && is30(f) && (best < 0 || better_subtype(f, items[best]))) best = i;
+            if (!valid(f) || f.width != w || f.height != h || !IsFullRate(FormatFps(f))) continue;
+            if (best < 0 || BetterRate(f, items[best])) best = i;
         }
-        if (best >= 0) return best;
+        if (best >= 0) {
+            r.pick = best;
+            r.reason = w == 3840 ? LCM_FORMAT_REASON_UHD : (r.uhd_best_fps > 0 ? LCM_FORMAT_REASON_FHD_UHD_LOW_RATE : LCM_FORMAT_REASON_FHD_NO_UHD);
+            return r;
+        }
     }
     int best = -1;
     for (int i = 0; i < count; ++i) {
         const auto& f = items[i];
-        if (f.width <= 0 || f.height <= 0) continue;
+        if (!valid(f)) continue;
         if (best < 0) { best = i; continue; }
         const auto& b = items[best];
+        const bool ff = IsFullRate(FormatFps(f)), fb = IsFullRate(FormatFps(b));
+        if (ff != fb) { if (ff) best = i; continue; }
         const int64_t af = static_cast<int64_t>(f.width) * f.height, ab = static_cast<int64_t>(b.width) * b.height;
         if (af != ab) { if (af > ab) best = i; continue; }
-        const double rf = FormatFps(f), rb = FormatFps(b);
-        if (rf > rb + 0.01) { best = i; continue; }
-        if (rf > rb - 0.01 && better_subtype(f, b)) best = i;
+        if (BetterRate(f, b)) best = i;
     }
-    return best;
+    if (best >= 0) {
+        r.pick = best;
+        r.reason = LCM_FORMAT_REASON_FALLBACK;
+    }
+    return r;
 }
+
+// Position of the automatic choice, or -1.
+inline int PickBestFormat(const lcm_format* items, int count) { return ChooseFormat(items, count).pick; }
 
 } // namespace lcm::cap

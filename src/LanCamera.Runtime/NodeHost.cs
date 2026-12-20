@@ -203,6 +203,8 @@ public sealed class NodeHost : IAsyncDisposable
             Sources = _node.Sources.Sources.Select(s => new { s.Key, s.DisplayName, Status = s.Status.ToString(), s.Present, s.Users, s.FrameCount, Allowed = s.Descriptor.ExplicitlyAllowed, Capture = s.CaptureStats }),
             Publications = _node.Publications(),
             Subscriptions = _node.Subscriptions.Count,
+            Wanted = _node.Wanted.Select(i => i.ToString()),
+            ActiveInputs = _node.ActiveInputs.Select(i => i.ToString()),
             Remote = _node.RemoteInputs(),
             Program = snap?.Program.Inputs.Select(i => i.ToString()),
             Preview = snap?.Preview.Inputs.Select(i => i.ToString()),

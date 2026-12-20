@@ -141,7 +141,7 @@ public sealed partial class LanCameraNode
             if (!trusted && !_discovered.ContainsKey(a.DeviceId) && _discovered.Count >= MaxDiscovered) PruneDiscovered();
             if (!trusted && _discovered.Count >= MaxDiscovered) continue;
             _discovered[a.DeviceId] = new DiscoveredDevice(a.DeviceId, SanitizeName(a.Name), ep, trusted, DateTimeOffset.UtcNow);
-            if (trusted) EnsureLink(a.DeviceId).AddEndpoint(ep);
+            if (trusted) EnsureLink(a.DeviceId).AddEndpoint(ep, LanCamera.Core.EndpointSource.Discovery);
         }
     }
 }

@@ -14,12 +14,12 @@ public static class NetworkInventory
         var list = new List<LocalInterface>();
         foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
         {
-            var addrs = ni.GetIPProperties().UnicastAddresses
-                .Select(a => a.Address)
-                .Where(a => a.AddressFamily is AddressFamily.InterNetwork or AddressFamily.InterNetworkV6 && !a.IsIPv6LinkLocal)
+            var unicast = ni.GetIPProperties().UnicastAddresses
+                .Where(a => a.Address.AddressFamily is AddressFamily.InterNetwork or AddressFamily.InterNetworkV6 && !a.Address.IsIPv6LinkLocal)
                 .ToList();
-            list.Add(new LocalInterface(ni.Id, ni.Name, Classify(ni.NetworkInterfaceType, ni.Description, ni.Name), addrs,
-                ni.OperationalStatus == OperationalStatus.Up, defaultRouteIfs.Contains(ni.Id)));
+            list.Add(new LocalInterface(ni.Id, ni.Name, Classify(ni.NetworkInterfaceType, ni.Description, ni.Name), [.. unicast.Select(a => a.Address)],
+                ni.OperationalStatus == OperationalStatus.Up, defaultRouteIfs.Contains(ni.Id))
+            { PrefixLengths = [.. unicast.Select(a => a.PrefixLength)] });
         }
         return list;
     }

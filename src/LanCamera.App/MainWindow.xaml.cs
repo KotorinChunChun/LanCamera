@@ -115,15 +115,45 @@ public partial class MainWindow : Window
         StopButton.Content = _node.SendingStopped ? "配信を再開" : "配信を停止";
         if (snap is not null)
         {
+            SyncFromPreview(snap);
             PreviewName.Text = snap.Preview.Name;
             ProgramName.Text = snap.TransitionTarget is null ? snap.Program.Name : $"{snap.Program.Name} → {snap.TransitionTarget.Name}";
             var st = _node.Composition?.Stats();
-            if (st is not null)
+            if (st is not null && st.OutputOwnerBusy)
+                ProgramStats.Text = "別の LanCamera が同じ出力に書き込み中のため、この端末からは出力していません";
+            else if (st is not null)
                 ProgramStats.Text = st.ProgramUpdates == 0 ? $"出力 {st.OutputWidth}×{st.OutputHeight}" : $"出力 {st.OutputWidth}×{st.OutputHeight}　遅延 {st.LatencyP50:0}ms（p95 {st.LatencyP95:0}）{(st.ConsumerActive ? "　会議アプリ使用中" : "")}";
         }
         RefreshInputs(snap);
         RefreshScenes();
         _overlayRefresh?.Invoke();
+    }
+
+    private long _syncedPreviewVersion = -1;
+
+    /// <summary>
+    /// The shared switcher is the single source of truth (review R6): when the phone, a hotkey or the API changed
+    /// the preview, the desktop's selection, layout and fade follow it before the next desktop edit.
+    /// </summary>
+    private void SyncFromPreview(SwitcherSnapshot snap)
+    {
+        if (snap.PreviewVersion == _syncedPreviewVersion) return;
+        _syncedPreviewVersion = snap.PreviewVersion;
+        var p = snap.Preview;
+        _selection.Clear();
+        _selection.AddRange(p.Inputs);
+        if (p.Layers.Count > 0 && _layout != p.Layout)
+        {
+            _layout = p.Layout;
+            UpdateLayoutButtons();
+        }
+        var fade = p.Transition.Kind == TransitionKind.Fade ? p.Transition.DurationMs : 0;
+        if (fade != _fadeMs)
+        {
+            _fadeMs = fade;
+            FadeButton.Content = FadeLabel();
+        }
+        _inputsSignature = "";
     }
 
     private static string RoleText(NodeRole r) => r switch { NodeRole.Sender => "送信", NodeRole.Receiver => "受信", _ => "送受信" };
@@ -191,6 +221,15 @@ public partial class MainWindow : Window
                     new DockPanel { Children = { use, new TextBlock { Text = i.State, Foreground = (Brush)FindResource("SubText"), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) } } },
                 },
             };
+            var adjust = new MenuItem { Header = "明るさ・色調…" };
+            var inputName = i.Name;
+            adjust.Click += (_, _) =>
+            {
+                if (_node.Switcher is not { } sw) return;
+                if (!_selection.Contains(input)) ToggleSelection(input); // correction is edited on the preview
+                new AdjustWindow(sw, input, inputName) { Owner = this }.Show();
+            };
+            border.ContextMenu = new ContextMenu { Items = { adjust } };
             border.MouseLeftButtonUp += (_, e) =>
             {
                 if (e.OriginalSource is DependencyObject d && FindParent<CheckBox>(d) is not null) return;
@@ -213,8 +252,21 @@ public partial class MainWindow : Window
     private void SetWanted(InputRef input, bool wanted)
     {
         var set = _node.Wanted.ToHashSet();
-        if (wanted) set.Add(input); else { set.Remove(input); _selection.Remove(input); }
+        var rebuild = false;
+        if (wanted) set.Add(input);
+        else
+        {
+            set.Remove(input);
+            rebuild = _selection.Remove(input);
+        }
         _node.SetWanted(set);
+        if (rebuild) RebuildPreview();
+        if (!wanted && _node.IsOnAir(input))
+        {
+            // Program is never cut by unticking (review R1): the input stays received until it leaves program.
+            Message.Text = "本番で使用中のため、本番から外れるまで受信を続けます";
+            Message.Foreground = (Brush)FindResource("Warn");
+        }
         _inputsSignature = "";
     }
 
@@ -319,7 +371,12 @@ public partial class MainWindow : Window
         int[] steps = [0, 300, 500, 1000, 2000];
         _fadeMs = steps[(Array.IndexOf(steps, _fadeMs) + 1) % steps.Length];
         FadeButton.Content = FadeLabel();
-        RebuildPreview();
+        var sw = _node.Switcher;
+        if (sw is null) return;
+        // Change only the transition of the latest preview: never rebuild it from a stale local selection.
+        var p = sw.Snapshot().Preview;
+        Report(sw.Execute(new SetPreviewCommand(Guid.NewGuid().ToString("N"), CommandSource.Desktop,
+            p with { Transition = _fadeMs > 0 ? new Transition(TransitionKind.Fade, _fadeMs) : Transition.Cut })));
     }
 
     private void OnSaveScene(object sender, RoutedEventArgs e)

@@ -73,6 +73,12 @@ LCM_API lcm_result LCM_CALL lcm_vcam_writer_get_request(lcm_vcam_writer* writer,
     return S_OK;
 }
 
+LCM_API int32_t LCM_CALL lcm_vcam_writer_owner_busy(lcm_vcam_writer* writer) {
+    if (!writer) return 0;
+    std::lock_guard<std::mutex> lock(writer->mutex);
+    return writer->producer.owner_busy() ? 1 : 0;
+}
+
 LCM_API void LCM_CALL lcm_vcam_writer_close(lcm_vcam_writer* writer) { delete writer; }
 
 LCM_API lcm_result LCM_CALL lcm_vcam_reader_create(const wchar_t* channel, int32_t width, int32_t height, lcm_vcam_reader** out_reader) {

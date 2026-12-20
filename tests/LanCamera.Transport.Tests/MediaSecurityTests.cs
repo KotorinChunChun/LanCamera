@@ -186,10 +186,26 @@ public class MediaSecurityTests
         rig.Relay.TowardsReceiver = d => (d[0] & 0x0F) == 1 ? [d, d] : [d];
         Rig.SendFrames(rig.Sender, 10);
         await ControlTests.WaitUntil(() => rig.Frames.Count == 10, TimeSpan.FromSeconds(3));
-        await Task.Delay(100);
+        // Every forwarded copy is either accepted once or rejected as a replay. Waiting for
+        // that balance (instead of a fixed delay) also covers retransmissions: when the
+        // relay thread is delayed the receiver may NACK a packet that is still on its way,
+        // and both copies of the retransmission are then replays of an accepted packet.
+        int ForwardedMedia()
+        {
+            lock (rig.Relay.Forwarded)
+            {
+                return rig.Relay.Forwarded.Count(d => (d[0] & 0x0F) == 1);
+            }
+        }
+        await ControlTests.WaitUntil(() =>
+        {
+            var s = rig.Receiver.Stats;
+            return s.PacketsReceived + s.ReplayRejected == ForwardedMedia();
+        }, TimeSpan.FromSeconds(3));
         var stats = rig.Receiver.Stats;
         Assert.Equal(10, rig.Frames.Count);
-        Assert.Equal(stats.PacketsReceived, stats.ReplayRejected);
+        Assert.True(stats.ReplayRejected >= stats.PacketsReceived, $"replays {stats.ReplayRejected} < accepted {stats.PacketsReceived}");
+        Assert.Equal(0, stats.DecryptFailures + stats.Malformed + stats.UnexpectedSource);
 
         // A packet from far outside the replay window is rejected too.
         byte[] first;
@@ -274,14 +290,22 @@ public class MediaSecurityTests
         Assert.Equal(0, Volatile.Read(ref requests));
 
         // The real receiver's request is honoured.
+        // The receiver's 100 ms rate-limit window starts inside the first RequestKeyframe,
+        // so a stopwatch started before it bounds the window from above.
+        var sinceFirst = Stopwatch.StartNew();
         rig.Receiver.RequestKeyframe();
-        await ControlTests.WaitUntil(() => Volatile.Read(ref requests) == 1, TimeSpan.FromSeconds(2));
-        var sw = Stopwatch.StartNew();
+        var sent = rig.Receiver.Stats.KeyframeRequestsSent;
         rig.Receiver.RequestKeyframe(); // rate-limited (100 ms)
-        await Task.Delay(50);
-        if (sw.ElapsedMilliseconds < 100)
+        var limited = rig.Receiver.Stats.KeyframeRequestsSent == sent;
+        if (sinceFirst.ElapsedMilliseconds < 100)
         {
-            Assert.Equal(1, Volatile.Read(ref requests));
+            // Checked where the limit is applied (nothing is sent), not by waiting for the network.
+            Assert.True(limited);
+        }
+        await ControlTests.WaitUntil(() => Volatile.Read(ref requests) >= 1, TimeSpan.FromSeconds(2));
+        if (limited)
+        {
+            Assert.Equal(1, Volatile.Read(ref requests)); // only one PLI was ever sent
         }
     }
 

@@ -161,8 +161,16 @@ typedef void(LCM_CALL* lcm_frame_callback)(void* user, lcm_frame* frame);
 #define LCM_CAPTURE_STATE_STOPPED     6
 typedef void(LCM_CALL* lcm_status_callback)(void* user, int32_t state, lcm_result hr);
 
+// Why the capture format was chosen (lcm_capture_stats.format_reason).
+#define LCM_FORMAT_REASON_NONE             0 // no usable format
+#define LCM_FORMAT_REASON_EXPLICIT         1 // format_index given by the caller
+#define LCM_FORMAT_REASON_UHD              2 // 3840x2160 at >= 29.97 fps
+#define LCM_FORMAT_REASON_FHD_NO_UHD       3 // 1920x1080 at >= 29.97 fps, no 4K offered
+#define LCM_FORMAT_REASON_FHD_UHD_LOW_RATE 4 // 1920x1080 at >= 29.97 fps, 4K offered only below 29.97 fps (uhd_best_fps)
+#define LCM_FORMAT_REASON_FALLBACK         5 // neither 4K30 nor 1080p30: best remaining (full rate, area, rate)
+
 typedef struct lcm_capture_config {
-    int32_t format_index;     // from lcm_device_formats; -1 = pick best (prefers 3840x2160@30, then 1920x1080@30)
+    int32_t format_index;     // from lcm_device_formats; -1 = automatic (3840x2160@30, then 1920x1080@30, then best remaining; see format_reason)
     int32_t reserved0;
     uint64_t origin_id;       // copied into every frame's origin_id
     uint32_t flags;           // reserved, 0
@@ -179,6 +187,12 @@ typedef struct lcm_capture_stats {
     int64_t frames_dropped;   // samples with gaps / errors
     int32_t hw_decode;        // 1 if MJPEG decode was hardware accelerated (best effort detection)
     int32_t restarts;         // number of automatic re-opens
+    // Format choice of the current session (filled when the device format is chosen).
+    int32_t chosen_width, chosen_height; // format requested from the device (width/height above are what arrives)
+    int32_t format_count;     // candidate formats offered by the device
+    int32_t format_reason;    // LCM_FORMAT_REASON_*
+    double uhd_best_fps;      // best 3840x2160 rate offered (0 = none)
+    double fhd_best_fps;      // best 1920x1080 rate offered (0 = none)
 } lcm_capture_stats;
 
 // Opens and starts capturing. Frames are NV12 with LCM_FRAME_FLAG_PHYSICAL_CAPTURE.
@@ -187,6 +201,8 @@ typedef struct lcm_capture_stats {
 LCM_API lcm_result LCM_CALL lcm_capture_open(const wchar_t* device_id, const lcm_capture_config* config,
     lcm_frame_callback on_frame, lcm_status_callback on_status, void* user, struct lcm_capture** out_capture);
 LCM_API lcm_result LCM_CALL lcm_capture_get_stats(struct lcm_capture* capture, lcm_capture_stats* out_stats);
+// Candidate formats the device offered in the current (or last) session; count may exceed capacity.
+LCM_API lcm_result LCM_CALL lcm_capture_get_formats(struct lcm_capture* capture, lcm_format* items, int32_t capacity, int32_t* count);
 LCM_API void LCM_CALL lcm_capture_close(struct lcm_capture* capture);
 
 // ---------------------------------------------------------------------------
@@ -349,6 +365,8 @@ LCM_API lcm_result LCM_CALL lcm_vcam_writer_create(const wchar_t* channel, struc
 LCM_API lcm_result LCM_CALL lcm_vcam_writer_write(struct lcm_vcam_writer* writer, const lcm_frame* frame);
 // Consumer's negotiated size (0 when unknown) and whether a consumer is attached and streaming.
 LCM_API lcm_result LCM_CALL lcm_vcam_writer_get_request(struct lcm_vcam_writer* writer, int32_t* width, int32_t* height, int32_t* consumer_active);
+// 1 while another live process owns the channel as writer (one writer per channel); this writer then writes nothing.
+LCM_API int32_t LCM_CALL lcm_vcam_writer_owner_busy(struct lcm_vcam_writer* writer);
 LCM_API void LCM_CALL lcm_vcam_writer_close(struct lcm_vcam_writer* writer);
 
 // Inspector (test consumer). Creates the channel in the Local\ namespace.

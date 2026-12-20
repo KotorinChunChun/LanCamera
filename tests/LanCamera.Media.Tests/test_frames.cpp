@@ -1,6 +1,7 @@
 // Frame / conversion / vcam channel tests. Copyright (c) 2026 KotorinChunChun. MIT License.
 #include "test_framework.h"
 #include "lancamera_media.h"
+#include "vcam_shm.h"
 #include <vector>
 
 LCM_TEST("frame.alloc_refcount_meta") {
@@ -63,6 +64,42 @@ LCM_TEST("vcam.channel_write_read_and_stale") {
     Sleep(120);
     LCM_CHECK(lcm_vcam_reader_read(r, 100, &alive, &got) == S_FALSE && alive == 0);
     lcm_vcam_writer_close(w);
+    lcm_vcam_reader_close(r);
+}
+
+// One writer per channel (review R3): a live writer of another process keeps the channel; a stale one is taken over.
+LCM_TEST("vcam.channel_single_writer") {
+    lcm_vcam_reader* r = nullptr;
+    LCM_CHECK_HR(lcm_vcam_reader_create(L"UnitTest-Owner", 640, 360, &r));
+    HANDLE m = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, L"Local\\LanCamera.VCam.UnitTest-Owner.Map");
+    LCM_CHECK(m != nullptr);
+    auto* h = static_cast<lcvcam::ChannelHeader*>(MapViewOfFile(m, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, sizeof(lcvcam::ChannelHeader)));
+    LCM_CHECK(h != nullptr);
+    // Pretend another live process (pid 4, System) is writing right now.
+    h->producer_pid = 4;
+    h->producer_heartbeat_100ns = lcm_clock_now_100ns();
+    lcm_vcam_writer* w = nullptr;
+    LCM_CHECK_HR(lcm_vcam_writer_create(L"UnitTest-Owner", &w));
+    lcm_frame* f = nullptr;
+    LCM_CHECK_HR(lcm_frame_alloc(640, 360, &f));
+    LCM_CHECK_HR(lcm_frame_set_meta(f, lcm_clock_now_100ns(), 7, 5, LCM_FRAME_FLAG_COMPOSITED));
+    LCM_CHECK(lcm_vcam_writer_write(w, f) == S_FALSE);
+    LCM_CHECK(lcm_vcam_writer_owner_busy(w) == 1);
+    LCM_CHECK(h->producer_pid == 4);
+    // The other writer stops: after its heartbeat is older than 2 s the channel can be taken over.
+    h->producer_heartbeat_100ns = lcm_clock_now_100ns() - 30'000'000;
+    Sleep(300); // EnsureOpen retries at most every 250 ms
+    LCM_CHECK(lcm_vcam_writer_write(w, f) == S_OK);
+    LCM_CHECK(lcm_vcam_writer_owner_busy(w) == 0);
+    LCM_CHECK(h->producer_pid == GetCurrentProcessId());
+    // A takeover by someone else while we write: we stop writing instead of interleaving frames.
+    h->producer_pid = 4;
+    LCM_CHECK(lcm_vcam_writer_write(w, f) == S_FALSE);
+    LCM_CHECK(lcm_vcam_writer_owner_busy(w) == 1);
+    lcm_frame_release(f);
+    lcm_vcam_writer_close(w);
+    UnmapViewOfFile(h);
+    CloseHandle(m);
     lcm_vcam_reader_close(r);
 }
 

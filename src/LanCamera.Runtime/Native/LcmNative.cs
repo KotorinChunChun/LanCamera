@@ -81,6 +81,8 @@ internal static unsafe partial class Lcm
         public double MeasuredFps;
         public long FramesDelivered, FramesDropped;
         public int HwDecode, Restarts;
+        public int ChosenWidth, ChosenHeight, FormatCount, FormatReason;
+        public double UhdBestFps, FhdBestFps;
     }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -184,6 +186,7 @@ internal static unsafe partial class Lcm
     public static partial int lcm_capture_open(string id, in CaptureConfig config,
         delegate* unmanaged[Cdecl]<nint, nint, void> onFrame, delegate* unmanaged[Cdecl]<nint, int, int, void> onStatus, nint user, out nint capture);
     [LibraryImport(Dll)] public static partial int lcm_capture_get_stats(nint capture, out CaptureStats stats);
+    [LibraryImport(Dll)] public static partial int lcm_capture_get_formats(nint capture, Format* items, int capacity, out int count);
     [LibraryImport(Dll)] public static partial void lcm_capture_close(nint capture);
 
     // --- test source / meter
@@ -219,6 +222,7 @@ internal static unsafe partial class Lcm
     [LibraryImport(Dll, StringMarshalling = StringMarshalling.Utf16)] public static partial int lcm_vcam_writer_create(string channel, out nint writer);
     [LibraryImport(Dll)] public static partial int lcm_vcam_writer_write(nint writer, nint frame);
     [LibraryImport(Dll)] public static partial int lcm_vcam_writer_get_request(nint writer, out int width, out int height, out int active);
+    [LibraryImport(Dll)] public static partial int lcm_vcam_writer_owner_busy(nint writer);
     [LibraryImport(Dll)] public static partial void lcm_vcam_writer_close(nint writer);
     [LibraryImport(Dll, StringMarshalling = StringMarshalling.Utf16)] public static partial int lcm_vcam_reader_create(string channel, int w, int h, out nint reader);
     [LibraryImport(Dll)] public static partial int lcm_vcam_reader_read(nint reader, int staleAfterMs, out int producerAlive, out nint frame);

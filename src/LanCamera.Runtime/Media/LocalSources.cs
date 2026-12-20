@@ -305,6 +305,8 @@ public sealed class LocalSourceManager : IDisposable
         return s;
     }
 
+    // Format index -1: the native capture makes the automatic format choice (ChooseFormat in cap_device_classify.h,
+    // the single decision point) and reports candidates, chosen format and reason through CaptureStats.
     private static CameraCapture OpenCamera(LocalSource src, string deviceId, ulong origin)
     {
         var cap = new CameraCapture(deviceId, -1, origin);

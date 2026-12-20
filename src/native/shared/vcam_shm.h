@@ -126,6 +126,8 @@ public:
     HRESULT Write(const uint8_t* y, const uint8_t* uv, int32_t stride, int32_t width, int32_t height,
                   int64_t capture_100ns, int64_t frame_sequence, uint64_t origin_id, uint32_t flags);
     void Heartbeat();
+    // True while another live process owns the channel as writer (single writer per channel; review R3).
+    bool owner_busy() const { return owner_busy_; }
 
 private:
     wchar_t channel_[80] = {};
@@ -133,6 +135,8 @@ private:
     ChannelHeader* header_ = nullptr;
     int64_t last_attempt_ = 0;
     int64_t next_seq_ = 0;
+    bool owner_busy_ = false;
+    bool OwnsHeader() const;
 };
 
 } // namespace lcvcam

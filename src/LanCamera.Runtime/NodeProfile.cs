@@ -112,8 +112,17 @@ public sealed record NodeProfile
             if (!(IPAddress.TryParse(p.Host, out var a) && IPAddress.IsLoopback(a)))
                 throw new InvalidOperationException("test profile peers must be loopback addresses");
         }
-        return this with { DiscoveryEnabled = false };
+        // A test profile never writes the product output (review R3): the product channel name is replaced by a
+        // test channel so a test run can not feed Teams/Zoom through the registered virtual camera.
+        var output = IsProductChannel(OutputChannel) ? TestOutputChannel : OutputChannel;
+        return this with { DiscoveryEnabled = false, OutputChannel = output };
     }
+
+    public const string ProductOutputChannel = "LanCamera";
+    public const string TestOutputChannel = "LanCamera.Test";
+
+    public static bool IsProductChannel(string? channel) =>
+        channel is not null && string.Equals(channel.Trim(), ProductOutputChannel, StringComparison.OrdinalIgnoreCase);
 }
 
 public sealed record TestSourceSettings(int Index, int Width, int Height, int Fps, string Label);

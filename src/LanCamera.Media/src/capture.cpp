@@ -63,6 +63,7 @@ struct lcm_capture {
     int64_t last_frame_100ns = 0;
     int64_t session_frames = 0;
     lcm_capture_stats stats{};
+    std::vector<lcm_format> formats; // candidates offered in the current / last session
     std::deque<int64_t> arrivals;   // arrival times over the last ~2 s
     int last_reported_state = -1;
     HRESULT last_reported_hr = S_OK;
@@ -450,15 +451,29 @@ static HRESULT OpenSession(lcm_capture* c) {
     std::vector<lcm_format> formats;
     hr = ReadFormats(c->source.Get(), formats);
     if (FAILED(hr)) return hr;
-    int pick = -1;
-    if (c->config.format_index < 0) {
-        pick = PickBestFormat(formats.data(), static_cast<int>(formats.size()));
-    } else {
+    // The automatic choice is decided here only (ChooseFormat); callers display the reason.
+    FormatChoice choice = ChooseFormat(formats.data(), static_cast<int>(formats.size()));
+    if (c->config.format_index >= 0) {
+        choice.pick = -1;
+        choice.reason = LCM_FORMAT_REASON_NONE;
         for (size_t i = 0; i < formats.size(); ++i)
-            if (formats[i].index == c->config.format_index) pick = static_cast<int>(i);
+            if (formats[i].index == c->config.format_index) {
+                choice.pick = static_cast<int>(i);
+                choice.reason = LCM_FORMAT_REASON_EXPLICIT;
+            }
     }
-    if (pick < 0) return MF_E_INVALIDMEDIATYPE;
-    const lcm_format chosen = formats[static_cast<size_t>(pick)];
+    {
+        std::lock_guard<std::mutex> lock(c->m);
+        c->formats = formats;
+        c->stats.format_count = static_cast<int32_t>(formats.size());
+        c->stats.format_reason = choice.reason;
+        c->stats.uhd_best_fps = choice.uhd_best_fps;
+        c->stats.fhd_best_fps = choice.fhd_best_fps;
+        c->stats.chosen_width = choice.pick >= 0 ? formats[static_cast<size_t>(choice.pick)].width : 0;
+        c->stats.chosen_height = choice.pick >= 0 ? formats[static_cast<size_t>(choice.pick)].height : 0;
+    }
+    if (choice.pick < 0) return MF_E_INVALIDMEDIATYPE;
+    const lcm_format chosen = formats[static_cast<size_t>(choice.pick)];
 
     // Select the native type on the device stream.
     {
@@ -657,6 +672,16 @@ LCM_API lcm_result LCM_CALL lcm_capture_get_stats(struct lcm_capture* capture, l
     *out_stats = capture->stats;
     // measured_fps decays to 0 when frames stop arriving.
     if (!capture->arrivals.empty() && Now100ns() - capture->arrivals.back() > 20'000'000) out_stats->measured_fps = 0;
+    return S_OK;
+}
+
+LCM_API lcm_result LCM_CALL lcm_capture_get_formats(struct lcm_capture* capture, lcm_format* items, int32_t capacity, int32_t* count) {
+    if (!capture || !count) return E_POINTER;
+    if (capacity > 0 && !items) return E_POINTER;
+    std::lock_guard<std::mutex> lock(capture->m);
+    *count = static_cast<int32_t>(capture->formats.size());
+    const size_t n = (std::min)(capture->formats.size(), static_cast<size_t>(capacity > 0 ? capacity : 0));
+    for (size_t i = 0; i < n; ++i) items[i] = capture->formats[i];
     return S_OK;
 }
 

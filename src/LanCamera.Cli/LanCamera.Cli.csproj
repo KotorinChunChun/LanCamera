@@ -3,6 +3,8 @@
     <TargetFramework>net10.0-windows</TargetFramework>
     <OutputType>Exe</OutputType>
     <AssemblyName>lancam</AssemblyName>
+    <!-- LibraryImport (GetSystemTimes for the lab CPU sampler) -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\LanCamera.Runtime\LanCamera.Runtime.csproj" />
