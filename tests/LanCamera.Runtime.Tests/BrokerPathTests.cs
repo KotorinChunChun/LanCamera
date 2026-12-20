@@ -2,6 +2,7 @@ using System.Net;
 using System.Security.Cryptography.X509Certificates;
 using LanCamera.Broker;
 using LanCamera.Broker.Client;
+using LanCamera.Core;
 using LanCamera.Runtime.Net;
 using LanCamera.Transport;
 
@@ -48,6 +49,73 @@ public sealed class BrokerPathTests
             Assert.Equal(BrokerState.Disabled, off.BrokerState);
             Assert.Equal(0, off.BrokerHintsSent);
             Assert.Null(off.Session(a.Identity.DeviceId));
+        }
+        finally { root.Delete(true); }
+    }
+
+    [Fact]
+    public async Task Direct_frames_and_independent_programs_survive_broker_restart()
+    {
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            var profile = new NodeProfile { Role = NodeRole.Receiver, TestProfile = true,
+                OutputChannel = null, ControlPort = 0, MediaPort = 0, DefaultQuality = QualityProfile.P540.Name };
+            await using var a = new LanCameraNode(Path.Combine(root.FullName, "a"), profile with
+            {
+                Role = NodeRole.Sender, TestSources = [new(1, 960, 540, 30, "A1")],
+            });
+            await using var b = new LanCameraNode(Path.Combine(root.FullName, "b"), profile);
+            await using var c = new LanCameraNode(Path.Combine(root.FullName, "c"), profile);
+            using var cert = DevCertificate.Create(TimeSpan.FromDays(1));
+            var config = new BrokerConfig { AllowedDevices = [a.Identity.DeviceId, b.Identity.DeviceId, c.Identity.DeviceId] };
+            await using var server = await BrokerHost.StartAsync(new BrokerHostOptions { Certificate = cert, Config = config });
+            var url = server.BaseUri.ToString();
+            var pin = Path.Combine(root.FullName, "test.cer");
+            await File.WriteAllBytesAsync(pin, cert.Export(X509ContentType.Cert));
+            var broker = new BrokerSettings { Enabled = true, Url = url, PinnedCertificatePath = pin };
+            foreach (var node in new[] { b, c })
+            {
+                node.Trust.AddOrUpdate(Peer(a));
+                a.Trust.AddOrUpdate(Peer(node));
+            }
+            foreach (var node in new[] { a, b, c })
+            {
+                node.UpdateProfile(p => p with { Broker = broker });
+                await node.StartAsync();
+            }
+            var input = a.LocalInput("test-1");
+            await Eventually(() => b.PeerAdvertises(input) && c.PeerAdvertises(input));
+            Scene Shot(string name, float brightness, RectF crop) => new(name, name, LayoutKind.Single,
+                [new SceneLayer(input, crop, RectF.Full, new ColorAdjust(Brightness: brightness))], Transition.Cut);
+            var left = Shot("B", 0.2f, new RectF(0, 0, 0.5f, 1));
+            var right = Shot("C", -0.2f, new RectF(0.5f, 0, 0.5f, 1));
+            var bs = b.Switcher!;
+            var cs = c.Switcher!;
+            Assert.True(bs.Execute(new SetPreviewCommand("b", CommandSource.Desktop, left)).Ok);
+            Assert.True(cs.Execute(new SetPreviewCommand("c", CommandSource.Desktop, right)).Ok);
+            await Eventually(() => b.Composition!.IsReady(input) && c.Composition!.IsReady(input));
+            Assert.True(bs.Execute(new TakeCommand("take", CommandSource.Desktop)).Ok);
+            Assert.True(cs.Execute(new TakeCommand("take", CommandSource.Desktop)).Ok);
+            var sessionB = b.Session(a.Identity.DeviceId);
+            var sessionC = c.Session(a.Identity.DeviceId);
+            Assert.NotNull(sessionB);
+            Assert.NotNull(sessionC);
+            await server.DisposeAsync();
+            await Eventually(() => b.BrokerState != BrokerState.Online && c.BrokerState != BrokerState.Online);
+            static long Frames(LanCameraNode node) => node.RemoteInputs().Single().Frames;
+            var countB = Frames(b);
+            var countC = Frames(c);
+            Assert.True(bs.Execute(new SetPreviewCommand("edit", CommandSource.Remote, right)).Ok);
+            await Eventually(() => Frames(b) >= countB + 30 && Frames(c) >= countC + 30);
+            await using var restarted = await BrokerHost.StartAsync(new BrokerHostOptions
+                { Certificate = cert, Config = config, Urls = [url] });
+            await Eventually(() => a.BrokerState == BrokerState.Online && b.BrokerState == BrokerState.Online && c.BrokerState == BrokerState.Online);
+            Assert.Same(sessionB, b.Session(a.Identity.DeviceId));
+            Assert.Same(sessionC, c.Session(a.Identity.DeviceId));
+            Assert.Equal(left.Layers.Single(), bs.Snapshot().Program.Layers.Single());
+            Assert.Equal(right.Layers.Single(), cs.Snapshot().Program.Layers.Single());
+            Assert.Equal("C", cs.Snapshot().Preview.Id);
         }
         finally { root.Delete(true); }
     }

@@ -38,6 +38,14 @@ foreach ($required in 'LanCamera.exe', 'LanCamera.VirtualCamera.dll') {
         throw "ステージに $required がありません: $Stage"
     }
 }
+if (Test-Path -LiteralPath (Join-Path $Stage 'BouncyCastle.Cryptography.dll')) {
+    $manifest = Get-Content (Join-Path $Stage 'LanCamera.deps.json') -Raw | ConvertFrom-Json -AsHashtable
+    $package = @($manifest.libraries.Keys | Where-Object { $_ -like 'BouncyCastle.Cryptography/*' })
+    if ($package.Count -ne 1) { throw 'BouncyCastle の配布バージョンを特定できません' }
+    $version = $package[0].Split('/')[1]
+    if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'BouncyCastle の版が不正です' }
+    Copy-Item -LiteralPath (Join-Path $repo "installer/BouncyCastle.Cryptography-$version-LICENSE.md") -Destination (Join-Path $Stage 'BouncyCastle-LICENSE.md') -ErrorAction Stop
+}
 New-Item -ItemType Directory -Force -Path $Out, $wixWork | Out-Null
 
 function Invoke-Wix {

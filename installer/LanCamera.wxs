@@ -33,7 +33,8 @@
 
     <SummaryInformation Description="LanCamera $(var.ProductVersion) インストーラー" Manufacturer="KotorinChunChun" Codepage="932" />
 
-    <MajorUpgrade DowngradeErrorMessage="より新しいバージョンの LanCamera が既にインストールされています。ダウングレードはできません。先に新しいバージョンをアンインストールしてください。" />
+    <MajorUpgrade AllowSameVersionUpgrades="yes" Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="より新しいバージョンの LanCamera が既にインストールされています。ダウングレードはできません。先に新しいバージョンをアンインストールしてください。" />
     <MediaTemplate EmbedCab="yes" />
 
     <!-- .NET 10 shared framework checks (x64). One check + one launch condition per framework listed in the

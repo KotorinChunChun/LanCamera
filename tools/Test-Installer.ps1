@@ -114,6 +114,9 @@ try {
     foreach ($need in 'LanCamera.exe', 'lancam.exe', 'LanCamera.VirtualCamera.dll', 'LanCamera.Media.dll', 'broker\LanCamera.Broker.exe') {
         Check "ファイル $need が INSTALLFOLDER 配下" ($fileMap.ContainsKey($need.ToLowerInvariant()))
     }
+    if ($fileMap.ContainsKey('bouncycastle.cryptography.dll')) {
+        Check 'BouncyCastle のライセンスを同梱' ($fileMap.ContainsKey('bouncycastle-license.md'))
+    }
     Check '*.pdb を含まない' (-not ($files | Where-Object { (Get-LongName $_.FileName) -like '*.pdb' }))
     Write-Host ("     ファイル数 {0}" -f $files.Count)
 
@@ -140,6 +143,7 @@ try {
     # --- Upgrade --------------------------------------------------------------------------
     $up = Get-Rows 'SELECT `UpgradeCode`,`VersionMin`,`VersionMax`,`Attributes`,`ActionProperty` FROM `Upgrade`' @('UpgradeCode', 'Min', 'Max', 'Attributes', 'ActionProperty')
     Check 'Upgrade: 旧版の検出と削除 (WIX_UPGRADE_DETECTED)' ([bool]($up | Where-Object { $_.UpgradeCode -eq $expectedUpgradeCode -and $_.ActionProperty -eq 'WIX_UPGRADE_DETECTED' }))
+    Check 'Upgrade: 同じ版の修正ビルドも更新できる' ([bool]($up | Where-Object { $_.UpgradeCode -eq $expectedUpgradeCode -and $_.ActionProperty -eq 'WIX_UPGRADE_DETECTED' -and $_.Max -eq $expectedVersion -and (([int]$_.Attributes) -band 512) }))
     Check 'Upgrade: 新版の検出のみ (WIX_DOWNGRADE_DETECTED, OnlyDetect)' ([bool]($up | Where-Object { $_.UpgradeCode -eq $expectedUpgradeCode -and $_.ActionProperty -eq 'WIX_DOWNGRADE_DETECTED' -and (([int]$_.Attributes) -band 2) }))
     $seq = Get-Rows 'SELECT `Action`,`Condition`,`Sequence` FROM `InstallExecuteSequence`' @('Action', 'Condition', 'Sequence')
     Check 'RemoveExistingProducts が順序付けされている' ([bool]($seq | Where-Object Action -eq 'RemoveExistingProducts'))
