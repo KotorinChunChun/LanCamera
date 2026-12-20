@@ -376,6 +376,7 @@ LCM_API lcm_result LCM_CALL lcm_vcam_reader_create(const wchar_t* channel, int32
 // Returns the newest frame if it is newer than the previous call (S_OK), or S_FALSE.
 // stale_after_ms: if the producer heartbeat is older, returns S_FALSE and *producer_alive = 0.
 LCM_API lcm_result LCM_CALL lcm_vcam_reader_read(struct lcm_vcam_reader* reader, int32_t stale_after_ms, int32_t* producer_alive, lcm_frame** out_frame);
+LCM_API int64_t LCM_CALL lcm_vcam_reader_sequence(const struct lcm_vcam_reader* reader);
 LCM_API void LCM_CALL lcm_vcam_reader_close(struct lcm_vcam_reader* reader);
 
 // ---------------------------------------------------------------------------

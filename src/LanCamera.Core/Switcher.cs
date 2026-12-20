@@ -91,14 +91,9 @@ public sealed class Switcher
 
     public static Scene EmptyScene { get; } = new("empty", "なし", LayoutKind.Single, [], Transition.Cut);
 
-    public SwitcherSnapshot Snapshot()
-    {
-        lock (_gate)
-        {
-            AdvanceLocked();
-            return SnapshotLocked();
-        }
-    }
+    // A read can be the first clock observation after the end of a fade.
+    // Route it through Tick so subscribers release the old inputs exactly once.
+    public SwitcherSnapshot Snapshot() => Tick();
 
     /// <summary>Called by the render clock; completes a finished transition.</summary>
     public SwitcherSnapshot Tick()
@@ -117,11 +112,11 @@ public sealed class Switcher
     public CommandResult Execute(SwitcherCommand command)
     {
         ArgumentNullException.ThrowIfNull(command);
+        Tick();
         CommandResult result;
         SwitcherSnapshot? snap = null;
         lock (_gate)
         {
-            AdvanceLocked();
             if (!string.IsNullOrEmpty(command.RequestId) && _results.TryGetValue(command.RequestId, out var previous))
                 return previous.Ok ? previous with { Status = CommandStatus.Duplicate } : previous;
             if (command.ExpectedStateVersion is { } expected && expected != _stateVersion)
@@ -212,6 +207,13 @@ public sealed class Switcher
     private bool AdvanceLocked()
     {
         if (_active is null || _target is null) return false;
+        if (_target.Inputs.Any(i => !_isReady(i)) && _program.Inputs.All(_isReady))
+        {
+            _target = null;
+            _active = null;
+            _stateVersion++;
+            return true;
+        }
         if (_time.GetElapsedTime(_transitionStart).TotalMilliseconds < _active.DurationMs) return false;
         _program = _target;
         _programVersion++;

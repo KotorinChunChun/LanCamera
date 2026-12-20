@@ -133,4 +133,5 @@ LCM_API lcm_result LCM_CALL lcm_vcam_reader_read(lcm_vcam_reader* reader, int32_
     return S_OK;
 }
 
+LCM_API int64_t LCM_CALL lcm_vcam_reader_sequence(const lcm_vcam_reader* reader) { return reader ? reader->last_seq : 0; }
 LCM_API void LCM_CALL lcm_vcam_reader_close(lcm_vcam_reader* reader) { delete reader; }

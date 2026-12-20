@@ -35,6 +35,7 @@ public sealed class StreamPublisher : IDisposable
     private volatile bool _keyframeRequested = true;
     private int _bitrateKbps;
     private long _lastKeyframeRequest;
+    private long _nextThumbnail;
 
     private readonly EncoderPool? _pool;
 
@@ -132,6 +133,17 @@ public sealed class StreamPublisher : IDisposable
     private void OnFrame(LocalSource s, VideoFrame frame)
     {
         if (SinkCount == 0) return;
+        // Decimate before copying or scaling. Use capture time so delayed callbacks
+        // do not cause a burst of work on the thumbnail path.
+        if (Quality.Fps < 30 && !_keyframeRequested)
+        {
+            var interval = 10_000_000L / Quality.Fps;
+            var timestamp = frame.Capture100ns;
+            var due = Interlocked.Read(ref _nextThumbnail);
+            if (due - timestamp > interval / 8 && due - timestamp < 2 * interval) return;
+            Interlocked.Exchange(ref _nextThumbnail,
+                due > 0 && Math.Abs(timestamp - due) < interval / 2 ? due + interval : timestamp + interval);
+        }
         var mine = frame.AddRef();
         VideoFrame? old;
         lock (_gate)

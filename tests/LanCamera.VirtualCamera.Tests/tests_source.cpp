@@ -28,6 +28,17 @@ LCM_TEST("vcam.logon_isolation") {
     LCM_CHECK(w == nullptr);
     lcvcam::Consumer isolated;
     LCM_CHECK(isolated.Create(scoped.c_str(), true) == E_ACCESSDENIED);
+    Dll& dll = GetDll();
+    LCM_CHECK_HR(dll.set_channel(nullptr));
+    ComPtr<IClassFactory> factory;
+    LCM_CHECK_HR(dll.get_class_object(SourceClsid(), IID_PPV_ARGS(&factory)));
+    ComPtr<IMFActivate> activation;
+    LCM_CHECK_HR(factory->CreateInstance(nullptr, IID_PPV_ARGS(&activation)));
+    ComPtr<IMFMediaSource> source;
+    LCM_CHECK(activation->ActivateObject(IID_PPV_ARGS(&source)) == E_ACCESSDENIED);
+    LCM_CHECK_HR(activation->SetString(lcvcam::kLogonAttribute, L"S-1-5-4"));
+    LCM_CHECK(activation->ActivateObject(IID_PPV_ARGS(&source)) == E_ACCESSDENIED);
+    LCM_CHECK_HR(dll.set_channel(NewChannel().c_str()));
 }
 
 namespace {

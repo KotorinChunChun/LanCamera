@@ -11,7 +11,7 @@ public sealed class PathEstimator
     public const int FloorKbps = 400;
     public const double CongestedLoss = 0.15; // random loss (Wi-Fi) and reordering stay below; NACK repairs them
     public const double SevereLoss = 0.30;
-        public static readonly TimeSpan HoldAfterDecrease = TimeSpan.FromSeconds(3);
+    public static readonly TimeSpan HoldAfterDecrease = TimeSpan.FromSeconds(3);
     public static readonly TimeSpan CleanBeforeIncrease = TimeSpan.FromSeconds(8);
 
     private int _lossySeconds;
@@ -22,16 +22,16 @@ public sealed class PathEstimator
     public int? CapKbps { get; private set; }
 
     /// <summary>Feeds one interval; returns true when <see cref="CapKbps"/> changed.</summary>
-    public bool Update(TimeSpan elapsed, double receivedKbps, double lossFraction, int budgetKbps)
+    public bool Update(TimeSpan elapsed, double receivedKbps, double lossFraction, int budgetKbps, bool unrepairedVideoLoss = false)
     {
         if (_sinceDecrease != TimeSpan.MaxValue) _sinceDecrease += elapsed;
         var before = CapKbps;
-        if (lossFraction >= CongestedLoss)
+        if (lossFraction >= CongestedLoss || unrepairedVideoLoss)
         {
             _clean = TimeSpan.Zero;
             _lossySeconds++;
             var holding = _sinceDecrease < HoldAfterDecrease;
-            if (!holding && (lossFraction >= SevereLoss || _lossySeconds >= 2) && receivedKbps > 0)
+            if (!holding && (unrepairedVideoLoss || lossFraction >= SevereLoss || _lossySeconds >= 2) && receivedKbps > 0)
             {
                 var target = (int)Math.Max(FloorKbps, receivedKbps * 0.8);
                 if (CapKbps is null || target < CapKbps) CapKbps = target;

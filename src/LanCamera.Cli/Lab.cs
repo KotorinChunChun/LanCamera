@@ -81,7 +81,8 @@ internal static class Lab
                     ["takeStatus"] = take,
                     ["firstFrameAfterTakeMs"] = first < 0 ? null : Math.Round(first),
                     ["inputsOfferedByB"] = new JsonArray([.. offeredByB.Select(k => (JsonNode?)k)]),
-                    ["bOffersOnlyOwnSources"] = offeredByB.All(k => k is not null && (k.StartsWith("test-", StringComparison.Ordinal) || k.StartsWith("cam-", StringComparison.Ordinal))) && offeredByB.Count == 1,
+                    ["bOffersOnlyOwnSources"] = offeredByB.Count == 1 && offeredByB[0] == "test-1" &&
+                        B.Tag(1) != A.Tag(1) && HasTags(steady, A.Tag(1), B.Tag(1)),
                     // A1 is subscribed by B and C: one capture, two separately keyed deliveries.
                     ["publicationsOnA"] = statusA?["Publications"]?.DeepClone(),
                     ["steady"] = steady,
@@ -295,7 +296,9 @@ internal static class Lab
         await LabRun.TakeWhenReady(C, TimeSpan.FromSeconds(15)).ConfigureAwait(false);
         using var inspB = new VirtualCameraInspector(ChanB, 1920, 1080);
         using var inspC = new VirtualCameraInspector(ChanC, 1920, 1080);
-        Measure.WaitForTags(inspB, [A.Tag(1), A.Tag(2)], [Left, Right], TimeSpan.FromSeconds(10));
+        if (Measure.WaitForTags(inspB, [A.Tag(1), A.Tag(2)], [Left, Right], TimeSpan.FromSeconds(10)) < 0 ||
+            Measure.WaitForTags(inspC, [A.Tag(1), B.Tag(1)], [Left, Right], TimeSpan.FromSeconds(10)) < 0)
+            throw new TimeoutException("試験用出力の送信元を確認できません");
         var report = new JsonObject { ["scenario"] = scenario, ["started"] = DateTimeOffset.Now.ToString("O") };
         if (scenario == "impair")
         {
@@ -333,23 +336,43 @@ internal static class Lab
         else
         {
             var log = Path.Combine(root, "soak.jsonl");
-            var until = DateTime.UtcNow.AddMinutes(minutes);
+            var duration = TimeSpan.FromMinutes(minutes);
+            var elapsed = Stopwatch.StartNew();
+            var checkpoint = false;
             var samples = 0;
-            while (DateTime.UtcNow < until && !File.Exists(Path.Combine(root, "stop")))
+            var continuityB = new Measure.Continuity();
+            var continuityC = new Measure.Continuity();
+            long wrongSourceWindows = 0;
+            long unobserved = 0;
+            while (elapsed.Elapsed < duration && !File.Exists(Path.Combine(root, "stop")))
             {
-                // B and C are measured at the same time, back to back: every output frame of the run is inspected
-                // (review §3.3; the earlier 5 s + 5 s per 30 s covered only ~17 %).
+                // Carry the publication counter across samples, including log and resource collection time.
                 var row = new JsonObject { ["t"] = DateTimeOffset.Now.ToString("O") };
-                var mB = Task.Run(() => Measure.Run(inspB, [Left, Right], TimeSpan.FromSeconds(10)));
-                var mC = Task.Run(() => Measure.Run(inspC, [Left, Right], TimeSpan.FromSeconds(10)));
-                row["B"] = await mB.ConfigureAwait(false);
-                row["C"] = await mC.ConfigureAwait(false);
+                var mB = Task.Run(() => Measure.Run(inspB, [Left, Right], TimeSpan.FromSeconds(10), continuityB));
+                var mC = Task.Run(() => Measure.Run(inspC, [Left, Right], TimeSpan.FromSeconds(10), continuityC));
+                var pair = await Task.WhenAll(mB, mC).ConfigureAwait(false);
+                row["B"] = pair[0];
+                row["C"] = pair[1];
+                var expected = HasTags(pair[0], A.Tag(1), A.Tag(2)) && HasTags(pair[1], A.Tag(1), B.Tag(1));
+                row["expectedSources"] = expected;
+                if (!expected) wrongSourceWindows++;
+                unobserved += pair.Sum(m => m["unobservedOutputs"]!.GetValue<long>());
                 foreach (var n in new[] { A, B, C }) row["proc" + n.Name] = await n.Cmd(new JsonObject { ["cmd"] = "process" }).ConfigureAwait(false);
                 row["cpuTotalPercent"] = SystemCpu.Sample();
                 await File.AppendAllTextAsync(log, row.ToJsonString() + Environment.NewLine).ConfigureAwait(false);
                 samples++;
+                if (!checkpoint && elapsed.Elapsed >= TimeSpan.FromHours(2))
+                {
+                    var summary = new { samples, elapsedSeconds = elapsed.Elapsed.TotalSeconds, unobservedOutputs = unobserved, unexpectedSourceWindows = wrongSourceWindows };
+                    await File.WriteAllTextAsync(Path.Combine(root, "soak-2h.json"), JsonSerializer.Serialize(summary)).ConfigureAwait(false);
+                    checkpoint = true;
+                }
             }
             report["samples"] = samples;
+            report["unobservedOutputs"] = unobserved;
+            report["unexpectedSourceWindows"] = wrongSourceWindows;
+            report["durationReached"] = elapsed.Elapsed >= duration;
+            report["elapsedSeconds"] = elapsed.Elapsed.TotalSeconds;
             report["statusB"] = await B.Cmd(new JsonObject { ["cmd"] = "status" }).ConfigureAwait(false);
         }
         report["finished"] = DateTimeOffset.Now.ToString("O");
@@ -582,11 +605,19 @@ internal static class Measure
         return -1;
     }
 
-    public static JsonObject Run(VirtualCameraInspector insp, Core.RectF[] regions, TimeSpan duration)
+    internal sealed class Continuity
+    {
+        public long LastOutput { get; set; }
+        public long LastTime { get; set; }
+    }
+
+    public static JsonObject Run(VirtualCameraInspector insp, Core.RectF[] regions, TimeSpan duration, Continuity? history = null)
     {
         var sw = Stopwatch.StartNew();
         long frames = 0, placeholder = 0, maxGapMs = 0;
-        var lastFrame = Stopwatch.GetTimestamp();
+        history ??= new Continuity();
+        var lastFrame = history.LastTime == 0 ? Stopwatch.GetTimestamp() : history.LastTime;
+        long unobserved = 0;
         var stats = regions.Select(_ => new RegionAcc()).ToArray();
         while (sw.Elapsed < duration)
         {
@@ -595,6 +626,10 @@ internal static class Measure
             var now = Stopwatch.GetTimestamp();
             maxGapMs = Math.Max(maxGapMs, (long)Stopwatch.GetElapsedTime(lastFrame, now).TotalMilliseconds);
             lastFrame = now;
+            history.LastTime = now;
+            var output = insp.OutputSequence;
+            if (history.LastOutput > 0) unobserved += Math.Max(0, output - history.LastOutput - 1);
+            history.LastOutput = output;
             frames++;
             if (f.IsPlaceholder) placeholder++;
             var t = MediaLibrary.Now100ns();
@@ -604,9 +639,10 @@ internal static class Measure
         {
             ["seconds"] = Math.Round(sw.Elapsed.TotalSeconds, 2),
             ["outputFrames"] = frames,
+            ["unobservedOutputs"] = unobserved,
             ["outputFps"] = Math.Round(frames / sw.Elapsed.TotalSeconds, 2),
             ["placeholderFrames"] = placeholder,
-            ["maxOutputGapMs"] = maxGapMs,
+            ["maxOutputGapMs"] = Math.Max(maxGapMs, (long)Stopwatch.GetElapsedTime(lastFrame).TotalMilliseconds),
         };
         var arr = new JsonArray();
         foreach (var s in stats) arr.Add(s.ToJson());
@@ -619,13 +655,16 @@ internal static class Measure
         private readonly List<double> _lat = [];
         private readonly Dictionary<uint, long> _tags = [];
         private long _valid, _invalid, _repeats, _skipped, _last = -1, _newFrames;
+        private long _over200, _run, _maxRun;
 
         public void Add(MeterReading m, long now)
         {
             if (!m.Valid) { _invalid++; return; }
             _valid++;
             _tags[m.SourceTag] = _tags.GetValueOrDefault(m.SourceTag) + 1;
-            if (m.Sequence == _last) { _repeats++; return; }
+            if (now - m.Capture100ns > 2_000_000) _over200++;
+            if (m.Sequence == _last) { _repeats++; _maxRun = Math.Max(_maxRun, ++_run); return; }
+            _run = 0;
             if (_last >= 0 && m.Sequence > _last + 1) _skipped += m.Sequence - _last - 1;
             _last = m.Sequence;
             _newFrames++;
@@ -644,6 +683,8 @@ internal static class Measure
                 ["invalidOrPlaceholder"] = _invalid,
                 ["newSourceFrames"] = _newFrames,
                 ["repeats"] = _repeats,
+                ["maxConsecutiveRepeats"] = _maxRun,
+                ["framesOlderThan200ms"] = _over200,
                 ["skippedSourceFrames"] = _skipped,
                 ["tags"] = tags,
                 ["latencyMsP50"] = P(0.5),

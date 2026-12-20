@@ -225,6 +225,62 @@ public class SwitcherTests
     }
 
     [Fact]
+    public void Saved_layout_survives_restart_changed_device_order_and_missing_input()
+    {
+        var (sw, _, ready, store, dir) = Create();
+        try
+        {
+            var first = new Scene("duo", "左右", LayoutKind.SplitLeftRight, Layouts.Build(LayoutKind.SplitLeftRight, [P1, P2]), Transition.Cut);
+            sw.Execute(new SetPreviewCommand("edit", CommandSource.Desktop, first));
+            sw.Execute(new SavePreviewCommand("save", CommandSource.Desktop, "duo", "左右"));
+            Assert.NotNull(store.Find("duo"));
+            var restored = new SceneStore(Path.Combine(dir, "scenes.json"));
+            restored.Load();
+            ready.Clear();
+            ready.Add(P2);
+            var next = new Switcher(Single(P2), restored, ready.Contains);
+            Assert.True(next.Execute(new RecallSceneCommand("recall", CommandSource.Hotkey, "duo")).Ok);
+            Assert.Equal([P1, P2], next.Snapshot().Preview.Inputs);
+            var missing = new TakeCommand("unknown", CommandSource.Hotkey);
+            Assert.Equal(CommandStatus.NotReady, next.Execute(missing).Status);
+            Assert.Equal(CommandStatus.NotReady, next.Execute(missing).Status);
+            Assert.Equal([P2], next.Snapshot().Program.Inputs);
+            ready.Add(P1);
+            Assert.True(next.Execute(new TakeCommand("cut", CommandSource.Hotkey, Transition.Cut)).Ok);
+            Assert.Equal([P1, P2], next.Snapshot().Program.Inputs);
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
+    public void Disconnect_during_fade_keeps_live_program_and_notifies_even_if_ui_reads_first()
+    {
+        var (sw, time, ready, _, dir) = Create();
+        try
+        {
+            ready.Add(P2);
+            sw.Execute(new SelectCameraCommand("sel", CommandSource.Remote, P2));
+            sw.Execute(new TakeCommand("fade", CommandSource.Desktop, Transition.DefaultFade));
+            var notices = 0;
+            sw.StateChanged += _ => notices++;
+            time.Advance(TimeSpan.FromMilliseconds(200));
+            ready.Remove(P2);
+            var snap = sw.Snapshot();
+            Assert.Null(snap.TransitionTarget);
+            Assert.Contains(P1, snap.Program.Inputs);
+            Assert.Contains(P2, snap.Preview.Inputs);
+            Assert.Equal(1, notices);
+            ready.Add(P2);
+            sw.Execute(new TakeCommand("retry", CommandSource.Hotkey, Transition.DefaultFade));
+            time.Advance(TimeSpan.FromSeconds(2));
+            Assert.Contains(P2, sw.Snapshot().Program.Inputs);
+            sw.Tick();
+            Assert.Equal(3, notices);
+        }
+        finally { if (Directory.Exists(dir)) Directory.Delete(dir, true); }
+    }
+
+    [Fact]
     public void Crossfade_progresses_and_duplicate_take_is_not_reexecuted()
     {
         var (sw, time, ready, _, dir) = Create();
@@ -417,6 +473,14 @@ public class QualityPlannerTests
     }
 
     [Fact]
+    public void Split_program_balances_equal_priorities_before_dropping_to_thumbnail()
+    {
+        var plan = QualityPlanner.Plan([new(A, InputUse.Program), new(B, InputUse.Program)], 6000);
+        Assert.Equal(QualityProfile.P720, plan[A]);
+        Assert.Equal(QualityProfile.P720, plan[B]);
+    }
+
+    [Fact]
     public void Very_low_budget_degrades_program_last()
     {
         var plan = QualityPlanner.Plan([new(A, InputUse.Program), new(B, InputUse.Preview)], 2500);
@@ -428,6 +492,16 @@ public class QualityPlannerTests
 public class PathEstimatorTests
 {
     private static readonly TimeSpan S = TimeSpan.FromSeconds(1);
+
+    [Fact]
+    public void Unrecovered_video_can_reduce_the_cap_even_when_raw_loss_is_modest()
+    {
+        var est = new PathEstimator();
+        Assert.False(est.Update(S, 5500, 0.04, 20000));
+        Assert.True(est.Update(S, 5500, 0.04, 20000, unrepairedVideoLoss: true));
+        Assert.Equal(4400, est.CapKbps);
+        Assert.False(est.Update(S, 3000, 0.07, 20000, unrepairedVideoLoss: true));
+    }
 
     [Fact]
     public void Clean_path_has_no_cap()

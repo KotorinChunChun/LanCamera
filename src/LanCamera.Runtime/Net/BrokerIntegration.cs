@@ -112,20 +112,23 @@ public sealed partial class LanCameraNode
         ConnectHint? hint;
         try { hint = JsonSerializer.Deserialize<ConnectHint>(result.Envelope.Content); }
         catch (JsonException) { BrokerHintsRejected++; return; }
-        if (hint is null || !Trust.TryGet(from, out var peer) || !string.Equals(peer!.FingerprintHex, hint.Fingerprint, StringComparison.OrdinalIgnoreCase))
+        if (hint?.Endpoints is not { Count: > 0 and <= 6 } || !Trust.TryGet(from, out var peer) || !string.Equals(peer!.FingerprintHex, hint.Fingerprint, StringComparison.OrdinalIgnoreCase))
         {
             BrokerHintsRejected++;
             return;
         }
         var link = EnsureLink(from);
-        foreach (var e in hint.Endpoints.Take(6))
+        var accepted = false;
+        foreach (var e in hint.Endpoints)
         {
-            if (!IPEndPoint.TryParse(e, out var ep) || ep.Port <= 0) continue;
+            if (string.IsNullOrEmpty(e) || !IPEndPoint.TryParse(e, out var ep) || ep.Port <= 0) continue;
             if (Profile.TestProfile && !IPAddress.IsLoopback(ep.Address)) continue; // never leave the PC in tests
             if (ep.Address.Equals(IPAddress.Any) || ep.Address.Equals(IPAddress.Broadcast)) continue;
             link.AddEndpoint(ep, Core.EndpointSource.Broker);
+            accepted = true;
         }
-        BrokerHintsAccepted++;
+        if (accepted) BrokerHintsAccepted++;
+        else BrokerHintsRejected++;
     }
 
     private bool VerifyFromTrusted(string from, ReadOnlySpan<byte> data, ReadOnlySpan<byte> signature)

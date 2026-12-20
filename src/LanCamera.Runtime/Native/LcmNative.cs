@@ -227,6 +227,7 @@ internal static unsafe partial class Lcm
     [LibraryImport(Dll)] public static partial void lcm_vcam_writer_close(nint writer);
     [LibraryImport(Dll, StringMarshalling = StringMarshalling.Utf16)] public static partial int lcm_vcam_reader_create(string channel, int w, int h, out nint reader);
     [LibraryImport(Dll)] public static partial int lcm_vcam_reader_read(nint reader, int staleAfterMs, out int producerAlive, out nint frame);
+    [LibraryImport(Dll)] public static partial long lcm_vcam_reader_sequence(nint reader);
     [LibraryImport(Dll)] public static partial void lcm_vcam_reader_close(nint reader);
 
     // --- virtual camera registration

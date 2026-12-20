@@ -24,6 +24,11 @@ public partial class MainWindow : Window
     private readonly MonitorSink _program;
     private readonly List<InputRef> _selection = [];
     private readonly HotkeyMap _hotkeys;
+    private static readonly (LayoutKind Kind, string Label)[] LayoutOptions =
+    [
+        (LayoutKind.Single, "単一"), (LayoutKind.SplitLeftRight, "左右"), (LayoutKind.SplitTopBottom, "上下"),
+        (LayoutKind.Grid2x2, "2×2"), (LayoutKind.PictureInPicture, "小窓"), (LayoutKind.MainPlusSub, "メイン＋サブ")
+    ];
     private LayoutKind _layout = LayoutKind.Single;
     private int _fadeMs = 500;
     private bool _allowClose;
@@ -46,7 +51,7 @@ public partial class MainWindow : Window
             _node.Composition.ProgramMonitor += _program.Push;
         }
         _hotkeys = HotkeyMap.CreateDefault(_node.Scenes.Scenes.Select(s => s.Id).ToList());
-        foreach (var (kind, label) in new[] { (LayoutKind.Single, "単一"), (LayoutKind.SplitLeftRight, "左右"), (LayoutKind.SplitTopBottom, "上下"), (LayoutKind.Grid2x2, "2×2"), (LayoutKind.PictureInPicture, "小窓"), (LayoutKind.MainPlusSub, "メイン＋サブ") })
+        foreach (var (kind, label) in LayoutOptions)
         {
             var b = new Button { Content = label, Tag = kind };
             b.Click += (_, _) => { _layout = kind; RebuildPreview(); UpdateLayoutButtons(); };
@@ -89,7 +94,12 @@ public partial class MainWindow : Window
         WindowPlacementStore.Save(_placementPath, new WindowPlacementData(r.Left * dpi.DpiScaleX, r.Top * dpi.DpiScaleY, r.Width * dpi.DpiScaleX, r.Height * dpi.DpiScaleY, WindowState == WindowState.Maximized, null));
     }
 
-    public void AllowClose() => _allowClose = true;
+    internal DirectConnection Direct { get; } = new();
+    public void AllowClose()
+    {
+        _allowClose = true;
+        Direct.Dispose();
+    }
 
     private void OnClosingWindow(object? sender, System.ComponentModel.CancelEventArgs e)
     {
@@ -110,14 +120,16 @@ public partial class MainWindow : Window
         PeerSummary.Text = peers.Count == 0 ? "接続先なし（設定からペアリング）" : string.Join("　", peers.Select(p => $"{(p.Connected ? "●" : "○")} {p.Name}"));
         var capturing = _node.Sources.Sources.Count(s => s.Users > 0);
         var sending = _node.Subscriptions.Count;
-        CaptureState.Text = _node.SendingStopped ? "配信停止中" : capturing > 0 ? $"● 撮影中 {capturing}台・配信 {sending}" : "待機中";
-        CaptureState.Foreground = (Brush)FindResource(capturing > 0 && !_node.SendingStopped ? "Program" : "SubText");
+        CaptureState.Text = capturing > 0
+            ? $"● 撮影中 {capturing}台・" + (_node.SendingStopped ? "配信停止中" : $"配信 {sending}")
+            : _node.SendingStopped ? "配信停止中" : "待機中";
+        CaptureState.Foreground = (Brush)FindResource(capturing > 0 ? "Program" : "SubText");
         StopButton.Content = _node.SendingStopped ? "配信を再開" : "配信を停止";
         if (snap is not null)
         {
             SyncFromPreview(snap);
-            PreviewName.Text = snap.Preview.Name;
-            ProgramName.Text = snap.TransitionTarget is null ? snap.Program.Name : $"{snap.Program.Name} → {snap.TransitionTarget.Name}";
+            PreviewName.Text = DisplayName(snap.Preview);
+            ProgramName.Text = snap.TransitionTarget is null ? DisplayName(snap.Program) : $"{DisplayName(snap.Program)} → {DisplayName(snap.TransitionTarget)}";
             var st = _node.Composition?.Stats();
             if (st is not null && st.OutputOwnerBusy)
                 ProgramStats.Text = "別の LanCamera が同じ出力に書き込み中のため、この端末からは出力していません";
@@ -127,6 +139,16 @@ public partial class MainWindow : Window
         RefreshInputs(snap);
         RefreshScenes();
         _overlayRefresh?.Invoke();
+    }
+
+    private string DisplayName(Scene scene)
+    {
+        if (scene.Id.StartsWith("camera:", StringComparison.Ordinal) && scene.Layers.Count == 1)
+        {
+            var input = scene.Layers[0].Input;
+            return AllInputs().FirstOrDefault(i => i.Ref == input)?.Name ?? input.CameraKey;
+        }
+        return scene.Name;
     }
 
     private long _syncedPreviewVersion = -1;
@@ -286,11 +308,23 @@ public partial class MainWindow : Window
     {
         var sw = _node.Switcher;
         if (sw is null) return;
-        var current = sw.Snapshot().Preview;
+        var snap = sw.Snapshot();
+        if (_syncedPreviewVersion != snap.PreviewVersion)
+        {
+            SyncFromPreview(snap);
+            Message.Text = "別の操作でプレビューが変わりました。現在の選択を確認してください。";
+            return;
+        }
+        var current = snap.Preview;
         var layers = Layouts.Build(_layout, _selection, current.Layers);
-        var name = _selection.Count == 0 ? "なし" : string.Join("＋", _selection.Select(s => AllInputs().FirstOrDefault(i => i.Ref == s)?.Name.Split('（')[0] ?? s.CameraKey));
+        var inputs = AllInputs();
+        var name = layers.Count == 0 ? "なし" : string.Join("＋", layers.Select(l => inputs.FirstOrDefault(i => i.Ref == l.Input)?.Name.Split('（')[0] ?? l.Input.CameraKey));
+        if (_layout != LayoutKind.Single && layers.Count > 0 && LayoutOptions.FirstOrDefault(o => o.Kind == _layout).Label is { } label)
+            name = $"{label}　{name}";
         var scene = new Scene("preview", name, _layout, layers, _fadeMs > 0 ? new Transition(TransitionKind.Fade, _fadeMs) : Transition.Cut);
-        Report(sw.Execute(new SetPreviewCommand(Guid.NewGuid().ToString("N"), CommandSource.Desktop, scene)));
+        Report(sw.Execute(new SetPreviewCommand(Guid.NewGuid().ToString("N"), CommandSource.Desktop, scene)
+            { ExpectedStateVersion = snap.StateVersion }));
+        SyncFromPreview(sw.Snapshot());
         _inputsSignature = "";
     }
 
@@ -361,7 +395,15 @@ public partial class MainWindow : Window
     {
         var sw = _node.Switcher;
         if (sw is null) return;
-        Report(sw.Execute(new TakeCommand(Guid.NewGuid().ToString("N"), CommandSource.Desktop, t)));
+        var snap = sw.Snapshot();
+        if (_syncedPreviewVersion != snap.PreviewVersion)
+        {
+            SyncFromPreview(snap);
+            Message.Text = "プレビューが更新されました。確認後にもう一度操作してください。";
+            return;
+        }
+        Report(sw.Execute(new TakeCommand(Guid.NewGuid().ToString("N"), CommandSource.Desktop, t)
+            { ExpectedStateVersion = snap.StateVersion }));
     }
 
     private string FadeLabel() => _fadeMs == 0 ? "フェードなし" : $"フェード {_fadeMs / 1000.0:0.0}秒";
@@ -374,17 +416,21 @@ public partial class MainWindow : Window
         var sw = _node.Switcher;
         if (sw is null) return;
         // Change only the transition of the latest preview: never rebuild it from a stale local selection.
-        var p = sw.Snapshot().Preview;
+        var snap = sw.Snapshot();
+        var p = snap.Preview;
         Report(sw.Execute(new SetPreviewCommand(Guid.NewGuid().ToString("N"), CommandSource.Desktop,
-            p with { Transition = _fadeMs > 0 ? new Transition(TransitionKind.Fade, _fadeMs) : Transition.Cut })));
+            p with { Transition = _fadeMs > 0 ? new Transition(TransitionKind.Fade, _fadeMs) : Transition.Cut })
+            { ExpectedStateVersion = snap.StateVersion }));
+        SyncFromPreview(sw.Snapshot());
     }
 
     private void OnSaveScene(object sender, RoutedEventArgs e)
     {
         var sw = _node.Switcher;
         if (sw is null) return;
-        var p = sw.Snapshot().Preview;
-        Report(sw.Execute(new SavePreviewCommand(Guid.NewGuid().ToString("N"), CommandSource.Desktop, null, p.Name)));
+        var snap = sw.Snapshot();
+        Report(sw.Execute(new SavePreviewCommand(Guid.NewGuid().ToString("N"), CommandSource.Desktop, null, DisplayName(snap.Preview))
+            { ExpectedStateVersion = snap.StateVersion }));
     }
 
     private void OnKey(object sender, KeyEventArgs e)
@@ -439,6 +485,22 @@ public partial class MainWindow : Window
     public async Task SnapshotAsync(string dir)
     {
         Directory.CreateDirectory(dir);
+        // Only a dedicated synthetic UI verification run may populate the preview automatically.
+        if (_node.Profile.TestProfile && !_node.Profile.PhysicalCamerasEnabled &&
+            _node.Profile.TestSources.Count >= 2 && _node.Switcher != null)
+        {
+            var inputs = _node.Profile.TestSources.Take(2).Select(s => _node.LocalInput($"test-{s.Index}")).ToArray();
+            _layout = LayoutKind.SplitLeftRight;
+            foreach (var input in inputs) ToggleSelection(input);
+            await Task.Delay(TimeSpan.FromSeconds(2));
+            Take(Transition.Cut);
+            OnSaveScene(this, new RoutedEventArgs());
+            RefreshStatus();
+            _layout = LayoutKind.PictureInPicture;
+            RebuildPreview();
+            OnSaveScene(this, new RoutedEventArgs());
+            RefreshStatus();
+        }
         await Task.Delay(TimeSpan.FromSeconds(6));
         SaveVisual(Path.Combine(dir, "main.png"));
         OnSettings(this, new RoutedEventArgs());

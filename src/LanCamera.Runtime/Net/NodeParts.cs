@@ -115,6 +115,9 @@ internal sealed class PeerLink : IDisposable
     private EndpointState? _active;
     private IPAddress? _activeAddress;
     private bool _lastEndedByPathFailure;
+    private long? _lastMediaFailure;
+    private bool _switchRequested;
+    private IPEndPoint? _preferredRetry;
     private string? _reason;
 
     public PeerLink(LanCameraNode node, string deviceId)
@@ -232,6 +235,7 @@ internal sealed class PeerLink : IDisposable
         lock (_gate)
         {
             _activeAddress = remote.Address;
+            _switchRequested = false;
             _active = initiatedBySelf ? _endpoints.Find(e => e.Endpoint.Equals(remote)) : _endpoints.Find(e => e.Endpoint.Address.Equals(remote.Address));
             if (!initiatedBySelf)
             {
@@ -247,7 +251,8 @@ internal sealed class PeerLink : IDisposable
     {
         lock (_gate)
         {
-            var pathFailure = reason is "heartbeat-timeout" or "io-error";
+            var pathFailure = _switchRequested || reason is "heartbeat-timeout" or "io-error";
+            _switchRequested = false;
             var a = _active ?? (_activeAddress is null ? null : _endpoints.Find(e => e.Endpoint.Address.Equals(_activeAddress)));
             if (pathFailure && a is not null) a.Failures++;
             _lastEndedByPathFailure = pathFailure;
@@ -255,6 +260,31 @@ internal sealed class PeerLink : IDisposable
             _activeAddress = null;
         }
         Wake();
+    }
+
+    // A live control connection does not imply that UDP video is still arriving.
+    // Do not interrupt a good feed for a single missing camera or an untested route.
+    public bool TryMediaFailover()
+    {
+        IPAddress? active;
+        lock (_gate)
+        {
+            active = _activeAddress;
+            if (active is null || _switchRequested || _endpoints.Count < 2 ||
+                (_lastMediaFailure is { } last && _time.GetElapsedTime(last) < TimeSpan.FromSeconds(20))) return false;
+        }
+        var next = Rank().FirstOrDefault(r => r.Excluded == null && r.Candidate.Routable &&
+            !r.Candidate.Remote.Address.Equals(active) && r.Candidate.ConsecutiveFailures == 0).Candidate;
+        if (next == null) return false;
+        lock (_gate)
+        {
+            if (!active.Equals(_activeAddress) || _switchRequested) return false;
+            _preferredRetry = next.Remote;
+            _switchRequested = true;
+            _lastMediaFailure = _time.GetTimestamp();
+            _reason = "映像経路の停止を検出、代替経路に再接続中";
+            return true;
+        }
     }
 
     /// <summary>Heartbeat RTT of the active control connection (smoothed into the endpoint's record).</summary>
@@ -322,6 +352,10 @@ internal sealed class PeerLink : IDisposable
     private async Task<bool> RoundAsync(CancellationToken ct)
     {
         var ranking = Rank();
+        IPEndPoint? preferred;
+        lock (_gate) { preferred = _preferredRetry; _preferredRetry = null; }
+        if (preferred is not null)
+            ranking = ranking.OrderByDescending(r => r.Candidate.Remote.Equals(preferred)).ToList();
         var excluded = ranking.Count(r => r.Excluded is not null);
         var failedBefore = 0;
         foreach (var (c, _, ex) in ranking)
@@ -544,6 +578,9 @@ internal sealed class RemoteInput : IDisposable
     /// frame, a completely fresh subscription and decoder after 4 s. "Without a frame" counts from the later of
     /// the last decoded frame and the subscription start, so a stream that never decoded is also recovered.
     /// </summary>
+    public bool MediaStalled => !_closed && Volatile.Read(ref _receiver) != null &&
+        Stopwatch.GetElapsedTime(Math.Max(Feed.LastFrameTimestamp, Interlocked.Read(ref _subscribedAt))) >= TimeSpan.FromSeconds(3);
+
     public void Watchdog()
     {
         if (_closed) return;
@@ -579,7 +616,7 @@ internal sealed class RemoteInput : IDisposable
     public MediaReceiverStats? ReceiverStats => Volatile.Read(ref _receiver)?.Stats;
 
     /// <summary>Previous sample for the per-peer path estimate (owned by the node's housekeeping loop).</summary>
-    internal (long Generation, long Bytes, long Packets, long Lost) LastSample { get; set; }
+    internal (long Generation, long Bytes, long Packets, long Lost, long Unrecovered, long Dropped) LastSample { get; set; }
 
     public RemoteInputView View()
     {

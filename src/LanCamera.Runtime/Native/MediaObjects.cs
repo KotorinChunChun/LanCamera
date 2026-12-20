@@ -523,6 +523,9 @@ public sealed unsafe class VirtualCameraInspector : IDisposable
         Lcm.Check(Lcm.lcm_vcam_reader_create(channel, width, height, out _native), "lcm_vcam_reader_create");
     }
 
+    /// <summary>Shared-memory publication sequence, independent of the original source frame number.</summary>
+    public long OutputSequence => Lcm.lcm_vcam_reader_sequence(_native);
+
     public VideoFrame? Read(int staleAfterMs, out bool producerAlive)
     {
         var hr = Lcm.lcm_vcam_reader_read(_native, staleAfterMs, out var alive, out var f);

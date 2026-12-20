@@ -103,6 +103,26 @@ public class PeerLinkTests
     }
 
     [Fact]
+    public void Media_only_failure_uses_another_address_once_then_holds()
+    {
+        using var h = new Harness { Succeeds = _ => true, Connected = true };
+        var a = Ep("10.0.0.3");
+        var b = Ep("10.0.0.4");
+        h.Link.AddEndpoint(a, EndpointSource.Known);
+        h.Link.SessionStarted(a, true, LocalLinkType.Ethernet);
+        Assert.False(h.Link.TryMediaFailover());
+        h.Link.AddEndpoint(b, EndpointSource.Discovery);
+        Assert.True(h.Link.TryMediaFailover());
+        Assert.False(h.Link.TryMediaFailover());
+        h.Link.SessionEnded("local-closed");
+        h.Connected = false;
+        h.Start();
+        Assert.Equal(["10.0.0.4"], h.Take(1));
+        h.Link.SessionStarted(b, true, LocalLinkType.WiFi);
+        Assert.False(h.Link.TryMediaFailover());
+    }
+
+    [Fact]
     public void Orderly_close_keeps_the_proven_endpoint_first()
     {
         using var h = new Harness { Succeeds = ep => ep.Address.ToString() == "10.0.0.2" };

@@ -78,7 +78,7 @@ internal sealed class SettingsBuilder(MainWindow owner, NodeHost host, StackPane
 
         // Pairing: connect to another device
         var hostBox = new TextBox { Width = 200, Text = "127.0.0.1" };
-        var portBox = new TextBox { Width = 90 };
+        var portBox = new TextBox { Width = 90, Text = "47600" };
         var pinBox = new TextBox { Width = 120 };
         var pair = new Button { Content = "登録する" };
         _pairResult = new TextBlock { Margin = new Thickness(8, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
@@ -113,6 +113,12 @@ internal sealed class SettingsBuilder(MainWindow owner, NodeHost host, StackPane
                 Label("相手のアドレス"), hostBox, Label("ポート"), portBox, Label("PIN"), pinBox, pair, _pairResult,
             },
         });
+
+        if (!_node.Profile.TestProfile)
+        {
+            body.Children.Add(owner.Section("Wi-Fi Direct"));
+            body.Children.Add(owner.Direct.Controls(hostBox));
+        }
 
         // Peers
         body.Children.Add(owner.Section("登録済みの端末"));
@@ -154,8 +160,9 @@ internal sealed class SettingsBuilder(MainWindow owner, NodeHost host, StackPane
         if (host.RemoteError is { } remoteError) body.Children.Add(Line(remoteError));
         if (host.Remote is { } remote)
         {
-            body.Children.Add(Line($"アドレス: https://<この PC の IP>:{remote.Url?.Port}/　（この PC: {remote.Url}）"));
-            body.Children.Add(Line($"証明書の指紋: {Group(remote.CertificateFingerprint)}　スマホの警告画面で照合してください", sub: true));
+            body.Children.Add(Line(_node.Profile.TestProfile ? $"このPC専用　{remote.Url}" : $"アドレス: https://<この PC の IP>:{remote.Url?.Port}/　（この PC: {remote.Url}）"));
+            if (!string.IsNullOrWhiteSpace(remote.CertificateFingerprint))
+                body.Children.Add(Line($"証明書の指紋: {Group(remote.CertificateFingerprint)}", sub: true));
             var code = new TextBlock { FontSize = 28, Margin = new Thickness(8, 4, 0, 4) };
             var issue = new Button { Content = "スマホを登録（コードを表示・2分）", HorizontalAlignment = HorizontalAlignment.Left };
             issue.Click += (_, _) =>
@@ -171,25 +178,24 @@ internal sealed class SettingsBuilder(MainWindow owner, NodeHost host, StackPane
 
         // Output
         body.Children.Add(owner.Section("会議アプリへの出力"));
-        body.Children.Add(Line(_node.Profile.OutputChannel is null ? "出力しない" : $"仮想カメラ「LanCamera」（出力 {_node.Composition?.Stats().OutputWidth}×{_node.Composition?.Stats().OutputHeight}）"));
-        body.Children.Add(Line(VirtualCameraText(), sub: true));
+        body.Children.Add(Line(VirtualCameraText()));
 
         refresh = Refresh;
         Refresh();
     }
 
-    private static string VirtualCameraText()
+    private string VirtualCameraText()
     {
-        try
+        if (_node.Profile.TestProfile) return "試験用のため会議アプリには出力しません";
+        var stats = _node.Composition?.Stats();
+        if (stats?.OutputOwnerBusy == true) return "別の端末が出力を使用中です";
+        return _node.VirtualCameraStatus switch
         {
-            return LanCamera.Runtime.Native.VirtualCameraRegistration.SourceRegistered
-                ? "仮想カメラは登録済みです。Teams・Zoom のカメラ一覧で「LanCamera」を選びます。"
-                : "仮想カメラが未登録です。管理者として tools\\Register-VirtualCamera.ps1 を一度実行してください（インストーラーでは自動）。";
-        }
-        catch (Exception ex) when (ex is DllNotFoundException or LanCamera.Runtime.Native.NativeMediaException)
-        {
-            return "仮想カメラの状態を確認できません: " + ex.Message;
-        }
+            "active" => $"仮想カメラ「LanCamera」稼働中（{stats?.OutputWidth}×{stats?.OutputHeight}）",
+            "not-registered" => "仮想カメラが未登録です",
+            "error" => "仮想カメラを開始できませんでした",
+            _ => "出力しない",
+        };
     }
 
     private void Show(string text, bool ok)
@@ -250,7 +256,7 @@ internal sealed class SettingsBuilder(MainWindow owner, NodeHost host, StackPane
         }
 
         var cams = _node.Sources.Sources;
-        var csig = string.Join("|", cams.Select(c => c.Key + c.Descriptor.ExplicitlyAllowed + c.Present + c.Status));
+        var csig = string.Join("|", cams.Select(c => c.Key + c.Descriptor.ExplicitlyAllowed + c.Present + c.Status + c.CaptureStats?.MeasuredFps.ToString("0.0")));
         if (csig != _camSig)
         {
             _camSig = csig;

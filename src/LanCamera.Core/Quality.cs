@@ -46,7 +46,10 @@ public static class QualityPlanner
         // Degrade lowest priority first until within budget.
         while (Total() > budgetKbps)
         {
-            var candidate = order.Select(o => o.Key).Reverse().FirstOrDefault(i => level[i] < ladder.Count - 1);
+            // Within one priority, lower the highest resolution first.
+            var candidate = order.Where(o => level[o.Key] < ladder.Count - 1)
+                .OrderByDescending(o => o.Value).ThenBy(o => level[o.Key])
+                .ThenByDescending(o => o.Key.ToString(), StringComparer.Ordinal).Select(o => o.Key).FirstOrDefault();
             if (candidate == default) break;
             level[candidate]++;
         }

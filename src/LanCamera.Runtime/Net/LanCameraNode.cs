@@ -859,16 +859,18 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         var changed = false;
         foreach (var g in remote.GroupBy(r => r.Input.DeviceId))
         {
-            double bytes = 0, packets = 0, lost = 0;
+            double bytes = 0, packets = 0, lost = 0, unrecovered = 0, dropped = 0;
             foreach (var r in g)
             {
                 if (r.ReceiverStats is not { } st) continue;
                 var prev = r.LastSample;
-                r.LastSample = (r.Generation, st.BytesReceived, st.PacketsReceived, st.PacketsLost);
+                r.LastSample = (r.Generation, st.BytesReceived, st.PacketsReceived, st.PacketsLost, st.PacketsUnrecovered, st.FramesDropped);
                 if (prev.Generation != r.Generation || st.BytesReceived < prev.Bytes) continue;
                 bytes += st.BytesReceived - prev.Bytes;
                 packets += st.PacketsReceived - prev.Packets;
                 lost += st.PacketsLost - prev.Lost;
+                unrecovered += Math.Max(0, st.PacketsUnrecovered - prev.Unrecovered);
+                dropped += Math.Max(0, st.FramesDropped - prev.Dropped);
             }
             if (packets + lost <= 0) continue;
             PathEstimator est;
@@ -878,7 +880,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
             }
             var kbps = bytes * 8 / 1000 / elapsed.TotalSeconds;
             if (_links.TryGetValue(g.Key, out var link)) link.ReportLoss(lost / (packets + lost));
-            if (est.Update(elapsed, kbps, lost / (packets + lost), Profile.ReceiveBudgetKbps))
+            if (est.Update(elapsed, kbps, lost / (packets + lost), Profile.ReceiveBudgetKbps, unrecovered >= 3 && dropped >= 2))
             {
                 RuntimeLog.Info($"path {g.Key[..8]} cap={(est.CapKbps is { } c ? $"{c}kbps" : "none")} (received {kbps:0}kbps, loss {lost / (packets + lost):P1})");
                 changed = true;
@@ -943,7 +945,16 @@ public sealed partial class LanCameraNode : IAsyncDisposable
             {
                 List<RemoteInput> remote;
                 lock (_gate) remote = [.. _remote.Values];
-                foreach (var r in remote) r.Watchdog();
+                foreach (var peer in remote.GroupBy(r => r.Input.DeviceId))
+                {
+                    if (Session(peer.Key) is { } active && peer.All(r => r.MediaStalled) &&
+                        _links.TryGetValue(peer.Key, out var route) && route.TryMediaFailover())
+                    {
+                        _ = active.Connection.DisposeAsync().AsTask();
+                        continue;
+                    }
+                    foreach (var r in peer) r.Watchdog();
+                }
                 UpdatePathEstimates(remote, TimeSpan.FromSeconds(1));
                 foreach (var (peerId, link) in _links)
                     if (Session(peerId) is { } session) link.ReportRtt(session.Connection.LastRtt);
