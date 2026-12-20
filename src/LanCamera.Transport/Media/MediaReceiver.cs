@@ -63,6 +63,8 @@ public readonly record struct MediaReceiverStats(
 public sealed class MediaReceiver : IDisposable, IMediaEndpoint
 {
     private const int MaxNacksPerPacket = 150;
+    private long _recentPacketRate;
+    private long _congestedUntil;
     private const int MaxFramesInFlight = 256;
     private readonly MediaSocket _socket;
     private readonly SocketAddress _remote;
@@ -609,19 +611,21 @@ public sealed class MediaReceiver : IDisposable, IMediaEndpoint
             }
             CheckDeadlineLocked(now);
             DetectTailLossLocked(now);
+            // Send one early report only if a large gap persists past the
+            // reorder window. Reset the regular timer to avoid duplicate cuts.
+            if (now >= _nextReportAt || (_missing.Count >= 24 &&
+                now - _intervalStart >= Stopwatch.Frequency / 10 &&
+                _intervalLost >= (_highest - _reportBaseHighest) * 0.60 &&
+                _missing.Values.Where(m => now - m.DetectedAt >= _nackDelayTicks).Take(24).Count() == 24))
+            {
+                _nextReportAt = now + _reportTicks;
+                if (_packets > 0) SendReportLocked(now);
+            }
             SendNacksLocked(now);
             PurgeLocked(now);
             if (_waitingForKeyframe && _options.AutoKeyframeRequest && _packets > 0 && now - _lastPliAt >= _pliRepeatTicks && !HasPendingKeyframeLocked(now))
             {
                 SendPliLocked(now);
-            }
-            if (now >= _nextReportAt)
-            {
-                _nextReportAt = now + _reportTicks;
-                if (_packets > 0)
-                {
-                    SendReportLocked(now);
-                }
             }
         }
         Drain();
@@ -688,6 +692,11 @@ public sealed class MediaReceiver : IDisposable, IMediaEndpoint
         }
     }
 
+    // Leave at least half the deadline for the feedback trip and fresh video.
+    // Never penalise small, repairable gaps or ordinary Wi-Fi reordering.
+    internal static bool RepairWouldOverrun(int due, long packetsPerSecond, TimeSpan deadline)
+        => due >= 24 && packetsPerSecond > 0 && due > packetsPerSecond * deadline.TotalSeconds / 2;
+
     private void SendNacksLocked(long now)
     {
         if (_missing.Count == 0)
@@ -723,6 +732,27 @@ public sealed class MediaReceiver : IDisposable, IMediaEndpoint
         if (due is null)
         {
             return;
+        }
+        if (_options.AutoKeyframeRequest && now < _congestedUntil &&
+            RepairWouldOverrun(due.Count, _recentPacketRate, _options.FrameDeadline))
+        {
+            // During a burst, retrying hundreds of fragments fills the same
+            // bottleneck. Preserve a newer IDR if it only needs a few fragments.
+            long newest = -1;
+            foreach (var f in _frames.Values)
+                if (f.Keyframe && !f.Discarded && now - f.FirstArrival <= _deadlineTicks)
+                    newest = Math.Max(newest, f.FirstIndex);
+            if (newest >= 0 && !RepairWouldOverrun(due.Count(i => i >= newest), _recentPacketRate, _options.FrameDeadline))
+            {
+                ForgetMissingBeforeLocked(newest);
+                due.RemoveAll(i => i < newest);
+            }
+            else
+            {
+                ForgetMissingBeforeLocked(_highest + 1);
+                EnterWaitForKeyframeLocked(now);
+                return;
+            }
         }
         due.Sort();
         for (var start = 0; start < due.Count; start += MaxNacksPerPacket)
@@ -797,6 +827,12 @@ public sealed class MediaReceiver : IDisposable, IMediaEndpoint
         var expected = _highest - _reportBaseHighest;
         var fraction = expected > 0 ? Math.Clamp((double)_intervalLost / expected, 0, 1) : 0;
         var seconds = (double)(now - _intervalStart) / Stopwatch.Frequency;
+        if (seconds > 0 && expected > 0)
+        {
+            _recentPacketRate = Math.Max(1L, (long)(Math.Max(0L, expected - _intervalLost) / seconds));
+            if (fraction >= 0.30 && _intervalLost >= 24)
+                _congestedUntil = now + 2 * _reportTicks;
+        }
         var bitrate = seconds > 0 ? (long)(_intervalBytes * 8 / seconds) : 0;
         var body = new byte[64];
         var span = body.AsSpan();

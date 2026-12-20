@@ -150,6 +150,15 @@ void CopyRows(uint8_t* dst, size_t dst_pitch, const uint8_t* src, size_t src_pit
 class CopyPool {
 public:
     explicit CopyPool(unsigned workers) {
+        // hardware_concurrency reports the machine, not our process affinity.
+        // On two CPUs the render thread should never wait for a second copy worker.
+        DWORD_PTR mask = 0, system = 0;
+        if (GetProcessAffinityMask(GetCurrentProcess(), &mask, &system)) {
+            unsigned available = 0;
+            while (mask) { ++available; mask &= mask - 1; }
+            if (available <= 2) return;
+            workers = std::min(workers, available / 2);
+        }
         for (unsigned i = 0; i < workers; ++i) threads_.emplace_back([this] { Run(); });
     }
     ~CopyPool() {
@@ -162,7 +171,10 @@ public:
     }
     CopyPool(const CopyPool&) = delete;
     CopyPool& operator=(const CopyPool&) = delete;
-    unsigned Threads() const { return static_cast<unsigned>(threads_.size()) + 1; }
+    unsigned Threads() const {
+        if (serial_until_ && Now100ns() < serial_until_) return 1;
+        return static_cast<unsigned>(threads_.size()) + 1;
+    }
 
     // Runs fn(part) for every part in [0, parts) on the workers and the calling thread.
     void For(int parts, const std::function<void(int)>& fn) {
@@ -178,11 +190,16 @@ public:
             pending_ = parts;
             ++epoch_;
         }
+        const auto started = Now100ns();
         cv_.notify_all();
         Work();
         std::unique_lock<std::mutex> lk(m_);
         done_.wait(lk, [this] { return pending_ == 0; });
         fn_ = nullptr;
+        // The render thread owns the pool. After a scheduling stall avoid fan-out
+        // for two seconds, then allow another probe without altering image size.
+        const auto finished = Now100ns();
+        serial_until_ = finished - started > 50'000 ? finished + 20'000'000 : 0;
     }
 
 private:
@@ -220,6 +237,7 @@ private:
     int parts_ = 0, next_ = 0, pending_ = 0;
     uint64_t epoch_ = 0;
     bool stop_ = false;
+    int64_t serial_until_ = 0;
 };
 
 constexpr size_t kParallelCopyMin = 1u << 20; // below 1 MB a single thread is faster

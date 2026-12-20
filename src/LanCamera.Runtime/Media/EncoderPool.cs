@@ -19,14 +19,16 @@ public sealed class EncoderPool : IDisposable
     private volatile bool _disposed;
 
     public int SparesPerSize { get; init; } = 1;
+    private int _thumbnailSpares;
     public long Hits { get; private set; }
     public long Misses { get; private set; }
     public double LastCreateMs { get; private set; }
 
     /// <summary>Declares sizes that should always have a warm spare (e.g. the top two ladder levels).</summary>
-    public void Warm(IEnumerable<QualityProfile> profiles)
+    public void Warm(IEnumerable<QualityProfile> profiles, int inputCount = 1)
     {
         ArgumentNullException.ThrowIfNull(profiles);
+        Volatile.Write(ref _thumbnailSpares, Math.Clamp(inputCount, 1, 2));
         lock (_gate)
             foreach (var q in profiles) _wanted.Add((q.Width, q.Height, q.Fps));
         foreach (var k in WantedSnapshot()) Replenish(k);
@@ -70,7 +72,9 @@ public sealed class EncoderPool : IDisposable
     {
         if (_disposed) return;
         var bag = _spares.GetOrAdd(k, _ => []);
-        if (bag.Count >= SparesPerSize) return;
+        var target = k == (QualityProfile.Thumb.Width, QualityProfile.Thumb.Height, QualityProfile.Thumb.Fps)
+            ? Math.Max(SparesPerSize, Volatile.Read(ref _thumbnailSpares)) : SparesPerSize;
+        if (bag.Count >= target) return;
         if (_creating.AddOrUpdate(k, 1, (_, v) => v + 1) > 1)
         {
             _creating.AddOrUpdate(k, 0, (_, v) => v - 1);
@@ -80,7 +84,7 @@ public sealed class EncoderPool : IDisposable
         {
             try
             {
-                while (!_disposed && bag.Count < SparesPerSize)
+                while (!_disposed && bag.Count < target)
                 {
                     var q = QualityProfile.Ladder.FirstOrDefault(x => x.Width == k.W && x.Height == k.H);
                     bag.Add(Create(k.W, k.H, k.Fps, q?.BitrateKbps ?? 3000));

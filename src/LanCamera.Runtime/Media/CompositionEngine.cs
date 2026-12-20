@@ -91,6 +91,7 @@ public sealed class CompositionEngine : IDisposable
     public string? LastError { get; private set; }
     public long MissedTicks => Interlocked.Read(ref _pacerSkipped);
     internal bool HasHeadroom => Stopwatch.GetTimestamp() >= Volatile.Read(ref _pressureUntil);
+    internal volatile bool CpuSaturated;
 
     public void Start() => _thread.Start();
 
@@ -219,7 +220,7 @@ public sealed class CompositionEngine : IDisposable
     // new channel sequence, while the original capture time remains measurable.
     private VideoFrame RenderProgram(GpuCompositor comp, List<SlotLayer> layers, List<SlotLayer>? target, float mix)
     {
-        var cache = target is null && (Environment.ProcessorCount <= 2 || Stopwatch.GetTimestamp() < _pressureUntil);
+        var cache = target is null && (CpuSaturated || Environment.ProcessorCount <= 2 || !HasHeadroom);
         if (cache && _cached is not null && _cachedUploads == _uploads &&
             _cached.Width == _outW && _cached.Height == _outH && layers.SequenceEqual(_cachedLayers!))
             return _cached.AddRef();
@@ -239,7 +240,7 @@ public sealed class CompositionEngine : IDisposable
         var comp = _compositor!;
         var start = Stopwatch.GetTimestamp();
         var snap = _switcher.Tick();
-        if (monitors && start < _pressureUntil) monitors = ++_monitorTick % 3 == 0;
+        if (monitors && (CpuSaturated || start < _pressureUntil)) monitors = ++_monitorTick % 3 == 0;
         var active = snap.Program.Inputs.ToHashSet();
         if (snap.TransitionTarget is { } target) active.UnionWith(target.Inputs);
         if (monitors && PreviewMonitor is not null) active.UnionWith(snap.Preview.Inputs);

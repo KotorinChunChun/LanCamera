@@ -10,9 +10,11 @@ $final = if (Test-Path -LiteralPath $report) { Get-Content -LiteralPath $report 
 $rows = @(Get-Content -LiteralPath $log | ConvertFrom-Json)
 if (!$rows.Count) { throw '完了した測定区間がありません' }
 $cpu = @($rows | Where-Object { $null -ne $_.cpuTotalPercent })
-function Get-OutputMeasurement([string]$Node) {
-    $outputs = @($rows | ForEach-Object { $_.$Node })
+function Get-OutputMeasurement([string]$Node, [array]$Windows = $rows) {
+    $outputs = @($Windows | ForEach-Object { $_.$Node })
     $regions = @($outputs | ForEach-Object { $_.regions })
+    $late = ($regions | Measure-Object framesOlderThan200ms -Sum).Sum
+    $valid = ($regions | Measure-Object valid -Sum).Sum
     [ordered]@{
         frames = ($outputs | Measure-Object outputFrames -Sum).Sum
         unobserved = ($outputs | Measure-Object unobservedOutputs -Sum).Sum
@@ -20,9 +22,22 @@ function Get-OutputMeasurement([string]$Node) {
         maxGapMs = ($outputs | Measure-Object maxOutputGapMs -Maximum).Maximum
         minWindowFps = ($outputs | Measure-Object outputFps -Minimum).Minimum
         invalidRegions = ($regions | Measure-Object invalidOrPlaceholder -Sum).Sum
-        olderThan200msRegions = ($regions | Measure-Object framesOlderThan200ms -Sum).Sum
+        olderThan200msRegions = $late
+        latePer10000ValidRegions = if ($valid) { [math]::Round(10000 * $late / $valid, 2) } else { $null }
         worstWindowP95Ms = ($regions | Measure-Object latencyMsP95 -Maximum).Maximum
         maxRepeats = ($regions | Measure-Object maxConsecutiveRepeats -Maximum).Maximum
+    }
+}
+$byCpu = [ordered]@{}
+foreach ($group in ($rows | Group-Object {
+    if ($null -eq $_.cpuTotalPercent) { 'unknown' }
+    elseif ($_.cpuTotalPercent -ge 95) { 'atLeast95' }
+    else { 'below95' }
+})) {
+    $byCpu[$group.Name] = [ordered]@{
+        windows = $group.Count
+        B = Get-OutputMeasurement 'B' $group.Group
+        C = Get-OutputMeasurement 'C' $group.Group
     }
 }
 $processes = [ordered]@{}
@@ -47,4 +62,5 @@ foreach ($node in 'A','B','C') {
     B = Get-OutputMeasurement 'B'
     C = Get-OutputMeasurement 'C'
     processes = $processes
+    bySystemCpuPercent = $byCpu
 } | ConvertTo-Json -Depth 5

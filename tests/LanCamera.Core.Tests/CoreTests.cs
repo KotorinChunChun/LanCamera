@@ -516,6 +516,24 @@ public class PathEstimatorTests
     }
 
     [Fact]
+    public void Saturation_requires_late_rendering_and_a_failed_upshift_backs_off()
+    {
+        var p = new RenderPressure();
+        Assert.False(p.Sample(S, 0, 0, cpuSaturated: true));
+        Assert.False(p.Sample(S, 0, 0, renderLate: true));
+        var quarter = TimeSpan.FromMilliseconds(250);
+        for (var i = 0; i < 3; ++i)
+            Assert.False(p.Sample(quarter, 0, 0, cpuSaturated: true, renderLate: true));
+        Assert.True(p.Sample(quarter, 0, 0, cpuSaturated: true, renderLate: true));
+        Assert.Equal(QualityProfile.P720, p.Ceiling);
+        Assert.False(p.Sample(TimeSpan.FromSeconds(15), 0, 0, cpuSaturated: true));
+        Assert.True(p.Sample(TimeSpan.FromSeconds(12), 0, 0));
+        Assert.True(p.Sample(S, 0, 1));
+        Assert.False(p.Sample(TimeSpan.FromSeconds(35), 0, 0));
+        Assert.True(p.Sample(S, 0, 0));
+    }
+
+    [Fact]
     public void Startup_hiccup_does_not_reconfigure_a_new_decoder()
     {
         var p = new RenderPressure();
@@ -608,6 +626,35 @@ public class PathEstimatorTests
         Assert.Null(e.CapKbps);
         Assert.True(e.Update(S, 3000, 0.16, 40000));
         Assert.Equal(2400, e.CapKbps);
+    }
+
+    [Fact]
+    public void Persistent_render_pressure_is_detected_even_below_cpu_saturation()
+    {
+        var p = new RenderPressure();
+        Assert.False(p.Sample(S + S, 1, 0, renderLate: true));
+        Assert.False(p.Sample(S, 0, 0));
+        Assert.False(p.Sample(S + S, 1, 0, renderLate: true));
+        Assert.True(p.Sample(S, 1, 0, renderLate: true));
+        Assert.Equal(QualityProfile.P720, p.Ceiling);
+    }
+
+    [Fact]
+    public void Abrupt_collapse_reserves_room_for_simultaneous_keyframes()
+    {
+        var e = new PathEstimator();
+        Assert.True(e.Update(TimeSpan.FromMilliseconds(250), 3000, 0.70, 12000));
+        Assert.Equal(1650, e.CapKbps);
+    }
+
+    [Fact]
+    public void Low_cap_after_severe_loss_needs_a_longer_clean_period()
+    {
+        var e = new PathEstimator();
+        Assert.True(e.Update(S, 2500, 0.5, 12000));
+        Assert.False(e.Update(TimeSpan.FromSeconds(19), 1000, 0, 12000));
+        Assert.True(e.Update(S, 1000, 0, 12000));
+        Assert.Equal(3000, e.CapKbps);
     }
 
     [Fact]

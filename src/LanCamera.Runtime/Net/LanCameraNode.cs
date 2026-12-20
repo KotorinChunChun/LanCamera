@@ -155,7 +155,8 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         ApplyWanted();
         // Warm the fallback encoder too, so congestion recovery need not wait for hardware startup.
         if (Profile.Role != NodeRole.Receiver && Sources.Sources.Count > 0)
-            _encoders.Warm(Environment.ProcessorCount <= 2 ? [QualityProfile.Thumb] : [QualityProfile.P1080, QualityProfile.P720, QualityProfile.Thumb]);
+            _encoders.Warm(Environment.ProcessorCount <= 2 ? [QualityProfile.Thumb] : [QualityProfile.P1080, QualityProfile.P720, QualityProfile.Thumb],
+                Sources.Sources.Count(s => s.Present && Sources.Sendable(s.Key)?.Allowed == true));
         StartDiscovery();
         await StartBrokerAsync().ConfigureAwait(false);
         _housekeeping = Task.Run(() => HousekeepingLoop(_cts.Token));
@@ -658,6 +659,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
     /// </summary>
     private void OnReceiverReport(Publication pub, ReceiverReport report)
     {
+        pub.ObserveLoss(report);
         pub.LastReport = report;
         StreamPublisher? publisher;
         lock (pub.Sync) publisher = pub.Publisher;
@@ -853,6 +855,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
 
     private readonly Dictionary<string, PathEstimator> _paths = [];
     private readonly RenderPressure _pressure = new(Environment.ProcessorCount);
+    private readonly SystemCpu _cpu = new();
     internal QualityProfile ReceiveCeiling
     {
         get
@@ -873,15 +876,19 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         var missedNow = missed - _lastMissed;
         // Idle time, a stalled stream and a saturated renderer are not proof that the
         // next level is sustainable. Only count live, timely frames toward recovery.
-        var healthy = Composition is { HasHeadroom: true } && remote.Count > 0 &&
+        var cpuSaturated = _cpu.Sample() >= 95;
+        if (Composition is { } engine) engine.CpuSaturated = cpuSaturated;
+        var renderLate = Composition is { HasHeadroom: false } && remote.Any(r => r.Feed.LastFrameTimestamp != 0);
+        var healthy = !renderLate && remote.Count > 0 &&
             remote.All(r =>
             {
                 var last = r.Feed.LastFrameTimestamp;
                 return last > 0 && Stopwatch.GetElapsedTime(last) < TimeSpan.FromMilliseconds(250);
             });
-        var changed = _pressure.Sample(elapsed, missedNow, overflow - _lastOverflow, healthy);
+        var changed = _pressure.Sample(elapsed, missedNow, overflow - _lastOverflow, healthy, cpuSaturated, renderLate);
         (_lastMissed, _lastOverflow) = (missed, overflow);
         if (changed) RuntimeLog.Info($"render pressure ceiling={_pressure.Ceiling.Name}");
+        var sampleTime = Stopwatch.GetElapsedTime(_started);
         foreach (var g in remote.GroupBy(r => r.Input.DeviceId))
         {
             double bytes = 0, packets = 0, lost = 0, unrecovered = 0, dropped = 0;
@@ -890,9 +897,11 @@ public sealed partial class LanCameraNode : IAsyncDisposable
             {
                 if (r.ReceiverStats is not { } st) continue;
                 var prev = r.LastSample;
-                slow |= r.Transit.Sample();
+                var delayed = r.Transit.Sample();
                 r.LastSample = (r.Generation, st.BytesReceived, st.PacketsReceived, st.PacketsLost, st.PacketsUnrecovered, st.FramesDropped);
+                if (r.Traffic.Resumed(st.PacketsReceived > prev.Packets, sampleTime)) continue;
                 if (prev.Generation != r.Generation || st.BytesReceived < prev.Bytes) continue;
+                slow |= delayed;
                 bytes += st.BytesReceived - prev.Bytes;
                 packets += st.PacketsReceived - prev.Packets;
                 lost += st.PacketsLost - prev.Lost;
@@ -909,7 +918,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
             var kbps = bytes * 8 / 1000 / elapsed.TotalSeconds;
             if (_links.TryGetValue(g.Key, out var link)) link.ReportLoss(lost / (packets + lost));
             // Falling behind on the local render clock is not evidence of a congested path.
-            var queueGrowing = slow && missedNow == 0 && (_pressure.Ceiling != QualityProfile.P540 || lost > 0);
+            var queueGrowing = slow && missedNow == 0 && (!cpuSaturated && !renderLate || lost > 0);
             if (est.Update(elapsed, kbps, lost / (packets + lost), Profile.ReceiveBudgetKbps, unrecovered >= 3 && dropped >= 2, queueGrowing))
             {
                 RuntimeLog.Info($"path {g.Key[..8]} cap={(est.CapKbps is { } c ? $"{c}kbps" : "none")} (received {kbps:0}kbps, loss {lost / (packets + lost):P1})");
@@ -970,7 +979,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         var watched = lastEnum;
         while (!ct.IsCancellationRequested)
         {
-            try { await Task.Delay(500, ct).ConfigureAwait(false); }
+            try { await Task.Delay(250, ct).ConfigureAwait(false); }
             catch (OperationCanceledException) { break; }
             // Camera hot-plug is also detected natively; periodic re-enumeration catches new devices.
             var resumed = Interlocked.Exchange(ref _resumePending, 0) != 0;

@@ -1,11 +1,49 @@
 using LanCamera.Core;
 using LanCamera.Runtime.Media;
 using LanCamera.Runtime.Native;
+using LanCamera.Runtime.Net;
+using LanCamera.Transport;
 
 namespace LanCamera.Runtime.Tests;
 
 public sealed class RecoveryTests
 {
+    [Fact]
+    public void First_report_after_blackout_does_not_pause_the_fresh_keyframe()
+    {
+        var recovery = new BurstRecovery();
+        var report = new ReceiverReport(0, 0, TimeSpan.Zero, 500000, null, 100, 8, 1);
+        Assert.False(recovery.Observe(report, TimeSpan.Zero));
+        Assert.False(recovery.Observe(report with { ReceivedBitrateBps = 0 }, TimeSpan.FromMilliseconds(1900)));
+        var resumed = report with { FractionLost = 0.97, CumulativeLost = 500 };
+        Assert.False(recovery.Observe(resumed, TimeSpan.FromSeconds(2)));
+        Assert.True(recovery.CanForward(TimeSpan.FromSeconds(2), true, out _));
+        Assert.True(recovery.Observe(resumed with { CumulativeLost = 600 }, TimeSpan.FromMilliseconds(2250)));
+    }
+
+    [Fact]
+    public void Only_severe_bursts_drain_and_resumption_always_starts_on_a_keyframe()
+    {
+        var recovery = new BurstRecovery();
+        static TimeSpan At(int ms) => TimeSpan.FromMilliseconds(ms);
+        var report = new ReceiverReport(.65, 5, TimeSpan.Zero, 500000, null, 100, 8, 1);
+        Assert.False(recovery.Observe(report, At(0))); // small absolute gap
+        Assert.False(recovery.Observe(report with { FractionLost = .1, CumulativeLost = 60 }, At(250)));
+        Assert.True(recovery.CanForward(At(400), false, out _));
+        Assert.True(recovery.Observe(report with { CumulativeLost = 100 }, At(500)));
+        Assert.False(recovery.CanForward(At(610), true, out _));
+        Assert.False(recovery.CanForward(At(680), false, out var request));
+        Assert.True(request);
+        Assert.False(recovery.CanForward(At(730), false, out request));
+        Assert.False(request);
+        Assert.True(recovery.CanForward(At(800), true, out _));
+        Assert.True(recovery.CanForward(At(820), false, out _));
+        Assert.False(recovery.Observe(report with { CumulativeLost = 200 }, At(900)));
+        Assert.False(recovery.Observe(report with { CumulativeLost = 200 }, At(4000)));
+        Assert.True(recovery.Observe(report with { CumulativeLost = 250 }, At(4250)));
+        Assert.True(recovery.CanForward(At(4500), true, out _));
+    }
+
     [Fact]
     public void Capture_faults_clear_the_last_image_and_resume_on_a_new_frame()
     {

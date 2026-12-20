@@ -65,6 +65,7 @@ public sealed class MediaSender : IDisposable, IMediaEndpoint
     private readonly Action<long> _ticker;
     private readonly long _historyTicks;
     private long _nextIndex;
+    private long _retransmitFloor;
     private long _nextFrameId;
     private long _nextControlIndex;
     private long _pacerNext;
@@ -288,6 +289,12 @@ public sealed class MediaSender : IDisposable, IMediaEndpoint
         }
     }
 
+    /// <summary>A fresh intra frame will replace the old chain. Keep packet counters monotonic.</summary>
+    public void RetirePreviousFrames()
+    {
+        lock (_gate) _retransmitFloor = _nextIndex;
+    }
+
     private void HandleNack(ReadOnlySpan<byte> body, long now)
     {
         Interlocked.Increment(ref _nacks);
@@ -307,6 +314,7 @@ public sealed class MediaSender : IDisposable, IMediaEndpoint
                 {
                     return;
                 }
+                if (index < _retransmitFloor) continue;
                 ref var slot = ref _history[index & (HistorySlots - 1)];
                 if (slot.Packet is not null && slot.Index == index && now - slot.SentAt <= _historyTicks)
                 {

@@ -318,12 +318,14 @@ internal static class Lab
                 if (only is not null && !only.Contains(name)) continue;
                 imp["cmd"] = "impair";
                 await A.Cmd(imp).ConfigureAwait(false);
-                await Task.Delay(2000).ConfigureAwait(false); // let rate control react
+                // Keep the historical steady window comparable, but also account
+                // for every frame during the first two seconds of adaptation.
+                var onset = Measure.Run(inspB, [Left, Right], TimeSpan.FromSeconds(2));
                 var before = await B.Cmd(new JsonObject { ["cmd"] = "status" }).ConfigureAwait(false);
                 var m = Measure.Run(inspB, [Left, Right], TimeSpan.FromSeconds(seconds));
                 var after = await B.Cmd(new JsonObject { ["cmd"] = "status" }).ConfigureAwait(false);
                 var statusA = await A.Cmd(new JsonObject { ["cmd"] = "status" }).ConfigureAwait(false);
-                report[name] = new JsonObject { ["output"] = m, ["remoteBefore"] = before?["Remote"]?.DeepClone(), ["remoteAfter"] = after?["Remote"]?.DeepClone(), ["publicationsA"] = statusA?["Publications"]?.DeepClone() };
+                report[name] = new JsonObject { ["onset"] = onset, ["output"] = m, ["remoteBefore"] = before?["Remote"]?.DeepClone(), ["remoteAfter"] = after?["Remote"]?.DeepClone(), ["publicationsA"] = statusA?["Publications"]?.DeepClone() };
             }
             // 2 s blackout, then recovery time to valid tags in both regions.
             await A.Cmd(new JsonObject { ["cmd"] = "impair", ["blackout"] = true }).ConfigureAwait(false);
@@ -340,6 +342,7 @@ internal static class Lab
             var elapsed = Stopwatch.StartNew();
             var checkpoint = false;
             var samples = 0;
+            var cpu = new Runtime.SystemCpu();
             var continuityB = new Measure.Continuity();
             var continuityC = new Measure.Continuity();
             long wrongSourceWindows = 0;
@@ -358,7 +361,7 @@ internal static class Lab
                 if (!expected) wrongSourceWindows++;
                 unobserved += pair.Sum(m => m["unobservedOutputs"]!.GetValue<long>());
                 foreach (var n in new[] { A, B, C }) row["proc" + n.Name] = await n.Cmd(new JsonObject { ["cmd"] = "process" }).ConfigureAwait(false);
-                row["cpuTotalPercent"] = SystemCpu.Sample();
+                row["cpuTotalPercent"] = cpu.Sample();
                 await File.AppendAllTextAsync(log, row.ToJsonString() + Environment.NewLine).ConfigureAwait(false);
                 samples++;
                 if (!checkpoint && elapsed.Elapsed >= TimeSpan.FromHours(2))
@@ -693,25 +696,5 @@ internal static class Measure
                 ["latencyMsMax"] = s.Length == 0 ? null : Math.Round(s[^1], 1),
             };
         }
-    }
-}
-
-/// <summary>Whole-machine CPU use since the previous call (to tell external load from our own, review §3.3).</summary>
-internal static partial class SystemCpu
-{
-    private static long _idle, _kernel, _user;
-
-    [System.Runtime.InteropServices.LibraryImport("kernel32.dll", SetLastError = true)]
-    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
-    private static partial bool GetSystemTimes(out long idle, out long kernel, out long user);
-
-    public static double? Sample()
-    {
-        if (!GetSystemTimes(out var idle, out var kernel, out var user)) return null;
-        var di = idle - _idle;
-        var total = kernel - _kernel + (user - _user); // kernel time includes idle time
-        var first = _kernel == 0;
-        (_idle, _kernel, _user) = (idle, kernel, user);
-        return first || total <= 0 ? null : Math.Round(100.0 * (total - di) / total, 1);
     }
 }

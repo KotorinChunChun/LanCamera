@@ -1,7 +1,7 @@
 namespace LanCamera.Core;
 
 /// <summary>
-/// Receiver-side estimate of how much one peer's path can carry (pure, driven once per second). Sender-side bitrate
+/// Receiver-side estimate of how much one peer's path can carry (elapsed time per sample). Sender-side bitrate
 /// control alone cannot leave a congested path when even the floor bitrate plus keyframes exceed it, so the receiver
 /// also lowers the requested resolution: on sustained heavy loss the cap drops below what actually arrived, and it is
 /// relaxed slowly after a clean period (hysteresis against oscillation).
@@ -43,7 +43,10 @@ public sealed class PathEstimator
             var holding = _sinceDecrease < (urgent ? TimeSpan.FromSeconds(1.5) : HoldAfterDecrease);
             if (!holding && (urgent || lossFraction >= SevereLoss || _lossy >= TimeSpan.FromSeconds(2)))
             {
-                var target = (int)Math.Max(FloorKbps, receivedKbps * (queueGrowing ? 0.70 : 0.8));
+                // At very high loss, the sample can include a short pre-congestion
+                // burst. Leave room for concurrent IDRs during resynchronisation.
+                var margin = lossFraction >= 0.60 ? 0.55 : queueGrowing ? 0.70 : 0.8;
+                var target = (int)Math.Max(FloorKbps, receivedKbps * margin);
                 // A failed upshift should not force another resolution change and large IDR every few seconds.
                 if (urgent || lossFraction >= SevereLoss)
                 {
@@ -51,7 +54,8 @@ public sealed class PathEstimator
                     var low = target < QualityProfile.P720.BitrateKbps;
                     // The first clean interval may simply mean the reduced streams now fit.
                     // Avoid simultaneous IDRs from different receivers on the same bottleneck.
-                    var seconds = target == FloorKbps ? 8 : repeated && low ? 36 : low && urgent ? 15 : 8;
+                    var seconds = target == FloorKbps ? 8 : repeated && low ? 36 :
+                        low && lossFraction >= SevereLoss ? 20 : low && urgent ? 15 : 8;
                     _recoveryDelay = TimeSpan.FromSeconds(seconds) + _stagger;
                 }
                 if (CapKbps is null || target < CapKbps) CapKbps = target;

@@ -30,6 +30,10 @@ public sealed class RenderPressure
     private TimeSpan _stable;
     private TimeSpan _hold;
     private bool _missedLastWindow;
+    private TimeSpan _overloaded;
+    private TimeSpan _renderPressure;
+    private TimeSpan _recovery = TimeSpan.FromSeconds(12);
+    private TimeSpan _sinceIncrease = TimeSpan.MaxValue;
     public RenderPressure(int processorCount = int.MaxValue)
     {
         // Avoid starting several full-resolution encoder sessions simultaneously on a constrained host.
@@ -37,26 +41,40 @@ public sealed class RenderPressure
     }
     public QualityProfile Ceiling => QualityProfile.Ladder[Volatile.Read(ref _level)];
 
-    public bool Sample(TimeSpan elapsed, long missedTicks, long overflows, bool liveWithHeadroom = true)
+    public bool Sample(TimeSpan elapsed, long missedTicks, long overflows, bool liveWithHeadroom = true,
+        bool cpuSaturated = false, bool renderLate = false)
     {
         if (elapsed <= TimeSpan.Zero) return false;
         _hold -= elapsed;
+        if (_sinceIncrease != TimeSpan.MaxValue) _sinceIncrease += elapsed;
+        _overloaded = cpuSaturated && renderLate ? _overloaded + elapsed : TimeSpan.Zero;
+        // A slow tick inhibits headroom for two seconds. Three seconds of
+        // continuous pressure requires another slow tick even on a busy GPU.
+        _renderPressure = renderLate ? _renderPressure + elapsed : TimeSpan.Zero;
         // A single stall while a decoder starts is not sustained render pressure.
         var behind = missedTicks >= Math.Max(2, elapsed.TotalSeconds * 4);
         var sustained = behind && _missedLastWindow;
         _missedLastWindow = behind;
-        if (overflows > 0 || sustained)
+        if (overflows > 0 || sustained || _overloaded >= TimeSpan.FromSeconds(1) ||
+            _renderPressure >= TimeSpan.FromSeconds(3))
         {
             _stable = TimeSpan.Zero;
             if (_hold > TimeSpan.Zero || _level >= QualityProfile.Ladder.Count - 1) return false;
             _hold = TimeSpan.FromSeconds(3);
+            // If raising the resolution immediately overloaded the decoder, require
+            // a longer uninterrupted period of headroom before probing again.
+            _recovery = TimeSpan.FromSeconds(_sinceIncrease < TimeSpan.FromSeconds(8) ? 36 : 12);
+            _overloaded = TimeSpan.Zero;
+            _renderPressure = TimeSpan.Zero;
             Volatile.Write(ref _level, _level + 1);
             return true;
         }
         if (_level == 0) return false;
-        _stable = missedTicks > 0 || !liveWithHeadroom ? TimeSpan.Zero : _stable + elapsed;
-        if (_stable < TimeSpan.FromSeconds(12)) return false;
+        _stable = missedTicks > 0 || !liveWithHeadroom || cpuSaturated || renderLate ? TimeSpan.Zero : _stable + elapsed;
+        if (_stable < _recovery) return false;
         _stable = TimeSpan.Zero;
+        _sinceIncrease = TimeSpan.Zero;
+        _recovery = TimeSpan.FromSeconds(12);
         Volatile.Write(ref _level, _level - 1);
         return true;
     }

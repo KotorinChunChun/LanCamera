@@ -18,6 +18,61 @@ internal sealed class PeerSession(ControlConnection connection, bool initiatedBy
     public LocalLinkType LocalLink { get; set; } = LocalLinkType.Other;
 }
 
+/// <summary>The first sample after an outage includes the sequence gap from the outage itself.</summary>
+internal sealed class TrafficContinuity
+{
+    private TimeSpan? _last;
+
+    public bool Resumed(bool hasTraffic, TimeSpan now)
+    {
+        if (!hasTraffic) return false;
+        var previous = _last;
+        _last = now;
+        return previous.HasValue && now - previous.Value >= TimeSpan.FromSeconds(1);
+    }
+}
+
+/// <summary>Briefly drain an overloaded path, then resume on a decodable frame. State is per subscriber.</summary>
+internal sealed class BurstRecovery
+{
+    private readonly TrafficContinuity _traffic = new();
+    private long _lastLoss;
+    private TimeSpan _lastCut = TimeSpan.FromSeconds(-3);
+    private TimeSpan _requestAt;
+    private bool _recovering;
+
+    public bool Observe(ReceiverReport report, TimeSpan now)
+    {
+        var lost = report.CumulativeLost - _lastLoss;
+        if (lost > 0) _lastLoss = report.CumulativeLost;
+        if (_traffic.Resumed(report.ReceivedBitrateBps > 0, now)) return false;
+        if (_recovering || lost < 24 || report.FractionLost < 0.4 || report.ReceivedBitrateBps <= 0 ||
+            now - _lastCut < TimeSpan.FromSeconds(3)) return false;
+        _recovering = true;
+        _lastCut = now;
+        _requestAt = now + TimeSpan.FromMilliseconds(160);
+        return true;
+    }
+
+    public bool CanForward(TimeSpan now, bool keyframe, out bool request)
+    {
+        request = false;
+        if (!_recovering) return true;
+        if (now - _lastCut < TimeSpan.FromMilliseconds(160)) return false;
+        if (keyframe)
+        {
+            _recovering = false;
+            return true;
+        }
+        if (now >= _requestAt)
+        {
+            request = true;
+            _requestAt = now + TimeSpan.FromMilliseconds(300);
+        }
+        return false;
+    }
+}
+
 /// <summary>
 /// One delivery of a local input to one subscriber; separately encrypted (own MediaSender and key).
 /// A quality switch is make-before-break inside the sender: the new publisher is attached as pending and
@@ -42,6 +97,17 @@ internal sealed class Publication(string peerId, string key, long generation, Me
     public BitrateState? Rate { get; set; }
     public TimeSpan LastRateChange { get; set; } = TimeSpan.MinValue / 2;
     public ReceiverReport? LastReport { get; set; }
+    private readonly BurstRecovery _recovery = new();
+    private readonly long _created = Stopwatch.GetTimestamp();
+
+    public void ObserveLoss(ReceiverReport report)
+    {
+        lock (Sync)
+        {
+            if (_recovery.Observe(report, Stopwatch.GetElapsedTime(_created)))
+                Sender.RetirePreviousFrames();
+        }
+    }
     public string SinkId => $"{PeerId}/{Key}/{Generation}";
 
     /// <summary>Raised (outside locks) when a pending publisher took over; the argument is the released one.</summary>
@@ -59,6 +125,12 @@ internal sealed class Publication(string peerId, string key, long generation, Me
         StreamPublisher? released = null;
         lock (Sync)
         {
+            if (!ReferenceEquals(from, Pending) && !ReferenceEquals(from, Publisher)) return;
+            if (!_recovery.CanForward(Stopwatch.GetElapsedTime(_created), packet.Keyframe, out var request))
+            {
+                if (request) (Pending ?? Publisher)?.RequestKeyframe(force: true);
+                return;
+            }
             if (ReferenceEquals(from, Pending))
             {
                 if (!packet.Keyframe) return;
@@ -66,10 +138,6 @@ internal sealed class Publication(string peerId, string key, long generation, Me
                 Publisher = Pending;
                 Pending = null;
                 Rate = null; // the new quality starts its own rate control
-            }
-            else if (!ReferenceEquals(from, Publisher))
-            {
-                return;
             }
             // Sent under the lock: an old publisher's P-frame can never follow the new one's IDR.
             Sender.SendFrame(packet.Data, packet.Capture100ns, packet.Sequence, packet.Keyframe);
@@ -649,6 +717,8 @@ internal sealed class RemoteInput : IDisposable
     }
 
     public MediaReceiverStats? ReceiverStats => Volatile.Read(ref _receiver)?.Stats;
+
+    internal TrafficContinuity Traffic { get; } = new();
 
     /// <summary>Previous sample for the per-peer path estimate (owned by the node's housekeeping loop).</summary>
     internal (long Generation, long Bytes, long Packets, long Lost, long Unrecovered, long Dropped) LastSample { get; set; }

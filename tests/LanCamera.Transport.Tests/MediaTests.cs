@@ -5,6 +5,19 @@ using Xunit.Abstractions;
 
 namespace LanCamera.Transport.Tests;
 
+public sealed class RepairBudgetTests
+{
+    [Theory]
+    [InlineData(23, 50, false)]
+    [InlineData(40, 0, false)]
+    [InlineData(40, 1000, false)]
+    [InlineData(40, 200, true)]
+    [InlineData(75, 1000, false)]
+    [InlineData(76, 1000, true)]
+    public void Burst_repair_respects_recent_delivery_rate_and_deadline(int missing, int rate, bool overrun)
+        => Assert.Equal(overrun, MediaReceiver.RepairWouldOverrun(missing, rate, TimeSpan.FromMilliseconds(150)));
+}
+
 /// <summary>Sender → receiver over two loopback sockets with a synthetic 1080p30 H.264-like stream.</summary>
 internal sealed class MediaLink : IDisposable
 {
@@ -91,6 +104,33 @@ internal sealed class MediaLink : IDisposable
 
 public class MediaTests(ITestOutputHelper output)
 {
+    [Fact]
+    public async Task Recovery_ignores_late_nacks_but_repairs_new_frames()
+    {
+        using var link = new MediaLink(new MediaSenderOptions { Pacing = false },
+            new MediaReceiverOptions { FrameDeadline = TimeSpan.FromSeconds(2) });
+        var limit = TimeSpan.FromSeconds(3);
+        void Send(int sequence, bool keyframe = false) => link.Sender.SendFrame([1], sequence * 333333L, sequence, keyframe);
+        Send(1, true);
+        await ControlTests.WaitUntil(() => link.Received.Count == 1, limit);
+        link.SenderSocket.SendImpairment = new ImpairmentOptions { Blackout = true };
+        Send(2);
+        link.Sender.RetirePreviousFrames();
+        link.SenderSocket.SendImpairment = null;
+        Send(3);
+        await ControlTests.WaitUntil(() => link.Sender.Stats.NacksReceived > 0, limit);
+        Assert.Equal(0, link.Sender.Stats.PacketsRetransmitted);
+        Send(4, true);
+        await ControlTests.WaitUntil(() => link.Received.Any(f => f.Frame.Sequence == 4), limit);
+        link.SenderSocket.SendImpairment = new ImpairmentOptions { Blackout = true };
+        Send(5);
+        link.SenderSocket.SendImpairment = null;
+        Send(6);
+        await ControlTests.WaitUntil(() => link.Received.Any(f => f.Frame.Sequence == 6), limit);
+        Assert.True(link.Sender.Stats.PacketsRetransmitted > 0);
+        Assert.Equal(new long[] { 1, 4, 5, 6 }, link.Received.Select(f => f.Frame.Sequence));
+    }
+
     private static double Ms(long ticks) => ticks * 1000.0 / Stopwatch.Frequency;
 
     private static (double Median, double P95, double Max) Latency(MediaLink link, List<(ReceivedFrame Frame, long At)> frames)
