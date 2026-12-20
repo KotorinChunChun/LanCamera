@@ -4,6 +4,7 @@ using System.Windows.Media;
 using LanCamera.Runtime;
 using LanCamera.Runtime.Net;
 using LanCamera.Transport;
+using LanCamera.Core;
 
 namespace LanCamera.App;
 
@@ -28,7 +29,31 @@ internal sealed class SettingsBuilder(MainWindow owner, NodeHost host, StackPane
     {
         // This device
         body.Children.Add(owner.Section("この端末"));
-        body.Children.Add(Line($"名前: {_node.Profile.Name}　役割: {_node.Profile.Role}"));
+        body.Children.Add(Line(_node.Profile.Name));
+        var roles = new WrapPanel();
+        roles.Children.Add(Label("次回起動時"));
+        foreach (var (role, name) in new[] { (NodeRole.Both, "送受信"), (NodeRole.Sender, "送信"), (NodeRole.Receiver, "受信") })
+        {
+            var choice = new RadioButton { Content = name, Foreground = (Brush)owner.FindResource("Text"), Margin = new Thickness(6),
+                IsChecked = (_node.Profile.RoleOnRestart ?? _node.Profile.Role) == role };
+            choice.Checked += (_, _) => _node.UpdateProfile(p => p with { RoleOnRestart = role });
+            roles.Children.Add(choice);
+        }
+        body.Children.Add(roles);
+        var quality = new WrapPanel();
+        quality.Children.Add(Label("自動調整の上限"));
+        foreach (var level in QualityProfile.Ladder.Where(q => q.Height >= 540))
+        {
+            var choice = new RadioButton { Content = level.Name, Foreground = (Brush)owner.FindResource("Text"),
+                Margin = new Thickness(6), IsChecked = _node.Profile.DefaultQuality == level.Name };
+            choice.Checked += (_, _) =>
+            {
+                _node.UpdateProfile(p => p with { DefaultQuality = level.Name });
+                _node.ReplanQuality();
+            };
+            quality.Children.Add(choice);
+        }
+        body.Children.Add(quality);
         body.Children.Add(Line($"端末ID: {_node.Identity.DeviceId}", sub: true));
         body.Children.Add(Line($"指紋: {Group(_node.Identity.FingerprintHex)}", sub: true));
         var dedicated = new CheckBox
@@ -99,6 +124,27 @@ internal sealed class SettingsBuilder(MainWindow owner, NodeHost host, StackPane
         body.Children.Add(Line("許可したカメラだけを他の端末へ送ります。受信・合成した映像や仮想カメラは送りません。", sub: true));
         _cameras = new StackPanel();
         body.Children.Add(_cameras);
+        body.Children.Add(owner.Section("接続仲介（次回起動時）"));
+        var broker = new CheckBox { Content = "仲介サーバーを使う", IsChecked = _node.Profile.Broker.Enabled };
+        var url = new TextBox { Text = _node.Profile.Broker.Url ?? "", MinWidth = 260, MaxLength = 512 };
+        var save = new Button { Content = "保存" };
+        var result = Line("", sub: true);
+        save.Click += (_, _) =>
+        {
+            var enabled = broker.IsChecked == true;
+            var address = url.Text.Trim();
+            if (enabled && (!Uri.TryCreate(address, UriKind.Absolute, out var uri) ||
+                uri.Scheme is not ("https" or "wss") || uri.UserInfo.Length + uri.Query.Length + uri.Fragment.Length != 0 ||
+                (_node.Profile.TestProfile && uri.Host is not ("localhost" or "127.0.0.1" or "[::1]"))))
+            {
+                result.Text = "HTTPS または WSS の接続先を確認してください。試験時は自PCのみです。";
+                return;
+            }
+            _node.UpdateProfile(p => p with { Broker = p.Broker with { Enabled = enabled, Url = enabled ? address : null } });
+            result.Text = "保存しました。次回起動時に反映されます。";
+        };
+        body.Children.Add(new WrapPanel { Children = { broker, url, save } });
+        body.Children.Add(result);
 
         // Phone
         body.Children.Add(owner.Section("スマホ操作"));
@@ -170,12 +216,17 @@ internal sealed class SettingsBuilder(MainWindow owner, NodeHost host, StackPane
             {
                 var revoke = new Button { Content = "解除" };
                 var id = p.DeviceId;
+                var ptz = new CheckBox { Content = "配信中の物理操作", IsChecked = _node.Profile.PtzPeers.Contains(id) };
+                ptz.Click += (_, _) => _node.UpdateProfile(cfg => cfg with
+                {
+                    PtzPeers = ptz.IsChecked == true ? [.. cfg.PtzPeers.Append(id).Distinct()] : [.. cfg.PtzPeers.Where(x => x != id)],
+                });
                 revoke.Click += (_, _) => { _node.RevokePeer(id); _peerSig = ""; };
                 var state = p.Connected ? $"接続中 {p.Endpoint}{(p.RttMs is { } r ? $"　往復 {r:0.0}ms" : "")}" : $"未接続{(p.LastError is null ? "" : "（" + p.LastError + "）")}";
                 _peers.Children.Add(new DockPanel
                 {
                     Margin = new Thickness(0, 2, 0, 2),
-                    Children = { revoke, new TextBlock { Text = $"{p.Name}　{state}", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) } },
+                    Children = { revoke, ptz, new TextBlock { Text = $"{p.Name}　{state}　{p.PathReason}", TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) } },
                 });
             }
         }
@@ -211,6 +262,8 @@ internal sealed class SettingsBuilder(MainWindow owner, NodeHost host, StackPane
                 var key = c.Key;
                 cb.Click += (_, _) => { _node.SetCameraAllowed(key, cb.IsChecked == true); _camSig = ""; };
                 _cameras.Children.Add(cb);
+                if (c.CaptureStats is { } cap)
+                    _cameras.Children.Add(Line($"{cap.Width}×{cap.Height} {cap.MeasuredFps:0.0}fps　{cap.ReasonText}　{cap.Candidates}", sub: true));
             }
         }
     }

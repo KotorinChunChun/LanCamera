@@ -47,6 +47,11 @@ public partial class App : Application
         {
             var profile = NodeProfile.LoadForStart(Path.Combine(data, "profile.json"), test,
                 () => new NodeProfile { Name = Environment.MachineName, Role = NodeRole.Both, RemoteControlEnabled = false });
+            if (profile.RoleOnRestart is { } next)
+            {
+                profile = profile with { Role = next, RoleOnRestart = null };
+                profile.Save(Path.Combine(data, "profile.json"));
+            }
             _node = new LanCameraNode(data, profile);
             await _node.StartAsync();
             _host = new NodeHost(_node);

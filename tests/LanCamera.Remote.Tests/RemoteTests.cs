@@ -66,7 +66,7 @@ public sealed class RemoteAuthTests
 
         var before = target.Switcher.Snapshot().StateVersion;
         Assert.Equal(HttpStatusCode.Unauthorized, (await phone.GetStateAsync()).Status);
-        var (status, _) = await phone.PostAsync("/api/select", new { requestId = Harness.NewId(), deviceId = target.DeviceId, input = TestTarget.B.ToString() });
+        var (status, _) = await phone.PostAsync("/api/select", new { expectedStateVersion = target.Switcher.Snapshot().StateVersion, requestId = Harness.NewId(), deviceId = target.DeviceId, input = TestTarget.B.ToString() });
         Assert.Equal(HttpStatusCode.Unauthorized, status);
         using (var req2 = phone.Request(HttpMethod.Get, "/api/events"))
         using (var res2 = await phone.Http.SendAsync(req2, HttpCompletionOption.ResponseHeadersRead))
@@ -113,8 +113,8 @@ public sealed class RemoteAuthTests
 
     internal static IEnumerable<(string Path, object Body)> Commands(TestTarget target, long version) =>
     [
-        ("/api/select", new { requestId = Harness.NewId(), deviceId = target.DeviceId, input = TestTarget.B.ToString() }),
-        ("/api/recall", new { requestId = Harness.NewId(), deviceId = target.DeviceId, sceneId = "s2" }),
+        ("/api/select", new { expectedStateVersion = version, requestId = Harness.NewId(), deviceId = target.DeviceId, input = TestTarget.B.ToString() }),
+        ("/api/recall", new { expectedStateVersion = version, requestId = Harness.NewId(), deviceId = target.DeviceId, sceneId = "s2" }),
         ("/api/take", new { requestId = Harness.NewId(), deviceId = target.DeviceId, expectedStateVersion = version }),
         ("/api/cut", new { requestId = Harness.NewId(), deviceId = target.DeviceId, expectedStateVersion = version }),
         ("/api/logout", new { deviceId = target.DeviceId }),
@@ -131,7 +131,7 @@ public sealed class RemoteCommandTests
         await using var host = await Harness.StartAsync(target, dir.Path);
         using var phone = await Harness.PairedPhoneAsync(host);
 
-        var (s1, sel) = await phone.PostAsync("/api/select", new { requestId = Harness.NewId(), deviceId = target.DeviceId, input = TestTarget.B.ToString() });
+        var (s1, sel) = await phone.PostAsync("/api/select", new { expectedStateVersion = target.Switcher.Snapshot().StateVersion, requestId = Harness.NewId(), deviceId = target.DeviceId, input = TestTarget.B.ToString() });
         Assert.Equal(HttpStatusCode.OK, s1);
         Assert.Equal("Done", sel.Status());
         var (_, state) = await phone.GetStateAsync();
@@ -152,13 +152,23 @@ public sealed class RemoteCommandTests
         Assert.Contains(TestTarget.B, snap.Program.Inputs);
 
         // A take from a screen showing an older version is refused and program stays.
-        await phone.PostAsync("/api/select", new { requestId = Harness.NewId(), deviceId = target.DeviceId, input = TestTarget.C.ToString() });
+        await phone.PostAsync("/api/select", new { expectedStateVersion = target.Switcher.Snapshot().StateVersion, requestId = Harness.NewId(), deviceId = target.DeviceId, input = TestTarget.C.ToString() });
         var (staleStatus, stale) = await phone.PostAsync("/api/take", new { requestId = Harness.NewId(), deviceId = target.DeviceId, expectedStateVersion = shown });
         Assert.Equal(HttpStatusCode.Conflict, staleStatus);
         Assert.Equal("StaleVersion", stale.Status());
         var (cutStatus, cut) = await phone.PostAsync("/api/cut", new { requestId = Harness.NewId(), deviceId = target.DeviceId, expectedStateVersion = shown });
         Assert.Equal(HttpStatusCode.Conflict, cutStatus);
         Assert.Equal("StaleVersion", cut.Status());
+        var old = new { requestId = Harness.NewId(), deviceId = target.DeviceId, input = TestTarget.B.ToString(), expectedStateVersion = shown };
+        foreach (var attempt in Enumerable.Range(0, 2))
+        {
+            var rejected = await phone.PostAsync("/api/select", old);
+            Assert.Equal(HttpStatusCode.Conflict, rejected.Status);
+            Assert.Equal("StaleVersion", rejected.Body.Status());
+        }
+        var recallOld = await phone.PostAsync("/api/recall", new { requestId = Harness.NewId(), deviceId = target.DeviceId, sceneId = "s2", expectedStateVersion = shown });
+        Assert.Equal("StaleVersion", recallOld.Body.Status());
+        Assert.Contains(TestTarget.C, target.Switcher.Snapshot().Preview.Inputs);
         Assert.Equal(programBefore + 1, target.Switcher.Snapshot().ProgramVersion);
 
         // Take without expectedStateVersion is not accepted.
@@ -174,7 +184,7 @@ public sealed class RemoteCommandTests
         var target = new TestTarget(dir.Path);
         await using var host = await Harness.StartAsync(target, dir.Path);
         using var phone = await Harness.PairedPhoneAsync(host);
-        var (_, recall) = await phone.PostAsync("/api/recall", new { requestId = Harness.NewId(), deviceId = target.DeviceId, sceneId = "s2" });
+        var (_, recall) = await phone.PostAsync("/api/recall", new { expectedStateVersion = target.Switcher.Snapshot().StateVersion, requestId = Harness.NewId(), deviceId = target.DeviceId, sceneId = "s2" });
         Assert.Equal("Done", recall.Status());
         Assert.Equal("s2", target.Switcher.Snapshot().Preview.Id);
         Assert.Equal("s1", target.Switcher.Snapshot().Program.Id);
@@ -187,9 +197,9 @@ public sealed class RemoteCommandTests
 
         // Unknown input / scene and malformed request ids are refused before reaching the switcher.
         var v = target.Switcher.Snapshot().StateVersion;
-        Assert.Equal(HttpStatusCode.BadRequest, (await phone.PostAsync("/api/select", new { requestId = Harness.NewId(), deviceId = target.DeviceId, input = "pc-x/none" })).Status);
-        Assert.Equal(HttpStatusCode.BadRequest, (await phone.PostAsync("/api/recall", new { requestId = Harness.NewId(), deviceId = target.DeviceId, sceneId = "nope" })).Status);
-        Assert.Equal(HttpStatusCode.BadRequest, (await phone.PostAsync("/api/select", new { requestId = "1", deviceId = target.DeviceId, input = TestTarget.A.ToString() })).Status);
+        Assert.Equal(HttpStatusCode.BadRequest, (await phone.PostAsync("/api/select", new { expectedStateVersion = target.Switcher.Snapshot().StateVersion, requestId = Harness.NewId(), deviceId = target.DeviceId, input = "pc-x/none" })).Status);
+        Assert.Equal(HttpStatusCode.BadRequest, (await phone.PostAsync("/api/recall", new { expectedStateVersion = target.Switcher.Snapshot().StateVersion, requestId = Harness.NewId(), deviceId = target.DeviceId, sceneId = "nope" })).Status);
+        Assert.Equal(HttpStatusCode.BadRequest, (await phone.PostAsync("/api/select", new { expectedStateVersion = target.Switcher.Snapshot().StateVersion, requestId = "1", deviceId = target.DeviceId, input = TestTarget.A.ToString() })).Status);
         Assert.Equal(v, target.Switcher.Snapshot().StateVersion);
     }
 
@@ -232,8 +242,8 @@ public sealed class RemoteCommandTests
         {
             foreach (var (path, body) in new (string, object)[]
             {
-                ("/api/select", new { requestId = Harness.NewId(), deviceId = dev, input = TestTarget.B.ToString() }),
-                ("/api/recall", new { requestId = Harness.NewId(), deviceId = dev, sceneId = "s2" }),
+                ("/api/select", new { expectedStateVersion = before.StateVersion, requestId = Harness.NewId(), deviceId = dev, input = TestTarget.B.ToString() }),
+                ("/api/recall", new { expectedStateVersion = before.StateVersion, requestId = Harness.NewId(), deviceId = dev, sceneId = "s2" }),
                 ("/api/take", new { requestId = Harness.NewId(), deviceId = dev, expectedStateVersion = before.StateVersion }),
                 ("/api/cut", new { requestId = Harness.NewId(), deviceId = dev, expectedStateVersion = before.StateVersion }),
                 ("/api/logout", new { deviceId = dev }),
@@ -268,7 +278,7 @@ public sealed class RemoteCommandTests
         var target = new TestTarget(dir.Path);
         await using var host = await Harness.StartAsync(target, dir.Path);
         using var phone = await Harness.PairedPhoneAsync(host);
-        await phone.PostAsync("/api/select", new { requestId = Harness.NewId(), deviceId = target.DeviceId, input = TestTarget.B.ToString() });
+        await phone.PostAsync("/api/select", new { expectedStateVersion = target.Switcher.Snapshot().StateVersion, requestId = Harness.NewId(), deviceId = target.DeviceId, input = TestTarget.B.ToString() });
         var before = target.Switcher.Snapshot();
 
         var gets = new[] { "/", "/index.html", "/app.js", "/app.css", "/api/state", "/api/pair", "/api/select", "/api/recall", "/api/take", "/api/cut", "/api/logout", "/api/nope" };
@@ -353,7 +363,7 @@ public sealed class RemoteCommandTests
                 {
                     var (_, st) = await phone.GetStateAsync();
                     var v = st.GetProperty("stateVersion").GetInt64();
-                    var r1 = await phone.PostAsync("/api/recall", new { requestId = Harness.NewId(), deviceId = target.DeviceId, sceneId = "s" + (1 + (i + w) % 3) });
+                    var r1 = await phone.PostAsync("/api/recall", new { expectedStateVersion = v, requestId = Harness.NewId(), deviceId = target.DeviceId, sceneId = "s" + (1 + (i + w) % 3) });
                     var r2 = await phone.PostAsync(i % 2 == 0 ? "/api/take" : "/api/cut", new { requestId = Harness.NewId(), deviceId = target.DeviceId, expectedStateVersion = v });
                     foreach (var r in new[] { r1, r2 })
                     {
@@ -551,7 +561,7 @@ public sealed class RemotePairingAndStorageTests
         (await phone.PairAsync("999999" == code.Code ? "111111" : "999999")).Dispose();
         (await phone.PairAsync(code.Code)).Dispose();
         await phone.GetStateAsync();
-        await phone.PostAsync("/api/select", new { requestId = Harness.NewId(), deviceId = target.DeviceId, input = TestTarget.B.ToString() });
+        await phone.PostAsync("/api/select", new { expectedStateVersion = target.Switcher.Snapshot().StateVersion, requestId = Harness.NewId(), deviceId = target.DeviceId, input = TestTarget.B.ToString() });
         var all = string.Join("\n", log.Lines);
         Assert.Contains("select", all, StringComparison.Ordinal);
         Assert.DoesNotContain(code.Code, all, StringComparison.Ordinal);

@@ -288,6 +288,7 @@ public sealed unsafe class CameraCapture : NativeCallbackObject
         return buf.Take(Math.Min(count, buf.Length)).Select(f => new CaptureFormat(f.Index, Lcm.FourCC(f.Subtype), f.Width, f.Height, f.FpsNum, f.FpsDen)).ToList();
     }
 
+    internal int Move(int axis, int step) => Lcm.lcm_capture_move(Native, axis, step);
     protected override void CloseNative(nint native) => Lcm.lcm_capture_close(native);
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]

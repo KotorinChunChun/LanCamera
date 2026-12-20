@@ -97,7 +97,11 @@ public sealed class LocalSource : IFrameFeed, IDisposable
     public string? DeviceId { get; }
     public LocalSourceStatus Status { get; internal set; } = LocalSourceStatus.Idle;
     public bool Present { get; internal set; } = true;
-    public CaptureStatistics? CaptureStats => (_backend as CameraCapture)?.Stats();
+    public CaptureStatistics? CaptureStats { get { lock (_gate) return (_backend as CameraCapture)?.Stats(); } }
+    internal int? Move(int axis, int step)
+    {
+        lock (_gate) return (_backend as CameraCapture)?.Move(axis, step);
+    }
     public long LastFrameTimestamp => _latest.LastFrameTimestamp;
     public long FrameCount => _latest.FrameCount;
 

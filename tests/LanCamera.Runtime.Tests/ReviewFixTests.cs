@@ -69,6 +69,30 @@ public class ReviewFixTests
     }
 
     [Fact]
+    public void Motion_requires_explicit_permission_and_one_device_step()
+    {
+        Assert.Empty(new NodeProfile().PtzPeers);
+        Assert.False(LanCameraNode.ValidMove(null));
+        Assert.False(LanCameraNode.ValidMove(new("cam-1", "focus", 1)));
+        Assert.False(LanCameraNode.ValidMove(new("cam-1", "pan", 7)));
+        Assert.False(LanCameraNode.ValidMove(new("bad/key", "tilt", 1)));
+        Assert.True(LanCameraNode.ValidMove(new("cam-1", "zoom", -1)));
+    }
+
+    [Fact]
+    public void Physical_motion_cannot_overlap_or_ping_pong_between_viewers()
+    {
+        var gate = new MotionGate();
+        var second = System.Diagnostics.Stopwatch.Frequency;
+        Assert.True(gate.Enter("A", 0));
+        Assert.False(gate.Enter("B", 2 * second));
+        gate.Release();
+        Assert.False(gate.Enter("A", second / 10));
+        Assert.False(gate.Enter("B", second));
+        Assert.True(gate.Enter("B", 2 * second));
+    }
+
+    [Fact]
     public void Default_mode_is_shared()
     {
         Assert.Equal(OperatingMode.Shared, new NodeProfile().Mode);

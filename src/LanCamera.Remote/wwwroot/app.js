@@ -27,7 +27,9 @@
     return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
   }
 
+  let latestLoad = 0;
   async function load() {
+    const generation = ++latestLoad;
     let r;
     try {
       r = await fetch("/api/state", { credentials: "same-origin", cache: "no-store" });
@@ -36,6 +38,7 @@
       scheduleReconnect();
       return false;
     }
+    if (generation !== latestLoad) return false;
     if (r.status === 401) {
       closeEvents();
       setConn(false);
@@ -44,7 +47,9 @@
       return false;
     }
     if (!r.ok) { setConn(true); scheduleReconnect(); return false; }
-    state = await r.json();
+    const incoming = await r.json();
+    if (generation !== latestLoad) return false;
+    state = incoming;
     setConn(false);
     render();
     show("ctl");
@@ -120,7 +125,7 @@
     if (busy || connLost || !state) return;
     setBusy(true);
     msg("送信中…", true);
-    const body = { requestId: newRequestId(), deviceId: state.deviceId, ...extra };
+    const body = { requestId: newRequestId(), deviceId: state.deviceId, expectedStateVersion: state.stateVersion, ...extra };
     let r = null;
     // A network failure is retried once with the same requestId: the switcher ignores duplicates.
     for (let attempt = 0; attempt < 2 && !r; attempt++) {

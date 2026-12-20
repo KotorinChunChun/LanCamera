@@ -46,6 +46,8 @@ public sealed record NodeProfile
     public int RemotePort { get; init; } = 47602;
     public bool DiscoveryEnabled { get; init; } = true;
     public bool RemoteControlEnabled { get; init; }
+    public List<string> PtzPeers { get; init; } = [];
+    public NodeRole? RoleOnRestart { get; init; }
     /// <summary>Test profile only: serve the phone page over plain HTTP on 127.0.0.1 (for the in-app browser check).</summary>
     public bool RemoteInsecureLoopbackHttp { get; init; }
     public bool PhysicalCamerasEnabled { get; init; } = true;

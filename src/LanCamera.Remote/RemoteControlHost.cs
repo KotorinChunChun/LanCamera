@@ -559,7 +559,12 @@ public sealed class RemoteControlHost : IAsyncDisposable
             return;
         }
 
-        var result = _target.Switcher.Execute(command);
+        if (body.ExpectedStateVersion is not { } expected)
+        {
+            await Reject(ctx, StatusCodes.Status400BadRequest, "Invalid", "画面の版が必要です").ConfigureAwait(false);
+            return;
+        }
+        var result = _target.Switcher.Execute(command with { ExpectedStateVersion = expected });
         _log?.LogInformation("remote: {Op} device={Device} result={Result}", op, Short(e.Id), result.Status);
         var names = _target.Inputs().ToDictionary(i => i.InputRef, i => i.Name, StringComparer.Ordinal);
         var dto = new ResultDto(

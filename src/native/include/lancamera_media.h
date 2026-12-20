@@ -203,6 +203,8 @@ LCM_API lcm_result LCM_CALL lcm_capture_open(const wchar_t* device_id, const lcm
 LCM_API lcm_result LCM_CALL lcm_capture_get_stats(struct lcm_capture* capture, lcm_capture_stats* out_stats);
 // Candidate formats the device offered in the current (or last) session; count may exceed capacity.
 LCM_API lcm_result LCM_CALL lcm_capture_get_formats(struct lcm_capture* capture, lcm_format* items, int32_t capacity, int32_t* count);
+// Move a running physical camera by one device step. Axis 0/1/2 = pan/tilt/zoom.
+LCM_API lcm_result LCM_CALL lcm_capture_move(struct lcm_capture* capture, int32_t axis, int32_t step);
 LCM_API void LCM_CALL lcm_capture_close(struct lcm_capture* capture);
 
 // ---------------------------------------------------------------------------

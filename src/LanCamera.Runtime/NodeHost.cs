@@ -111,6 +111,9 @@ public sealed class NodeHost : IAsyncDisposable
                     EnsureWanted(inputs);
                     return Switch(new SetPreviewCommand(reqId, CommandSource.Api, scene));
                 }
+            case "ptz":
+                if (!InputRef.TryParse(S("input"), out var target)) throw new FormatException("bad input ref");
+                return await _node.MoveCameraAsync(target, S("axis"), cmd["step"]!.GetValue<int>()).ConfigureAwait(false);
             case "adjust":
                 {
                     var sw = RequireSwitcher();

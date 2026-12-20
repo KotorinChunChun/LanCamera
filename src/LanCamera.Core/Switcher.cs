@@ -123,7 +123,7 @@ public sealed class Switcher
         {
             AdvanceLocked();
             if (!string.IsNullOrEmpty(command.RequestId) && _results.TryGetValue(command.RequestId, out var previous))
-                return previous with { Status = CommandStatus.Duplicate };
+                return previous.Ok ? previous with { Status = CommandStatus.Duplicate } : previous;
             if (command.ExpectedStateVersion is { } expected && expected != _stateVersion)
             {
                 result = new(CommandStatus.StaleVersion, _stateVersion, "画面が古いため操作を取り消しました", []);

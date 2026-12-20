@@ -187,6 +187,7 @@ internal static unsafe partial class Lcm
         delegate* unmanaged[Cdecl]<nint, nint, void> onFrame, delegate* unmanaged[Cdecl]<nint, int, int, void> onStatus, nint user, out nint capture);
     [LibraryImport(Dll)] public static partial int lcm_capture_get_stats(nint capture, out CaptureStats stats);
     [LibraryImport(Dll)] public static partial int lcm_capture_get_formats(nint capture, Format* items, int capacity, out int count);
+    [LibraryImport(Dll)] public static partial int lcm_capture_move(nint capture, int axis, int step);
     [LibraryImport(Dll)] public static partial void lcm_capture_close(nint capture);
 
     // --- test source / meter

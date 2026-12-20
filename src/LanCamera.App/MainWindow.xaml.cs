@@ -221,13 +221,13 @@ public partial class MainWindow : Window
                     new DockPanel { Children = { use, new TextBlock { Text = i.State, Foreground = (Brush)FindResource("SubText"), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) } } },
                 },
             };
-            var adjust = new MenuItem { Header = "明るさ・色調…" };
+            var adjust = new MenuItem { Header = "色調・切り出し・カメラ操作…" };
             var inputName = i.Name;
             adjust.Click += (_, _) =>
             {
                 if (_node.Switcher is not { } sw) return;
                 if (!_selection.Contains(input)) ToggleSelection(input); // correction is edited on the preview
-                new AdjustWindow(sw, input, inputName) { Owner = this }.Show();
+                new AdjustWindow(_node, sw, input, inputName) { Owner = this }.Show();
             };
             border.ContextMenu = new ContextMenu { Items = { adjust } };
             border.MouseLeftButtonUp += (_, e) =>

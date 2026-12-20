@@ -20,6 +20,7 @@
 #include <d3d11.h>
 #include <ks.h>
 #include <ksmedia.h>
+#include <ksproxy.h>
 #include <mferror.h>
 #include <mfreadwrite.h>
 #include <wrl/implements.h>
@@ -60,6 +61,11 @@ struct lcm_capture {
     bool own_removed = false;       // our device interface was removed
     HRESULT session_error = S_OK;   // set by callbacks when the session failed
     bool session_failed = false;
+    bool ptz_pending = false;
+    bool ptz_busy = false;
+    uint64_t ptz_id = 0;
+    int ptz_axis = 0, ptz_step = 0;
+    HRESULT ptz_result = E_PENDING;
     int64_t last_frame_100ns = 0;
     int64_t session_frames = 0;
     lcm_capture_stats stats{};
@@ -549,6 +555,43 @@ static HRESULT OpenSession(lcm_capture* c) {
     return c->reader->ReadSample(video, 0, nullptr, nullptr, nullptr, nullptr);
 }
 
+// All device calls run on the capture worker. Never reopen a camera for control.
+static HRESULT MoveCamera(IMFMediaSource* source, int axis, int direction) {
+    ComPtr<IKsControl> control;
+    HRESULT hr = source->QueryInterface(IID_PPV_ARGS(&control));
+    if (FAILED(hr)) return hr;
+    constexpr ULONG axes[] = {KSPROPERTY_CAMERACONTROL_PAN, KSPROPERTY_CAMERACONTROL_TILT, KSPROPERTY_CAMERACONTROL_ZOOM};
+    KSPROPERTY_CAMERACONTROL_S value{};
+    value.Property.Set = PROPSETID_VIDCAP_CAMERACONTROL;
+    value.Property.Id = axes[axis];
+    value.Property.Flags = KSPROPERTY_TYPE_BASICSUPPORT;
+    struct Range {
+        KSPROPERTY_DESCRIPTION desc;
+        KSPROPERTY_MEMBERSHEADER members;
+        KSPROPERTY_STEPPING_LONG step;
+    } range{};
+    ULONG bytes = 0;
+    hr = control->KsProperty(&value.Property, sizeof(value), &range, sizeof(range), &bytes);
+    if (FAILED(hr) || bytes < sizeof(range) || range.desc.MembersListCount == 0 ||
+        range.members.MembersFlags != KSPROPERTY_MEMBER_STEPPEDRANGES ||
+        range.members.MembersSize != sizeof(range.step) || range.members.MembersCount == 0 ||
+        !(range.desc.AccessFlags & KSPROPERTY_TYPE_SET)) return E_NOTIMPL;
+    const LONG lo = range.step.Bounds.SignedMinimum, hi = range.step.Bounds.SignedMaximum;
+    const int64_t step = range.step.SteppingDelta;
+    if (hi <= lo || step <= 0) return E_NOTIMPL;
+    value.Property.Flags = KSPROPERTY_TYPE_GET;
+    hr = control->KsProperty(&value.Property, sizeof(value), &value, sizeof(value), &bytes);
+    if (FAILED(hr) || bytes < sizeof(value) || value.Value < lo || value.Value > hi) return E_NOTIMPL;
+    const int64_t next = value.Value + direction * step;
+    if (next < lo || next > hi) return S_FALSE;
+    value.Property.Set = PROPSETID_VIDCAP_CAMERACONTROL;
+    value.Property.Id = axes[axis];
+    value.Property.Flags = KSPROPERTY_TYPE_SET;
+    value.Value = static_cast<LONG>(next);
+    value.Flags = KSPROPERTY_CAMERACONTROL_FLAGS_MANUAL;
+    return control->KsProperty(&value.Property, sizeof(value), &value, sizeof(value), &bytes);
+}
+
 // Waits while the session runs. Returns S_OK when stop was requested, else the failure.
 static HRESULT RunSession(lcm_capture* c) {
     const int64_t started = Now100ns();
@@ -557,6 +600,17 @@ static HRESULT RunSession(lcm_capture* c) {
     for (;;) {
         if (c->stop) return S_OK;
         if (c->session_failed) return c->session_error;
+        if (c->ptz_pending) {
+            const auto axis = c->ptz_axis, step = c->ptz_step;
+            const auto id = c->ptz_id;
+            c->ptz_pending = false;
+            lock.unlock();
+            const auto result = MoveCamera(c->source.Get(), axis, step);
+            lock.lock();
+            if (id == c->ptz_id) c->ptz_result = result == E_PENDING ? E_FAIL : result;
+            c->cv.notify_all();
+            continue;
+        }
         if (!running && c->session_frames > 0) {
             running = true;
             lock.unlock();
@@ -598,6 +652,11 @@ static void WorkerMain(lcm_capture* c) {
         if (SUCCEEDED(hr)) {
             hr = RunSession(c);
             std::lock_guard<std::mutex> lock(c->m);
+            if (c->ptz_pending) {
+                c->ptz_pending = false;
+                c->ptz_result = MF_E_SHUTDOWN;
+                c->cv.notify_all();
+            }
             // Back-off restarts from 250 ms only after a session that ran for >= 5 s, so two
             // apps preempting each other do not ping-pong every 250 ms.
             stable = c->session_frames > 0 && Now100ns() - session_start >= 50'000'000;
@@ -683,6 +742,22 @@ LCM_API lcm_result LCM_CALL lcm_capture_get_formats(struct lcm_capture* capture,
     const size_t n = (std::min)(capture->formats.size(), static_cast<size_t>(capacity > 0 ? capacity : 0));
     for (size_t i = 0; i < n; ++i) items[i] = capture->formats[i];
     return S_OK;
+}
+
+LCM_API lcm_result LCM_CALL lcm_capture_move(struct lcm_capture* c, int32_t axis, int32_t step) {
+    if (!c || axis < 0 || axis > 2 || (step != -1 && step != 1)) return E_INVALIDARG;
+    std::unique_lock<std::mutex> lock(c->m);
+    if (c->stop || c->session_failed || c->last_reported_state != LCM_CAPTURE_STATE_RUNNING) return MF_E_SHUTDOWN;
+    if (c->ptz_busy) return HRESULT_FROM_WIN32(ERROR_BUSY);
+    c->ptz_busy = c->ptz_pending = true;
+    ++c->ptz_id;
+    c->ptz_axis = axis;
+    c->ptz_step = step;
+    c->ptz_result = E_PENDING;
+    c->cv.notify_all();
+    const bool done = c->cv.wait_for(lock, std::chrono::seconds(2), [&] { return c->ptz_result != E_PENDING || c->stop; });
+    c->ptz_busy = c->ptz_pending = false;
+    return done ? c->ptz_result : HRESULT_FROM_WIN32(ERROR_TIMEOUT);
 }
 
 LCM_API void LCM_CALL lcm_capture_close(struct lcm_capture* capture) {

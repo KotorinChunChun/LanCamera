@@ -202,7 +202,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(change);
         lock (_gate)
         {
-            Profile = change(Profile);
+            Profile = change(Profile).Validate();
             Profile.Save(ProfilePath);
         }
         Changed?.Invoke();
@@ -213,7 +213,8 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         var removed = Trust.Remove(deviceId); // PeerRevoked closes the session
         lock (_gate)
         {
-            Profile = Profile with { ManualPeers = Profile.ManualPeers.Where(p => p.DeviceId != deviceId).ToList() };
+            Profile = Profile with { ManualPeers = Profile.ManualPeers.Where(p => p.DeviceId != deviceId).ToList(),
+                PtzPeers = Profile.PtzPeers.Where(id => id != deviceId).ToList() };
             Profile.Save(ProfilePath);
         }
         if (_links.TryRemove(deviceId, out var link)) link.Dispose();
@@ -344,7 +345,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
     {
         try
         {
-            var hello = new HelloBody(1, Profile.Name, Profile.Role.ToString(), s.LocalLink.ToString(), MediaEndPoint!.Port, AdvertisedInputs(), false, ControlEndPoint?.Port ?? 0);
+            var hello = new HelloBody(1, Profile.Name, Profile.Role.ToString(), s.LocalLink.ToString(), MediaEndPoint!.Port, AdvertisedInputs(), Profile.PtzPeers.Contains(s.Connection.RemoteDeviceId), ControlEndPoint?.Port ?? 0);
             await s.Connection.SendAsync(ControlMessage.Create(MessageTypes.Hello, hello), _cts.Token).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException or TransportProtocolException)
@@ -442,7 +443,8 @@ public sealed partial class LanCameraNode : IAsyncDisposable
                         break;
                     }
                 case MessageTypes.Ptz:
-                    await s.Connection.SendAsync(ControlMessage.Reply(m, MessageTypes.PtzResult, new PtzResultBody(false, "ptz-not-supported")), _cts.Token).ConfigureAwait(false);
+                    var motionResult = MoveLocal(s, m.GetBody<PtzBody>());
+                    await s.Connection.SendAsync(ControlMessage.Reply(m, MessageTypes.PtzResult, motionResult), _cts.Token).ConfigureAwait(false);
                     break;
                 default:
                     // Unknown types are ignored; state notifications are never executed as commands.
@@ -885,7 +887,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         if (changed) ReplanQuality();
     }
 
-    private void ReplanQuality()
+    public void ReplanQuality()
     {
         if (Switcher is null) return;
         var snap = Switcher.Snapshot();
