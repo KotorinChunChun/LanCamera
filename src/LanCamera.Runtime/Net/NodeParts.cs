@@ -475,11 +475,30 @@ internal sealed class RemoteInput : IDisposable
     public TransitTrend Transit { get; private set; } = new();
     public long Generation { get; private set; }
 
-    public void SetDesiredQuality(QualityProfile q)
+    private long _qualityVersion;
+
+    public void SetDesiredQuality(QualityProfile q, bool urgent)
     {
-        if (_desired == q) return;
+        if (_desired == q && !urgent) return;
+        if (!urgent) Interlocked.Exchange(ref _lastQualityAttempt, Stopwatch.GetTimestamp());
         _desired = q;
-        _ = ApplyQualityAsync();
+        var version = Interlocked.Increment(ref _qualityVersion);
+        if (urgent) _ = ApplyQualityAsync();
+        else _ = ApplySettledQualityAsync(version, _node.Stopping);
+    }
+
+    private async Task ApplySettledQualityAsync(long version, CancellationToken ct)
+    {
+        // Selecting, previewing and taking a source may happen in one short burst.
+        // Subscribe immediately but do not spin up intermediate encoders for this burst.
+        try
+        {
+            await Task.Delay(350, ct).ConfigureAwait(false);
+            if (Interlocked.Read(ref _qualityVersion) == version && !_closed && !ct.IsCancellationRequested)
+                await ApplyQualityAsync().ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (ObjectDisposedException) when (_closed || ct.IsCancellationRequested) { }
     }
 
     public async Task EnsureSubscribedAsync()
@@ -537,7 +556,7 @@ internal sealed class RemoteInput : IDisposable
             or ArgumentException or InvalidOperationException or System.Security.Cryptography.CryptographicException)
         {
             _state = "要求失敗";
-            RuntimeLog.Warn($"subscribe {Input} failed: {ex.Message}");
+            RuntimeLog.Warn($"subscribe {Input} failed: {RuntimeLog.Describe(ex)}");
         }
         finally
         {
@@ -563,7 +582,7 @@ internal sealed class RemoteInput : IDisposable
         }
         catch (Exception ex) when (ex is TimeoutException or IOException or ObjectDisposedException or TransportProtocolException or OperationCanceledException)
         {
-            RuntimeLog.Warn($"quality {Input} failed: {ex.Message}");
+            RuntimeLog.Warn($"quality {Input} failed: {RuntimeLog.Describe(ex)}");
         }
         finally
         {

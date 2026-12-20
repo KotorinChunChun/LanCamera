@@ -4,6 +4,7 @@
 #include <cstring>
 
 void CheckPeerSamples();
+int CompareTexture(bool writer);
 
 namespace lcmtest {
 std::vector<TestCase>& Registry() { static std::vector<TestCase> r; return r; }
@@ -24,6 +25,8 @@ int main(int argc, char** argv) {
         else if (!std::strcmp(argv[i], "--slow")) slow = true;
         else filter = argv[i];
     }
+    if (filter && !std::strcmp(filter, "--gpu-write")) return CompareTexture(true);
+    if (filter && !std::strcmp(filter, "--gpu-read")) return CompareTexture(false);
     if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)) || FAILED(MFStartup(MF_VERSION, MFSTARTUP_LITE))) {
         std::printf("COM/MF init failed\n");
         return 2;

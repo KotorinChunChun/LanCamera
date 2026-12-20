@@ -222,7 +222,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         if (_known.TryRemove(deviceId, out _))
         {
             try { AtomicFile.WriteAllText(KnownEndpointsPath, System.Text.Json.JsonSerializer.Serialize(_known.ToDictionary(k => k.Key, k => k.Value.ToString()))); }
-            catch (IOException ex) { RuntimeLog.Warn($"known endpoints not saved: {ex.Message}"); }
+            catch (IOException ex) { RuntimeLog.Warn($"known endpoints not saved: {RuntimeLog.Describe(ex)}"); }
         }
         Changed?.Invoke();
         return removed;
@@ -351,7 +351,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException or TransportProtocolException)
         {
-            RuntimeLog.Warn($"hello failed: {ex.Message}");
+            RuntimeLog.Warn($"hello failed: {RuntimeLog.Describe(ex)}");
         }
     }
 
@@ -908,10 +908,12 @@ public sealed partial class LanCameraNode : IAsyncDisposable
                 changed = true;
             }
         }
-        if (changed) ReplanQuality();
+        if (changed) ReplanQuality(urgent: true);
     }
 
-    public void ReplanQuality()
+    public void ReplanQuality() => ReplanQuality(urgent: false);
+
+    private void ReplanQuality(bool urgent)
     {
         if (Switcher is null) return;
         var snap = Switcher.Snapshot();
@@ -934,7 +936,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
                 if (plan.TryGetValue(input, out var g) && q.BitrateKbps < g.BitrateKbps) plan[input] = q;
         }
         foreach (var r in remote)
-            if (plan.TryGetValue(r.Input, out var q)) r.SetDesiredQuality(q);
+            if (plan.TryGetValue(r.Input, out var q)) r.SetDesiredQuality(q, urgent);
     }
 
     public IReadOnlyList<RemoteInputView> RemoteInputs()
@@ -1030,7 +1032,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         }
         catch (IOException ex)
         {
-            RuntimeLog.Warn($"known endpoints not saved: {ex.Message}");
+            RuntimeLog.Warn($"known endpoints not saved: {RuntimeLog.Describe(ex)}");
         }
     }
 
@@ -1080,7 +1082,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         catch (NativeMediaException ex)
         {
             VirtualCameraStatus = "error";
-            RuntimeLog.Warn($"virtual camera: {ex.Message}");
+            RuntimeLog.Warn($"virtual camera: {RuntimeLog.Describe(ex)}");
         }
     }
 

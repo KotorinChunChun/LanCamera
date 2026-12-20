@@ -504,6 +504,19 @@ public class PathEstimatorTests
     }
 
     [Fact]
+    public void Startup_hiccup_does_not_reconfigure_a_new_decoder()
+    {
+        var p = new RenderPressure();
+        Assert.False(p.Sample(S, 8, 0));
+        Assert.False(p.Sample(S, 0, 0));
+        Assert.False(p.Sample(S, 8, 0));
+        Assert.True(p.Sample(S, 8, 0));
+        Assert.Equal(QualityProfile.P720, p.Ceiling);
+        var plan = QualityPlanner.Plan([new(new InputRef("A", "1"), InputUse.Preview)], 6000, p.Ceiling);
+        Assert.Equal(QualityProfile.P720, plan.Values.Single());
+    }
+
+    [Fact]
     public void Render_pressure_steps_down_before_program_stalls_and_recovers_one_step_at_a_time()
     {
         var p = new RenderPressure();

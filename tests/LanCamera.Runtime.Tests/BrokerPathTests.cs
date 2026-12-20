@@ -130,6 +130,21 @@ public sealed class BrokerPathTests
                 b.NotifyResume();
                 await Eventually(() => b.RemoteInputs().Any(x => x.Input == second && x.KeyframeRequests > requests));
                 await Eventually(() => a.Publications().Where(p => p.Key == second.CameraKey).Sum(p => p.Subscribers) == 1);
+                // Simulate a single device disappearing during enumeration. Do not
+                // physically disconnect USB or disturb the second subscriber.
+                var missing = a.Sources.Find(second.CameraKey)!;
+                missing.Present = false;
+                a.Sources.SetAllowed(second.CameraKey, false);
+                await Eventually(() => !b.PeerAdvertises(second) && missing.Users == 0 &&
+                    b.RemoteInputs().Any(x => x.Input == second && !x.Receiving));
+                var cWhileMissing = Frames(c);
+                var bWhileMissing = b.RemoteInputs().Single(x => x.Input == input).Frames;
+                await Eventually(() => Frames(c) > cWhileMissing + 5 &&
+                    b.RemoteInputs().Single(x => x.Input == input).Frames > bWhileMissing + 5);
+                missing.Present = true;
+                a.Sources.SetAllowed(second.CameraKey, true);
+                await Eventually(() => b.RemoteInputs().Any(x => x.Input == second && x.Receiving && x.Delivered > 5));
+                await Eventually(() => a.Publications().Where(p => p.Key == second.CameraKey).Sum(p => p.Subscribers) == 1);
                 b.SetWanted([input]);
                 await Eventually(() => a.Publications().All(p => p.Key != second.CameraKey));
                 await Eventually(() => Frames(c) > before && Frames(b) > countB);
@@ -157,6 +172,12 @@ public sealed class BrokerPathTests
                 }
                 finally { if (!reader.HasExited) reader.Kill(); }
             }
+            var lastC = Frames(c);
+            await sessionB.Connection.DisposeAsync();
+            await Eventually(() => Frames(c) > lastC + 10 && b.Session(a.Identity.DeviceId) is { } replacement &&
+                !ReferenceEquals(sessionB, replacement) && b.RemoteInputs().Single().Delivered > 5);
+            Assert.Same(sessionC, c.Session(a.Identity.DeviceId));
+            await Eventually(() => a.Publications().Where(p => p.Key == input.CameraKey).Sum(p => p.Subscribers) == 2);
         }
         finally { root.Delete(true); }
     }

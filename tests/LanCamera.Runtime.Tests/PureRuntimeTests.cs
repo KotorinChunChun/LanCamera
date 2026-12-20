@@ -90,6 +90,21 @@ public class ProfileTests
 
 public class LogTests
 {
+    [Theory]
+    [InlineData("PIN=123456")]
+    [InlineData("Authorization: Bearer sample")]
+    [InlineData("Cookie: name=value; id=short")]
+    [InlineData("{\"token\":\"sample\"}")]
+    [InlineData("uri?code=1234")]
+    public void Short_secret_values_and_untrusted_exception_messages_are_never_written(string field)
+    {
+        var line = RuntimeLog.Redact("operation\r\n" + field);
+        Assert.Contains("[redacted]", line, StringComparison.Ordinal);
+        Assert.DoesNotContain('\r', line);
+        Assert.DoesNotContain('\n', line);
+        Assert.DoesNotContain(field, RuntimeLog.Describe(new IOException(field)), StringComparison.Ordinal);
+    }
+
     [Fact]
     public void Redacts_secret_like_strings()
     {

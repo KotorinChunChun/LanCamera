@@ -88,7 +88,7 @@ public sealed class EncoderPool : IDisposable
             }
             catch (NativeMediaException ex)
             {
-                RuntimeLog.Warn($"encoder warm-up {k.W}x{k.H} failed: {ex.Message}");
+                RuntimeLog.Warn($"encoder warm-up {k.W}x{k.H} failed: {RuntimeLog.Describe(ex)}");
             }
             finally
             {

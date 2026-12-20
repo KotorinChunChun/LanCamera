@@ -55,12 +55,27 @@ public static partial class RuntimeLog
 
     public static void Info(string message) => Write("INFO", message);
     public static void Warn(string message) => Write("WARN", message);
-    public static void Error(string message, Exception? ex = null) => Write("ERROR", ex is null ? message : $"{message}: {ex.GetType().Name}: {ex.Message}");
+    public static void Error(string message, Exception? ex = null) => Write("ERROR", ex is null ? message : $"{message}: {Describe(ex)}");
+
+    internal static string Describe(Exception ex) => $"{ex.GetType().Name} (0x{ex.HResult:X8})";
 
     [GeneratedRegex("[0-9a-fA-F]{40,}|[A-Za-z0-9+/]{40,}={0,2}")]
     private static partial Regex LongSecretLike();
 
-    public static string Redact(string s) => LongSecretLike().Replace(s, "[redacted]");
+    [GeneratedRegex("""\b(pin|code|secret|token|access_token|refresh_token|password|key)\b["']?\s*[:=]\s*(?:"(?:\\.|[^"\\])*"|'.*'|\S+)""",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
+    private static partial Regex SensitiveField();
+
+    [GeneratedRegex("""\b(authorization|cookie|set-cookie)\b\s*[:=].*""",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking)]
+    private static partial Regex SensitiveHeader();
+
+    public static string Redact(string s)
+    {
+        var line = s.Replace('\r', ' ').Replace('\n', ' ');
+        var headerSafe = SensitiveHeader().Replace(line, "$1=[redacted]");
+        return LongSecretLike().Replace(SensitiveField().Replace(headerSafe, "$1=[redacted]"), "[redacted]");
+    }
 
     private static void Write(string level, string message)
     {
@@ -71,11 +86,18 @@ public static partial class RuntimeLog
 
     private static void WriterLoop()
     {
+        var cleaned = DateTime.Today;
         foreach (var line in Queue.GetConsumingEnumerable())
         {
             try
             {
-                var path = Path.Combine(_directory!, $"{_name}-{DateTime.Now:yyyyMMdd}.log");
+                var now = DateTime.Now;
+                if (cleaned != now.Date)
+                {
+                    Cleanup(_directory!, now);
+                    cleaned = now.Date;
+                }
+                var path = Path.Combine(_directory!, $"{_name}-{now:yyyyMMdd}.log");
                 File.AppendAllText(path, line + Environment.NewLine, Encoding.UTF8);
             }
             catch (IOException) { }

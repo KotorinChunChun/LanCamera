@@ -9,6 +9,21 @@ namespace LanCamera.Remote.Tests;
 public sealed class RemoteAuthTests
 {
     [Fact]
+    public async Task Trusted_receiver_pin_is_scoped_to_one_local_https_server()
+    {
+        using var one = new TempDir();
+        using var two = new TempDir();
+        await using var a = await Harness.StartAsync(new TestTarget(one.Path), one.Path);
+        await using var b = await Harness.StartAsync(new TestTarget(two.Path), two.Path);
+        Assert.NotEqual(a.CertificateFingerprint, b.CertificateFingerprint);
+        using var wrong = new Phone(b, a.CertificateFingerprint);
+        await Assert.ThrowsAsync<HttpRequestException>(() => wrong.GetStateAsync());
+        using var right = new Phone(b);
+        Assert.Equal(Uri.UriSchemeHttps, right.Base.Scheme);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await right.GetStateAsync()).Status);
+    }
+
+    [Fact]
     public async Task Unregistered_browser_is_rejected_for_state_events_and_every_command()
     {
         using var dir = new TempDir();

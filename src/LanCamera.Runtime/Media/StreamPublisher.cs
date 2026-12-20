@@ -398,7 +398,7 @@ public sealed class RemoteInputFeed : IFrameFeed, IDisposable
                     {
                         // e.g. hardware decoder sessions exhausted or device lost: back off, keep the thread alive.
                         DecodeFailures++;
-                        RuntimeLog.Warn($"decoder create {Input} failed: {ex.Message}");
+                        RuntimeLog.Warn($"decoder create {Input} failed: {RuntimeLog.Describe(ex)}");
                         Thread.Sleep(500);
                         KeyframeNeeded?.Invoke();
                         continue;

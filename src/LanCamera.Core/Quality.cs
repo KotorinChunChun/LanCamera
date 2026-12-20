@@ -29,6 +29,7 @@ public sealed class RenderPressure
     private int _level;
     private TimeSpan _stable;
     private TimeSpan _hold;
+    private bool _missedLastWindow;
     public RenderPressure(int processorCount = int.MaxValue)
     {
         // Avoid starting several full-resolution encoder sessions simultaneously on a constrained host.
@@ -40,7 +41,11 @@ public sealed class RenderPressure
     {
         if (elapsed <= TimeSpan.Zero) return false;
         _hold -= elapsed;
-        if (overflows > 0 || missedTicks >= Math.Max(2, elapsed.TotalSeconds * 4))
+        // A single stall while a decoder starts is not sustained render pressure.
+        var behind = missedTicks >= Math.Max(2, elapsed.TotalSeconds * 4);
+        var sustained = behind && _missedLastWindow;
+        _missedLastWindow = behind;
+        if (overflows > 0 || sustained)
         {
             _stable = TimeSpan.Zero;
             if (_hold > TimeSpan.Zero || _level >= QualityProfile.Ladder.Count - 1) return false;
@@ -75,7 +80,7 @@ public static class QualityPlanner
         // Start from the ideal level per use.
         var level = new Dictionary<InputRef, int>();
         foreach (var (input, use) in order)
-            level[input] = use switch { InputUse.Program => 0, InputUse.Preview => Math.Min(1, ladder.Count - 1), _ => ladder.Count - 1 };
+            level[input] = use switch { InputUse.Program => 0, InputUse.Preview => ladder[0] == QualityProfile.P1080 ? 1 : 0, _ => ladder.Count - 1 };
         int Total() => level.Sum(kv => ladder[kv.Value].BitrateKbps);
         // Degrade lowest priority first until within budget.
         while (Total() > budgetKbps)

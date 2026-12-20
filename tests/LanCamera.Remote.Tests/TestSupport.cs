@@ -61,16 +61,19 @@ internal sealed class Phone : IDisposable
 {
     private readonly HttpClient _http;
 
-    public Phone(RemoteControlHost host)
+    public Phone(RemoteControlHost host, string? expectedFingerprint = null)
     {
         Base = host.Url!;
-        var pin = host.CertificateFingerprint;
+        var pin = expectedFingerprint ?? host.CertificateFingerprint;
         var handler = new HttpClientHandler
         {
             UseCookies = false,
             UseProxy = false,
-            ServerCertificateCustomValidationCallback = (_, cert, _, _) =>
-                cert is not null && string.Equals(cert.GetCertHashString(HashAlgorithmName.SHA256), pin, StringComparison.OrdinalIgnoreCase),
+            // Check the actual endpoint, independent of a deliberately malformed HTTP Host in the rebinding test.
+            ServerCertificateCustomValidationCallback = (request, cert, _, _) =>
+                cert is not null && request.RequestUri?.Authority == Base.Authority && cert.MatchesHostname(Base.Host)
+                && DateTime.Now >= cert.NotBefore && DateTime.Now <= cert.NotAfter
+                && string.Equals(cert.GetCertHashString(HashAlgorithmName.SHA256), pin, StringComparison.OrdinalIgnoreCase),
         };
         _http = new HttpClient(handler) { BaseAddress = Base, Timeout = TimeSpan.FromSeconds(20) };
         Origin = Base.GetLeftPart(UriPartial.Authority);

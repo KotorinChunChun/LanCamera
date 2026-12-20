@@ -81,7 +81,7 @@ public sealed partial class LanCameraNode
         }
         catch (SocketException ex)
         {
-            RuntimeLog.Warn($"discovery unavailable: {ex.Message}");
+            RuntimeLog.Warn($"discovery unavailable: {RuntimeLog.Describe(ex)}");
         }
     }
 
