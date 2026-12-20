@@ -26,7 +26,8 @@ public partial class App : Application
             System.Windows.Media.RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
         var args = e.Args;
         string? Opt(string n) => Array.IndexOf(args, n) is var i and >= 0 && i + 1 < args.Length ? args[i + 1] : null;
-        var data = Opt("--data") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LanCamera", "default");
+        var test = args.Contains("--test");
+        var data = Opt("--data") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LanCamera", test ? "test" : "default");
         data = Path.GetFullPath(data);
         // One app instance per profile directory (A/B/C test terminals each use their own --data).
         _single = new Mutex(true, "Local\\LanCamera.App." + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(data.ToLowerInvariant())))[..16], out var first);
@@ -44,8 +45,8 @@ public partial class App : Application
         };
         try
         {
-            var profile = NodeProfile.LoadOrCreate(Path.Combine(data, "profile.json"), () => new NodeProfile { Name = Environment.MachineName, Role = NodeRole.Both, RemoteControlEnabled = false });
-            if (args.Contains("--test")) profile = profile with { TestProfile = true };
+            var profile = NodeProfile.LoadForStart(Path.Combine(data, "profile.json"), test,
+                () => new NodeProfile { Name = Environment.MachineName, Role = NodeRole.Both, RemoteControlEnabled = false });
             _node = new LanCameraNode(data, profile);
             await _node.StartAsync();
             _host = new NodeHost(_node);

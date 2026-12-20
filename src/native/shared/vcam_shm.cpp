@@ -1,5 +1,6 @@
 // LanCamera virtual camera shared-memory channel. Copyright (c) 2026 KotorinChunChun. MIT License.
 #include "vcam_shm.h"
+#include "vcam_logon.h"
 #include <sddl.h>
 #include <cstring>
 #include <cwchar>
@@ -59,15 +60,19 @@ void Consumer::Close() {
 HRESULT Consumer::Create(const wchar_t* channel, bool local_only) {
     Close();
     wchar_t name[160];
-    for (int pass = local_only ? 1 : 0; pass < 2; ++pass) {
+    const bool scoped = Scoped(channel);
+    if (scoped && (local_only || !IsLogonSid(channel + ARRAYSIZE(kPrefix) - 1))) return E_ACCESSDENIED;
+    for (int pass = scoped ? 0 : 1; pass < (scoped ? 1 : 2); ++pass) {
         const bool global = pass == 0;
         if (!BuildObjectName(channel, global, L"Map", name, ARRAYSIZE(name))) return E_INVALIDARG;
         SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, FALSE};
         PSECURITY_DESCRIPTOR sd = nullptr;
         if (global) {
-            // SYSTEM, LocalService: all; Interactive users: read/write (no delete/owner change).
+            wchar_t acl[160]{};
+            if (swprintf_s(acl, L"D:P(A;;GA;;;SY)(A;;GA;;;LS)(A;;GRGW;;;%s)",
+                           channel + ARRAYSIZE(kPrefix) - 1) <= 0) return E_ACCESSDENIED;
             if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                    L"D:P(A;;GA;;;SY)(A;;GA;;;LS)(A;;GRGW;;;IU)", SDDL_REVISION_1, &sd, nullptr)) {
+                    acl, SDDL_REVISION_1, &sd, nullptr)) {
                 continue;
             }
             sa.lpSecurityDescriptor = sd;
@@ -173,7 +178,8 @@ HRESULT Producer::EnsureOpen() {
     if (last_attempt_ != 0 && now - last_attempt_ < 2'500'000) return S_FALSE;
     last_attempt_ = now;
     wchar_t name[160];
-    for (int pass = 0; pass < 2; ++pass) {
+    const bool scoped = Scoped(channel_);
+    for (int pass = scoped ? 0 : 1; pass < (scoped ? 1 : 2); ++pass) {
         if (!BuildObjectName(channel_, pass == 0, L"Map", name, ARRAYSIZE(name))) return E_INVALIDARG;
         HANDLE m = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, name);
         if (!m) continue;

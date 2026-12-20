@@ -62,7 +62,7 @@ MediaSource::~MediaSource() {
     if (mf_started_) MFShutdown();
 }
 
-HRESULT MediaSource::RuntimeClassInitialize() {
+HRESULT MediaSource::RuntimeClassInitialize(const std::wstring& channel) {
     // Ref-counted; the Frame Server has already started MF, tests may not have.
     HRESULT hr = MFStartup(MF_VERSION, MFSTARTUP_LITE);
     if (FAILED(hr)) return hr;
@@ -99,7 +99,7 @@ HRESULT MediaSource::RuntimeClassInitialize() {
     hr = MFCreatePresentationDescriptor(1, sds, &pd_);
     if (SUCCEEDED(hr)) hr = pd_->SelectStream(0);
     if (FAILED(hr)) return hr;
-    hr = wrl::MakeAndInitialize<MediaStream>(&stream_, this, sd_.Get(), CurrentChannel());
+    hr = wrl::MakeAndInitialize<MediaStream>(&stream_, this, sd_.Get(), channel);
     if (FAILED(hr)) return hr;
     Trace(L"media source created");
     return S_OK;

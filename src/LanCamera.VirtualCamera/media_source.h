@@ -132,7 +132,7 @@ class MediaSource final
 public:
     MediaSource() = default;
     ~MediaSource() override;
-    HRESULT RuntimeClassInitialize();
+    HRESULT RuntimeClassInitialize(const std::wstring& channel);
 
     // IMFMediaEventGenerator
     IFACEMETHODIMP GetEvent(DWORD flags, IMFMediaEvent** event) override;

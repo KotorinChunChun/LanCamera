@@ -93,6 +93,20 @@ public sealed record NodeProfile
 
     public void Save(string path) => AtomicFile.WriteAllText(path, JsonSerializer.Serialize(this, Json));
 
+    public static NodeProfile LoadForStart(string path, bool test, Func<NodeProfile> factory)
+    {
+        // Never rewrite an existing product profile as a test profile, even with explicit --data.
+        if (test && File.Exists(path))
+        {
+            var saved = JsonSerializer.Deserialize<NodeProfile>(File.ReadAllText(path), Json);
+            if (saved?.TestProfile != true)
+                throw new InvalidOperationException("試験には製品設定と別の保存フォルダーを指定してください。");
+        }
+        if (test && !File.Exists(path) && Directory.Exists(Path.Combine(Path.GetDirectoryName(path)!, "identity")))
+            throw new InvalidOperationException("既存の端末IDがあるため試験用の新規フォルダーを指定してください。");
+        return LoadOrCreate(path, () => factory() with { TestProfile = test });
+    }
+
     /// <summary>Enforces the loopback confinement of test profiles.</summary>
     public NodeProfile Validate()
     {
@@ -114,8 +128,9 @@ public sealed record NodeProfile
         }
         // A test profile never writes the product output (review R3): the product channel name is replaced by a
         // test channel so a test run can not feed Teams/Zoom through the registered virtual camera.
-        var output = IsProductChannel(OutputChannel) ? TestOutputChannel : OutputChannel;
-        return this with { DiscoveryEnabled = false, OutputChannel = output };
+        var output = IsProductChannel(OutputChannel) || OutputChannel?.Trim().StartsWith("LanCamera.Logon.", StringComparison.OrdinalIgnoreCase) == true
+            ? $"{TestOutputChannel}.{Guid.NewGuid():N}" : OutputChannel;
+        return this with { DiscoveryEnabled = false, OutputChannel = output, RegisterVirtualCamera = false, PhysicalCamerasEnabled = false };
     }
 
     public const string ProductOutputChannel = "LanCamera";

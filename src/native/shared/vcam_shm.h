@@ -7,12 +7,12 @@
 // Ownership / security:
 //  * The CONSUMER creates the section and the event. The Frame Server runs as
 //    LocalService, which holds SeCreateGlobalPrivilege, so it creates the objects
-//    in Global\ with a DACL granting: SYSTEM, LocalService full; Interactive users
-//    (IU) read/write. A normal user cannot create Global\ objects, so the app never
+//    in Global\ with a DACL granting SYSTEM and LocalService full access and the
+//    creating logon SID read/write. A normal user cannot create Global\ objects, so the app never
 //    creates the section itself (design: 一般ユーザーによるグローバル共有メモリの新規作成を前提にしない).
 //  * A consumer without the privilege (test inspector, in-process tests) creates
 //    the objects in Local\ (current session only).
-//  * The producer opens Global\ first, then Local\, and re-tries periodically.
+//  * Product output uses Global\ only. Test channels use Local\ only.
 //  * Every field read from shared memory is validated (sizes, stride, offsets)
 //    before use; a malformed header is treated as "no frame".
 //

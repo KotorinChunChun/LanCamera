@@ -2,6 +2,7 @@
 // Copyright (c) 2026 KotorinChunChun. MIT License.
 #include "activate.h"
 #include "lancamera_vcam_ids.h"
+#include "vcam_logon.h"
 #include <cstdarg>
 #include <cstdio>
 #include <cwchar>
@@ -54,7 +55,14 @@ IFACEMETHODIMP Activate::ActivateObject(REFIID riid, void** ppv) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!source_) {
         ComPtr<MediaSource> s;
-        const HRESULT hr = wrl::MakeAndInitialize<MediaSource>(&s);
+        auto channel = CurrentChannel();
+        if (channel == LCM_VCAM_CHANNEL) {
+            wchar_t logon[48]{};
+            if (FAILED(attrs_->GetString(lcvcam::kLogonAttribute, logon, ARRAYSIZE(logon), nullptr)) ||
+                !lcvcam::IsLogonSid(logon)) return E_ACCESSDENIED;
+            channel = std::wstring(lcvcam::kPrefix) + logon;
+        }
+        const HRESULT hr = wrl::MakeAndInitialize<MediaSource>(&s, channel);
         if (FAILED(hr)) {
             Trace(L"media source creation failed 0x%08X", static_cast<unsigned>(hr));
             return hr;

@@ -12,6 +12,7 @@
 // CoIncrementMTAUsage between calls.
 #include "common.h"
 #include "lancamera_vcam_ids.h"
+#include "vcam_logon.h"
 #include <mfapi.h>
 #include <mfvirtualcamera.h>
 #include <wrl/client.h>
@@ -133,6 +134,15 @@ LCM_API lcm_result LCM_CALL lcm_virtual_camera_create(const wchar_t* friendly_na
             error = (r == E_ACCESSDENIED || r == HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED))
                         ? L"仮想カメラの作成が拒否されました (全ユーザー向けは管理者権限が必要)"
                         : L"MFCreateVirtualCamera に失敗しました";
+            return r;
+        }
+        wchar_t logon[48]{};
+        r = lcvcam::GetLogon(logon);
+        if (SUCCEEDED(r)) r = cam->camera->SetString(lcvcam::kLogonAttribute, logon);
+        if (FAILED(r)) {
+            error = L"仮想出力のログオンセッションを識別できません";
+            cam->camera->Shutdown();
+            cam->camera.Reset();
             return r;
         }
         r = cam->camera->Start(nullptr); // synchronous

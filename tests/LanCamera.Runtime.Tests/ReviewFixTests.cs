@@ -34,10 +34,30 @@ public class ReviewFixTests
     [InlineData("LanCamera")]
     [InlineData("lancamera")]
     [InlineData(" LanCamera ")]
+    [InlineData("LanCamera.Logon.S-1-5-5-0-1")]
     public void Test_profile_never_writes_the_product_channel(string channel)
     {
         var p = new NodeProfile { TestProfile = true, OutputChannel = channel }.Validate();
-        Assert.Equal(NodeProfile.TestOutputChannel, p.OutputChannel);
+        Assert.StartsWith(NodeProfile.TestOutputChannel + ".", p.OutputChannel, StringComparison.Ordinal);
+        Assert.NotEqual(p.OutputChannel, new NodeProfile { TestProfile = true }.Validate().OutputChannel);
+        Assert.Equal(p.OutputChannel, p.Validate().OutputChannel);
+        Assert.False(p.PhysicalCamerasEnabled);
+        Assert.False(p.RegisterVirtualCamera);
+    }
+
+    [Fact]
+    public void Test_start_cannot_convert_existing_product_profile()
+    {
+        var dir = Directory.CreateTempSubdirectory();
+        try
+        {
+            var file = Path.Combine(dir.FullName, "profile.json");
+            new NodeProfile().Save(file);
+            var before = File.ReadAllText(file);
+            Assert.Throws<InvalidOperationException>(() => NodeProfile.LoadForStart(file, true, () => new NodeProfile()));
+            Assert.Equal(before, File.ReadAllText(file));
+        }
+        finally { dir.Delete(true); }
     }
 
     [Fact]

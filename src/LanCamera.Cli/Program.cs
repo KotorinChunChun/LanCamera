@@ -98,7 +98,7 @@ internal static class Program
         Directory.CreateDirectory(data);
         RuntimeLog.Configure(Path.Combine(data, "logs"), "node");
         var profilePath = Path.Combine(data, "profile.json");
-        var profile = NodeProfile.LoadOrCreate(profilePath, () => new NodeProfile());
+        var profile = NodeProfile.LoadForStart(profilePath, test, () => new NodeProfile());
         profile = profile with
         {
             Name = Opt(a, "--name") ?? profile.Name,
@@ -115,6 +115,7 @@ internal static class Program
             RemoteInsecureLoopbackHttp = Flag(a, "--remote-http"),
             Broker = Opt(a, "--broker") is { } url ? new BrokerSettings { Enabled = true, Url = url, PinnedCertificatePath = Opt(a, "--broker-cert") } : profile.Broker,
         };
+        profile = profile.Validate();
         profile.Save(profilePath);
         await using var node = new LanCameraNode(data, profile);
         await node.StartAsync().ConfigureAwait(false);

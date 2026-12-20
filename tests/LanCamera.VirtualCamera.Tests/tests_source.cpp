@@ -2,6 +2,7 @@
 #include "vcam_test_util.h"
 #include "lancamera_media.h"
 #include "lancamera_vcam_ids.h"
+#include "vcam_logon.h"
 #include <ks.h>
 #include <ksproxy.h>
 #include <ksmedia.h>
@@ -14,6 +15,20 @@ using namespace vt;
 using lcmvcam::kSampleNewFrame;
 using lcmvcam::kSamplePlaceholder;
 using lcmvcam::kSampleRepeat;
+
+LCM_TEST("vcam.logon_isolation") {
+    wchar_t sid[48]{};
+    LCM_CHECK_HR(lcvcam::GetLogon(sid));
+    LCM_CHECK(lcvcam::IsLogonSid(sid));
+    LCM_CHECK(!lcvcam::IsLogonSid(L"S-1-5-4"));
+    LCM_CHECK(!lcvcam::IsLogonSid(L"S-1-5-5-1-2)"));
+    const auto scoped = std::wstring(lcvcam::kPrefix) + sid;
+    lcm_vcam_writer* w = nullptr;
+    LCM_CHECK(lcm_vcam_writer_create(scoped.c_str(), &w) == E_ACCESSDENIED);
+    LCM_CHECK(w == nullptr);
+    lcvcam::Consumer isolated;
+    LCM_CHECK(isolated.Create(scoped.c_str(), true) == E_ACCESSDENIED);
+}
 
 namespace {
 

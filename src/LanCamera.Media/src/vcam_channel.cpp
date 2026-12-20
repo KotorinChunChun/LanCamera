@@ -1,6 +1,7 @@
 // Virtual camera channel: producer (writer) and test inspector (reader). Copyright (c) 2026 KotorinChunChun. MIT License.
 #include "common.h"
 #include "vcam_shm.h"
+#include "vcam_logon.h"
 #include <memory>
 #include <mutex>
 #include <new>
@@ -26,6 +27,15 @@ LCM_API lcm_result LCM_CALL lcm_vcam_writer_create(const wchar_t* channel, lcm_v
     *out_writer = nullptr;
     wchar_t probe[160];
     if (!lcvcam::BuildObjectName(channel, false, L"Map", probe, ARRAYSIZE(probe))) return Fail(E_INVALIDARG, L"invalid channel name");
+    if (lcvcam::Scoped(channel)) return E_ACCESSDENIED;
+    wchar_t scoped[80]{};
+    if (_wcsicmp(channel, LCM_VCAM_CHANNEL) == 0) {
+        wchar_t logon[48]{};
+        const HRESULT hr = lcvcam::GetLogon(logon);
+        if (FAILED(hr)) return hr;
+        if (swprintf_s(scoped, L"%s%s", lcvcam::kPrefix, logon) <= 0) return E_INVALIDARG;
+        channel = scoped;
+    }
     auto* w = new (std::nothrow) lcm_vcam_writer();
     if (!w) return E_OUTOFMEMORY;
     w->producer.SetChannel(channel);
