@@ -23,6 +23,40 @@ public sealed record QualityProfile(string Name, int Width, int Height, int Fps,
 
 public sealed record QualityRequest(InputRef Input, InputUse Use);
 
+/// <summary>Keep the output clock running when the local decoder or compositor falls behind.</summary>
+public sealed class RenderPressure
+{
+    private int _level;
+    private TimeSpan _stable;
+    private TimeSpan _hold;
+    public RenderPressure(int processorCount = int.MaxValue)
+    {
+        // Avoid starting several full-resolution encoder sessions simultaneously on a constrained host.
+        _level = processorCount <= 2 ? 3 : 0;
+    }
+    public QualityProfile Ceiling => QualityProfile.Ladder[Volatile.Read(ref _level)];
+
+    public bool Sample(TimeSpan elapsed, long missedTicks, long overflows)
+    {
+        if (elapsed <= TimeSpan.Zero) return false;
+        _hold -= elapsed;
+        if (overflows > 0 || missedTicks >= Math.Max(2, elapsed.TotalSeconds * 4))
+        {
+            _stable = TimeSpan.Zero;
+            if (_hold > TimeSpan.Zero || _level >= QualityProfile.Ladder.Count - 1) return false;
+            _hold = TimeSpan.FromSeconds(3);
+            Volatile.Write(ref _level, _level + 1);
+            return true;
+        }
+        if (_level == 0) return false;
+        _stable = missedTicks > 0 ? TimeSpan.Zero : _stable + elapsed;
+        if (_stable < TimeSpan.FromSeconds(12)) return false;
+        _stable = TimeSpan.Zero;
+        Volatile.Write(ref _level, _level - 1);
+        return true;
+    }
+}
+
 /// <summary>
 /// Allocates the receive bandwidth budget: program first, then preview (next scene), then thumbnails
 /// (design 4). Never drops a program input below the ladder floor; lowers lower priorities first.

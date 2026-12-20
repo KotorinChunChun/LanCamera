@@ -108,8 +108,7 @@ public sealed class NodeHost : IAsyncDisposable
                     var fade = cmd["fadeMs"]?.GetValue<int>() ?? 0;
                     var scene = new Scene(cmd["sceneId"]?.GetValue<string>() ?? "preview", cmd["name"]?.GetValue<string>() ?? layout.ToString(), layout,
                         Layouts.Build(layout, inputs), fade > 0 ? new Transition(TransitionKind.Fade, fade) : Transition.Cut);
-                    EnsureWanted(inputs);
-                    return Switch(new SetPreviewCommand(reqId, CommandSource.Api, scene));
+                    return Switch(new SetPreviewCommand(reqId, CommandSource.Api, scene), inputs);
                 }
             case "ptz":
                 if (!InputRef.TryParse(S("input"), out var target)) throw new FormatException("bad input ref");
@@ -125,14 +124,13 @@ public sealed class NodeHost : IAsyncDisposable
             case "recall":
                 {
                     var id = S("sceneId");
-                    if (_node.Scenes.Scenes.FirstOrDefault(x => x.Id == id) is { } sc) EnsureWanted(sc.Layers.Select(l => l.Input));
-                    return Switch(new RecallSceneCommand(reqId, CommandSource.Api, id));
+                    var sc = _node.Scenes.Scenes.FirstOrDefault(x => x.Id == id);
+                    return Switch(new RecallSceneCommand(reqId, CommandSource.Api, id), sc?.Inputs);
                 }
             case "select":
                 {
                     var sel = InputRef.TryParse(S("input"), out var r) ? r : throw new FormatException("bad input ref");
-                    EnsureWanted([sel]);
-                    return Switch(new SelectCameraCommand(reqId, CommandSource.Api, sel));
+                    return Switch(new SelectCameraCommand(reqId, CommandSource.Api, sel), [sel]);
                 }
             case "save":
                 return Switch(new SavePreviewCommand(reqId, CommandSource.Api, cmd["sceneId"]?.GetValue<string>(), cmd["name"]?.GetValue<string>()));
@@ -185,9 +183,12 @@ public sealed class NodeHost : IAsyncDisposable
 
     private Switcher RequireSwitcher() => _node.Switcher ?? throw new InvalidOperationException("this node has no switcher (sender role)");
 
-    private object Switch(SwitcherCommand c)
+    private object Switch(SwitcherCommand c, IEnumerable<InputRef>? selected = null)
     {
         var r = RequireSwitcher().Execute(c);
+        // Activate the preview before persisting explicit selection. Otherwise an input is
+        // briefly planned as a thumbnail and a second encoder is created during startup.
+        if (r.Status == CommandStatus.Done && selected != null) EnsureWanted(selected);
         return new { status = r.Status.ToString(), r.StateVersion, r.Message, missing = r.MissingInputs.Select(m => m.ToString()) };
     }
 

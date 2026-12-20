@@ -66,6 +66,12 @@ public sealed class CompositionEngine : IDisposable
     private bool _outputBusy;
     private string _adapter = "";
     private bool _gpuHw;
+    private long _pressureUntil;
+    private long _lastSkipped;
+    private VideoFrame? _cached;
+    private List<SlotLayer>? _cachedLayers;
+    private long _uploads, _cachedUploads;
+    private int _monitorTick;
 
     public CompositionEngine(Switcher switcher, CompositionOptions? options = null)
     {
@@ -73,7 +79,8 @@ public sealed class CompositionEngine : IDisposable
         _options = options ?? new CompositionOptions();
         _outW = _options.DefaultWidth;
         _outH = _options.DefaultHeight;
-        _thread = new Thread(Run) { IsBackground = true, Name = "LanCamera compositor", Priority = ThreadPriority.Highest };
+        _thread = new Thread(Run) { IsBackground = true, Name = "LanCamera compositor",
+            Priority = Environment.ProcessorCount <= 2 ? ThreadPriority.Normal : ThreadPriority.AboveNormal };
     }
 
     public event Action<MonitorImage>? PreviewMonitor;
@@ -82,6 +89,7 @@ public sealed class CompositionEngine : IDisposable
     public event Action<VideoFrame>? ProgramFrame;
 
     public string? LastError { get; private set; }
+    public long MissedTicks => Interlocked.Read(ref _pacerSkipped);
 
     public void Start() => _thread.Start();
 
@@ -157,29 +165,84 @@ public sealed class CompositionEngine : IDisposable
         var programBuf = new byte[_options.MonitorWidth * _options.MonitorHeight * 4];
         using var pacer = new PrecisePacer(_options.Fps);
         var ct = _cts.Token;
+        var failures = 0;
         while (pacer.Wait(ct))
         {
             try
             {
+                if (pacer.Skipped != _lastSkipped)
+                {
+                    _lastSkipped = pacer.Skipped;
+                    _pressureUntil = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 2;
+                }
                 RenderTick(tick++ % monitorEvery == 0, previewBuf, programBuf);
+                failures = 0;
+                LastError = null;
             }
             catch (NativeMediaException ex)
             {
+                ClearCache();
                 LastError = ex.Message;
                 RuntimeLog.Error("render", ex);
-                Thread.Sleep(100);
+                if (++failures >= 2)
+                {
+                    try
+                    {
+                        var replacement = new GpuCompositor(_options.ForceWarp || failures >= 4);
+                        _compositor.Dispose();
+                        _compositor = replacement;
+                        _adapter = replacement.Adapter;
+                        _gpuHw = replacement.IsHardware;
+                        Array.Clear(_uploaded);
+                        RuntimeLog.Info($"compositor recovered hw={_gpuHw}");
+                    }
+                    catch (NativeMediaException retry) { LastError = retry.Message; }
+                }
+                ct.WaitHandle.WaitOne(Math.Min(failures, 5) * 100);
             }
             Interlocked.Exchange(ref _pacerSkipped, pacer.Skipped);
         }
+        ClearCache();
         _writer?.Dispose();
         _compositor.Dispose();
+    }
+
+    private void ClearCache()
+    {
+        _cached?.Dispose();
+        _cached = null;
+        _cachedLayers = null;
+    }
+
+    // Avoid a second GPU readback for an unchanged image. Publication still gets a
+    // new channel sequence, while the original capture time remains measurable.
+    private VideoFrame RenderProgram(GpuCompositor comp, List<SlotLayer> layers, List<SlotLayer>? target, float mix)
+    {
+        var cache = target is null && (Environment.ProcessorCount <= 2 || Stopwatch.GetTimestamp() < _pressureUntil);
+        if (cache && _cached is not null && _cachedUploads == _uploads &&
+            _cached.Width == _outW && _cached.Height == _outH && layers.SequenceEqual(_cachedLayers!))
+            return _cached.AddRef();
+        ClearCache();
+        var frame = comp.RenderNv12(layers, target, mix, _outW, _outH);
+        if (cache)
+        {
+            _cached = frame.AddRef();
+            _cachedLayers = layers;
+            _cachedUploads = _uploads;
+        }
+        return frame;
     }
 
     private void RenderTick(bool monitors, byte[] previewBuf, byte[] programBuf)
     {
         var comp = _compositor!;
+        var start = Stopwatch.GetTimestamp();
         var snap = _switcher.Tick();
-        UploadInputs(comp);
+        if (monitors && start < _pressureUntil) monitors = ++_monitorTick % 3 == 0;
+        var active = snap.Program.Inputs.ToHashSet();
+        if (snap.TransitionTarget is { } target) active.UnionWith(target.Inputs);
+        if (monitors && PreviewMonitor is not null) active.UnionWith(snap.Preview.Inputs);
+        UploadInputs(comp, active);
         Dictionary<InputRef, int> slots;
         lock (_gate) slots = _feeds.ToDictionary(kv => kv.Key, kv => kv.Value.Slot);
 
@@ -187,8 +250,8 @@ public sealed class CompositionEngine : IDisposable
         var b = snap.TransitionTarget is null ? null : ToLayers(snap.TransitionTarget, slots);
         if (_writer is not null)
         {
-            var (w, h, active, open) = _writer.Request();
-            _consumerActive = open && active;
+            var (w, h, consumer, open) = _writer.Request();
+            _consumerActive = open && consumer;
             var busy = _writer.OwnerBusy;
             if (busy != _outputBusy)
             {
@@ -203,7 +266,7 @@ public sealed class CompositionEngine : IDisposable
             }
         }
         var sw = Stopwatch.StartNew();
-        using (var frame = comp.RenderNv12(a, b, snap.TransitionMix, _outW, _outH))
+        using (var frame = RenderProgram(comp, a, b, snap.TransitionMix))
         {
             _render.Add(sw.Elapsed.TotalMilliseconds);
             Interlocked.Increment(ref _programFrames);
@@ -222,6 +285,11 @@ public sealed class CompositionEngine : IDisposable
             if (_writer is not null && _writer.Write(frame)) Interlocked.Increment(ref _written);
             ProgramFrame?.Invoke(frame);
         }
+        if (Stopwatch.GetElapsedTime(start).TotalSeconds * _options.Fps >= 0.8)
+        {
+            _pressureUntil = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 2;
+            return;
+        }
         if (!monitors) return;
         var mw = _options.MonitorWidth;
         var mh = _options.MonitorHeight;
@@ -237,14 +305,16 @@ public sealed class CompositionEngine : IDisposable
         }
     }
 
-    private void UploadInputs(GpuCompositor comp)
+    private void UploadInputs(GpuCompositor comp, HashSet<InputRef> active)
     {
-        (int Slot, IFrameFeed Feed)[] feeds;
-        lock (_gate) feeds = [.. _feeds.Values];
+        KeyValuePair<InputRef, (int Slot, IFrameFeed Feed)>[] feeds;
+        lock (_gate) feeds = [.. _feeds];
         var live = new bool[GpuCompositor.MaxSlots];
-        foreach (var (slot, feed) in feeds)
+        foreach (var (input, entry) in feeds)
         {
+            var (slot, feed) = entry;
             live[slot] = true;
+            if (!active.Contains(input)) continue;
             var last = feed.LastFrameTimestamp;
             var stale = last == 0 || Stopwatch.GetElapsedTime(last) > _options.StaleAfter;
             if (stale)
@@ -252,6 +322,7 @@ public sealed class CompositionEngine : IDisposable
                 if (_uploaded[slot].Present || _uploaded[slot] == default)
                 {
                     comp.SetInput(slot, null);
+                    _uploads++;
                     _uploaded[slot] = (-1, -1, false);
                 }
                 continue;
@@ -262,6 +333,7 @@ public sealed class CompositionEngine : IDisposable
             var cap = f.Capture100ns;
             if (_uploaded[slot].Present && _uploaded[slot].Seq == seq && _uploaded[slot].Capture == cap) continue;
             comp.SetInput(slot, f);
+            _uploads++;
             _uploaded[slot] = (seq, cap, true);
         }
         for (var s = 0; s < GpuCompositor.MaxSlots; s++)
@@ -269,6 +341,7 @@ public sealed class CompositionEngine : IDisposable
             if (!live[s] && _uploaded[s] != default)
             {
                 comp.SetInput(s, null);
+                _uploads++;
                 _uploaded[s] = default;
             }
         }

@@ -175,7 +175,32 @@ def video():
     return frames
 
 
-def trial(transport, frames):
+def annex_b(group):
+    # RFC 6184 single NALs and FU-A produced by video(). Only byte-matched
+    # packets from complete frames may enter the decoder.
+    data = bytearray()
+    for packet in group:
+        unit = packet[12:]
+        if unit[0] & 31 != 28:
+            data.extend(b"\0\0\0\1" + unit)
+        else:
+            if unit[1] & 128:
+                data.extend(b"\0\0\0\1")
+                data.append((unit[0] & 224) | (unit[1] & 31))
+            data.extend(unit[2:])
+    return data
+
+
+def decode(groups):
+    if not groups:
+        return []
+    data = b"".join(annex_b(f) for f in groups)
+    out = subprocess.check_output(["ffmpeg", "-v", "error", "-xerror", "-threads", "2",
+                                   "-f", "h264", "-i", "pipe:0", "-f", "framemd5", "pipe:1"], input=data)
+    return [line.rsplit(b",", 1)[1].strip() for line in out.splitlines() if line and not line.startswith(b"#")]
+
+
+def trial(transport, frames, reference):
     received = {}
     duplicates = 0
 
@@ -192,7 +217,7 @@ def trial(transport, frames):
         pipe.open()
         opened = now()
         records = []
-        for condition in ("clean", "delay40", "loss2pct", "cap1600kbps"):
+        for condition in ("clean", "delay40", "loss2pct", "loss2pctRetry", "cap1600kbps"):
             rng = random.Random(42)
             # Distinct RTP sequence and timestamps per condition on a single live connection.
             offset = len(records) * 9000
@@ -201,12 +226,18 @@ def trial(transport, frames):
             assert sum(map(len, current)) < 9000
             cpu = time.process_time()
             start = ready = now()
-            sent, skipped = 0, 0
+            sent, skipped, repairs = 0, 0, 0
+            schedule = []
             for i, group in enumerate(current):
                 due = start + i/30
                 for raw in group:
-                    if condition == "loss2pct" and rng.random() < .02:
+                    if condition.startswith("loss2pct") and rng.random() < .02:
                         skipped += 1
+                        # Deterministic single repair after one modelled RTT. These packets
+                        # were dropped BEFORE delivery. No claim of built-in RTCP support.
+                        if condition == "loss2pctRetry":
+                            schedule.append((due + .03, raw))
+                            repairs += 1
                         continue
                     if condition == "cap1600kbps":
                         ready = max(ready, due) + len(raw)/200000
@@ -216,19 +247,38 @@ def trial(transport, frames):
                             continue
                     else:
                         ready = due + (.04 if condition == "delay40" else 0)
-                    wait = ready - now()
-                    if wait > 0:
-                        time.sleep(wait)
-                    pipe.send(raw)
-                    sent += 1
+                    schedule.append((ready, raw))
+            for when, raw in sorted(schedule, key=lambda x: x[0]):
+                wait = when - now()
+                if wait > 0:
+                    time.sleep(wait)
+                pipe.send(raw)
+                sent += 1
             time.sleep(.2)
+            cpu_ms = round((time.process_time()-cpu)*1000, 1)
             times = []
             late = []
+            chain = False
+            playable = []
+            held = longest = 0
             for i, group in enumerate(current):
                 if all(p in received for p in group):
                     end = max(received[p] for p in group)
                     times.append(end)
                     late.append(1000*(end-start-i/30))
+                    if any((p[12] & 31 == 5) or (p[12] & 31 == 28 and p[13] & 31 == 5) for p in group):
+                        chain = True
+                else:
+                    chain = False
+                if chain:
+                    playable.append(i)
+                    held = 0
+                else:
+                    held += 1
+                    longest = max(longest, held)
+            decoded = decode([current[i] for i in playable])
+            if decoded != [reference[i] for i in playable]:
+                raise RuntimeError("decoded picture mismatch")
             if not times or (condition == "clean" and len(times) != len(frames)):
                 raise RuntimeError(f"{transport.__name__} {condition}: {len(times)} complete frames, {len(received)} packets")
             times.sort()
@@ -236,7 +286,9 @@ def trial(transport, frames):
             records.append(dict(mode=condition, complete=len(times), total=len(frames), sent=sent, skipped=skipped,
                                 firstMs=round((times[0]-start)*1000, 2), p95Ms=round(late[int(.95*len(late))],2),
                                 maxGapMs=round(max(b-a for a,b in zip([start]+times,times+[max(times[-1],start+3)]))*1000,2),
-                                cpuMs=round((time.process_time()-cpu)*1000,1)))
+                                cpuMs=cpu_ms, simulatedRetries=repairs, referenceMatched=len(decoded),
+                                longestMissingRunMs=round(longest * 1000/30, 1),
+                                firstPlayableMs=round((max(received[p] for p in current[playable[0]]) - start)*1000, 2) if playable else None))
         return dict(transport=transport.__name__, setupMs=round((opened-t0)*1000,2), duplicates=duplicates, runs=records)
     finally:
         pipe.close()
@@ -245,7 +297,10 @@ def trial(transport, frames):
 if __name__ == "__main__":
     try:
         samples = video()
+        reference = decode(samples)
+        if len(reference) != len(samples):
+            raise RuntimeError("reference stream did not decode completely")
         for protocol in (WebRTC, Srtp):
-            print(json.dumps(trial(protocol, samples)), flush=True)
+            print(json.dumps(trial(protocol, samples, reference)), flush=True)
     finally:
         dll.rtcCleanup()

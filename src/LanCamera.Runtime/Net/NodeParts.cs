@@ -464,6 +464,7 @@ internal sealed class RemoteInput : IDisposable
     {
         _node = node;
         Input = input;
+        _desired = node.ReceiveCeiling;
         _origin = 0xD000_0000_0000_0000UL | (ulong)(uint)input.GetHashCode();
         Feed = new RemoteInputFeed(input, _origin);
         Feed.KeyframeNeeded += () => Volatile.Read(ref _receiver)?.RequestKeyframe();
@@ -471,6 +472,7 @@ internal sealed class RemoteInput : IDisposable
 
     public InputRef Input { get; }
     public RemoteInputFeed Feed { get; }
+    public TransitTrend Transit { get; private set; } = new();
     public long Generation { get; private set; }
 
     public void SetDesiredQuality(QualityProfile q)
@@ -517,7 +519,13 @@ internal sealed class RemoteInput : IDisposable
             var key = new MediaKey(body.Ssrc, body.Key, body.Salt, (int)(body.Generation & 0x7FFFFFFF));
             var senderEp = new IPEndPoint(session.Connection.RemoteEndPoint.Address, body.SenderMediaPort);
             var receiver = new MediaReceiver(_node.MediaSocket, senderEp, key, new MediaReceiverOptions());
-            receiver.FrameReceived += f => Feed.Push(f.Data, f.Capture100ns, f.Sequence, f.Keyframe);
+            var trend = new TransitTrend();
+            Transit = trend;
+            receiver.FrameReceived += f =>
+            {
+                trend.Record(f.Capture100ns, MediaLibrary.Now100ns());
+                Feed.Push(f.Data, f.Capture100ns, f.Sequence, f.Keyframe);
+            };
             Generation = body.Generation;
             _active = quality;
             _subscribedAt = Stopwatch.GetTimestamp();

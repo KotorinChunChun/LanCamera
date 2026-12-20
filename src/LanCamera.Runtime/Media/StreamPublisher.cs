@@ -48,7 +48,8 @@ public sealed class StreamPublisher : IDisposable
         _policyCheck = policyCheck;
         _source.FrameArrived += OnFrame;
         _lease = source.Acquire();
-        _thread = new Thread(Run) { IsBackground = true, Name = $"encode {source.Key} {quality.Name}", Priority = ThreadPriority.AboveNormal };
+        _thread = new Thread(Run) { IsBackground = true, Name = $"encode {source.Key} {quality.Name}",
+            Priority = Environment.ProcessorCount <= 2 ? ThreadPriority.Normal : ThreadPriority.AboveNormal };
         _thread.Start();
     }
 
@@ -318,7 +319,8 @@ public sealed class RemoteInputFeed : IFrameFeed, IDisposable
     {
         Input = input;
         _origin = origin;
-        _thread = new Thread(DecodeLoop) { IsBackground = true, Name = "decode " + input.CameraKey, Priority = ThreadPriority.AboveNormal };
+        _thread = new Thread(DecodeLoop) { IsBackground = true, Name = "decode " + input.CameraKey,
+            Priority = Environment.ProcessorCount <= 2 ? ThreadPriority.Normal : ThreadPriority.AboveNormal };
         _thread.Start();
     }
 
@@ -340,27 +342,29 @@ public sealed class RemoteInputFeed : IFrameFeed, IDisposable
     /// <summary>Called on the socket thread: copies and enqueues only.</summary>
     public void Push(ReadOnlySpan<byte> accessUnit, long capture100ns, long sequence, bool keyframe = false)
     {
-        var overflow = false;
+        var requestKeyframe = false;
         lock (_gate)
         {
             if (_disposed) return;
             if (_waitKeyframe && !keyframe) return;
-            if (keyframe) _waitKeyframe = false;
-            if (_queue.Count >= MaxQueued)
+            // A complete IDR supersedes every queued dependency. Never flush a P-frame chain
+            // without notifying the receiver outside the lock.
+            if (keyframe)
+            {
+                _queue.Clear();
+                _waitKeyframe = false;
+            }
+            else if (_queue.Count >= MaxQueued)
             {
                 _queue.Clear();
                 QueueOverflows++;
-                overflow = true;
-                if (!keyframe)
-                {
-                    _waitKeyframe = true;
-                    return;
-                }
+                _waitKeyframe = true;
+                requestKeyframe = true;
             }
-            _queue.Enqueue((accessUnit.ToArray(), capture100ns, sequence, _epoch));
+            if (!requestKeyframe) _queue.Enqueue((accessUnit.ToArray(), capture100ns, sequence, _epoch));
         }
-        _signal.Release();
-        if (overflow) KeyframeNeeded?.Invoke();
+        if (requestKeyframe) KeyframeNeeded?.Invoke();
+        else _signal.Release();
     }
 
     private void DecodeLoop()

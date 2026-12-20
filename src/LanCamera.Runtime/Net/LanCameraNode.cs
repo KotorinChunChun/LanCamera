@@ -155,7 +155,8 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         ApplyWanted();
         // Sending nodes keep a warm encoder for the two top ladder levels (first frame and quality switch
         // do not wait ~1 s for the hardware encoder to be created).
-        if (Profile.Role != NodeRole.Receiver && Sources.Sources.Count > 0) _encoders.Warm([QualityProfile.P1080, QualityProfile.P720]);
+        if (Profile.Role != NodeRole.Receiver && Sources.Sources.Count > 0)
+            _encoders.Warm(Environment.ProcessorCount <= 2 ? [QualityProfile.Thumb] : [QualityProfile.P1080, QualityProfile.P720]);
         StartDiscovery();
         await StartBrokerAsync().ConfigureAwait(false);
         _housekeeping = Task.Run(() => HousekeepingLoop(_cts.Token));
@@ -851,19 +852,37 @@ public sealed partial class LanCameraNode : IAsyncDisposable
     }
 
     private readonly Dictionary<string, PathEstimator> _paths = [];
+    private readonly RenderPressure _pressure = new(Environment.ProcessorCount);
+    internal QualityProfile ReceiveCeiling
+    {
+        get
+        {
+            var configured = QualityProfile.ByName(Profile.DefaultQuality);
+            var ceiling = _pressure.Ceiling;
+            return configured.BitrateKbps <= ceiling.BitrateKbps ? configured : ceiling;
+        }
+    }
+    private long _lastMissed, _lastOverflow;
     private readonly long _started = Stopwatch.GetTimestamp();
 
     /// <summary>Per peer: raw loss and received rate over the last interval feed a <see cref="PathEstimator"/>.</summary>
     private void UpdatePathEstimates(List<RemoteInput> remote, TimeSpan elapsed)
     {
-        var changed = false;
+        var missed = Composition?.MissedTicks ?? 0;
+        var overflow = remote.Sum(r => r.Feed.QueueOverflows);
+        var missedNow = missed - _lastMissed;
+        var changed = _pressure.Sample(elapsed, missedNow, overflow - _lastOverflow);
+        (_lastMissed, _lastOverflow) = (missed, overflow);
+        if (changed) RuntimeLog.Info($"render pressure ceiling={_pressure.Ceiling.Name}");
         foreach (var g in remote.GroupBy(r => r.Input.DeviceId))
         {
             double bytes = 0, packets = 0, lost = 0, unrecovered = 0, dropped = 0;
+            var slow = false;
             foreach (var r in g)
             {
                 if (r.ReceiverStats is not { } st) continue;
                 var prev = r.LastSample;
+                slow |= r.Transit.Sample();
                 r.LastSample = (r.Generation, st.BytesReceived, st.PacketsReceived, st.PacketsLost, st.PacketsUnrecovered, st.FramesDropped);
                 if (prev.Generation != r.Generation || st.BytesReceived < prev.Bytes) continue;
                 bytes += st.BytesReceived - prev.Bytes;
@@ -876,11 +895,14 @@ public sealed partial class LanCameraNode : IAsyncDisposable
             PathEstimator est;
             lock (_gate)
             {
-                if (!_paths.TryGetValue(g.Key, out est!)) _paths[g.Key] = est = new PathEstimator();
+                if (!_paths.TryGetValue(g.Key, out est!))
+                    _paths[g.Key] = est = new PathEstimator(Random.Shared.Next(5001));
             }
             var kbps = bytes * 8 / 1000 / elapsed.TotalSeconds;
             if (_links.TryGetValue(g.Key, out var link)) link.ReportLoss(lost / (packets + lost));
-            if (est.Update(elapsed, kbps, lost / (packets + lost), Profile.ReceiveBudgetKbps, unrecovered >= 3 && dropped >= 2))
+            // Falling behind on the local render clock is not evidence of a congested path.
+            var queueGrowing = slow && missedNow == 0 && (_pressure.Ceiling != QualityProfile.P540 || lost > 0);
+            if (est.Update(elapsed, kbps, lost / (packets + lost), Profile.ReceiveBudgetKbps, unrecovered >= 3 && dropped >= 2, queueGrowing))
             {
                 RuntimeLog.Info($"path {g.Key[..8]} cap={(est.CapKbps is { } c ? $"{c}kbps" : "none")} (received {kbps:0}kbps, loss {lost / (packets + lost):P1})");
                 changed = true;
@@ -900,7 +922,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         var preview = snap.Preview.Inputs.ToHashSet();
         foreach (var r in remote)
             requests.Add(new QualityRequest(r.Input, program.Contains(r.Input) ? InputUse.Program : preview.Contains(r.Input) ? InputUse.Preview : InputUse.Thumbnail));
-        var max = QualityProfile.ByName(Profile.DefaultQuality);
+        var max = ReceiveCeiling;
         var plan = QualityPlanner.Plan(requests, Profile.ReceiveBudgetKbps, max).ToDictionary();
         // A congested peer path gets its own, smaller budget; each input takes the lower of the two plans.
         List<(string Peer, int Cap)> caps;
@@ -931,9 +953,11 @@ public sealed partial class LanCameraNode : IAsyncDisposable
     private async Task HousekeepingLoop(CancellationToken ct)
     {
         var lastEnum = Stopwatch.GetTimestamp();
+        var sampled = lastEnum;
+        var watched = lastEnum;
         while (!ct.IsCancellationRequested)
         {
-            try { await Task.Delay(1000, ct).ConfigureAwait(false); }
+            try { await Task.Delay(500, ct).ConfigureAwait(false); }
             catch (OperationCanceledException) { break; }
             // Camera hot-plug is also detected natively; periodic re-enumeration catches new devices.
             if (Profile.PhysicalCamerasEnabled && Stopwatch.GetElapsedTime(lastEnum) > TimeSpan.FromSeconds(5))
@@ -945,6 +969,11 @@ public sealed partial class LanCameraNode : IAsyncDisposable
             {
                 List<RemoteInput> remote;
                 lock (_gate) remote = [.. _remote.Values];
+                var now = Stopwatch.GetTimestamp();
+                UpdatePathEstimates(remote, Stopwatch.GetElapsedTime(sampled, now));
+                sampled = now;
+                if (Stopwatch.GetElapsedTime(watched, now) < TimeSpan.FromSeconds(1)) continue;
+                watched = now;
                 foreach (var peer in remote.GroupBy(r => r.Input.DeviceId))
                 {
                     if (Session(peer.Key) is { } active && peer.All(r => r.MediaStalled) &&
@@ -955,7 +984,6 @@ public sealed partial class LanCameraNode : IAsyncDisposable
                     }
                     foreach (var r in peer) r.Watchdog();
                 }
-                UpdatePathEstimates(remote, TimeSpan.FromSeconds(1));
                 foreach (var (peerId, link) in _links)
                     if (Session(peerId) is { } session) link.ReportRtt(session.Connection.LastRtt);
                 BrokerTick();

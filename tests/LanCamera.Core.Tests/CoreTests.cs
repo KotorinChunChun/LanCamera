@@ -491,6 +491,70 @@ public class QualityPlannerTests
 
 public class PathEstimatorTests
 {
+    [Fact]
+    public void Constrained_host_starts_small_but_can_reach_full_quality()
+    {
+        var p = new RenderPressure(2);
+        Assert.Equal(QualityProfile.Thumb, p.Ceiling);
+        Assert.True(p.Sample(TimeSpan.FromSeconds(12), 0, 0));
+        Assert.Equal(QualityProfile.P540, p.Ceiling);
+        Assert.True(p.Sample(TimeSpan.FromSeconds(12), 0, 0));
+        Assert.True(p.Sample(TimeSpan.FromSeconds(12), 0, 0));
+        Assert.Equal(QualityProfile.P1080, p.Ceiling);
+    }
+
+    [Fact]
+    public void Render_pressure_steps_down_before_program_stalls_and_recovers_one_step_at_a_time()
+    {
+        var p = new RenderPressure();
+        Assert.False(p.Sample(S, 1, 0));
+        Assert.True(p.Sample(S, 0, 1));
+        Assert.Equal(QualityProfile.P720, p.Ceiling);
+        Assert.False(p.Sample(S, 8, 0));
+        Assert.True(p.Sample(S + S, 10, 0));
+        Assert.Equal(QualityProfile.P540, p.Ceiling);
+        Assert.False(p.Sample(TimeSpan.FromSeconds(10), 0, 0));
+        Assert.True(p.Sample(S + S, 0, 0));
+        Assert.Equal(QualityProfile.P720, p.Ceiling);
+        Assert.True(p.Sample(TimeSpan.FromSeconds(12), 0, 0));
+        Assert.Equal(QualityProfile.P1080, p.Ceiling);
+    }
+
+    [Fact]
+    public void Queue_signal_uses_relative_time_and_rejects_spikes_and_clock_resets()
+    {
+        var trend = new TransitTrend();
+        long t = 500000000;
+        void Frame(long delayMs)
+        {
+            t += 333333;
+            trend.Record(t, t + 800000000 + delayMs * 10000);
+        }
+        Frame(10); Frame(250); Frame(16);
+        Assert.False(trend.Sample());
+        Frame(120); Frame(130); Frame(170);
+        Assert.True(trend.Sample());
+        Assert.False(trend.Sample());
+        t += 40000000;
+        Frame(360); Frame(360); Frame(360);
+        Assert.False(trend.Sample());
+    }
+
+    [Fact]
+    public void Short_samples_do_not_accelerate_loss_timer_or_recovery_after_queue_pressure()
+    {
+        var est = new PathEstimator();
+        var half = TimeSpan.FromMilliseconds(500);
+        for (var i = 0; i < 3; i++) Assert.False(est.Update(half, 3000, .17, 20000));
+        Assert.True(est.Update(half, 3000, .02, 20000, queueGrowing: true));
+        Assert.Equal(2100, est.CapKbps);
+        for (var i = 0; i < 29; i++) Assert.False(est.Update(half, 2500, 0, 20000));
+        Assert.True(est.Update(half, 2500, 0, 20000));
+        Assert.True(est.Update(half, 2300, .04, 20000, queueGrowing: true));
+        for (var i = 0; i < 35; i++) Assert.False(est.Update(S, 1100, 0, 20000));
+        Assert.True(est.Update(S, 1100, 0, 20000));
+    }
+
     private static readonly TimeSpan S = TimeSpan.FromSeconds(1);
 
     [Fact]
