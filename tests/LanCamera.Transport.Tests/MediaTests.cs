@@ -8,6 +8,19 @@ namespace LanCamera.Transport.Tests;
 public sealed class RepairBudgetTests
 {
     [Theory]
+    [InlineData(5, 32, 10, true)]
+    [InlineData(4, 36, 9, false)]
+    [InlineData(6, 30, 5, true)]
+    [InlineData(5, 16, 4, true)]
+    [InlineData(5, 16, 6, false)]
+    [InlineData(8, 15, 2, false)]
+    [InlineData(6, 31, 10, false)]
+    [InlineData(8, 40, 19, false)]
+    [InlineData(10, 90, 25, false)]
+    public void Congestion_hint_requires_a_sustained_packet_train(int count, double span, double largest, bool expected)
+        => Assert.Equal(expected, MediaReceiver.SlowTrain(count, span, largest));
+
+    [Theory]
     [InlineData(23, 50, false)]
     [InlineData(40, 0, false)]
     [InlineData(40, 1000, false)]

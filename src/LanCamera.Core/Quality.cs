@@ -42,7 +42,7 @@ public sealed class RenderPressure
     public QualityProfile Ceiling => QualityProfile.Ladder[Volatile.Read(ref _level)];
 
     public bool Sample(TimeSpan elapsed, long missedTicks, long overflows, bool liveWithHeadroom = true,
-        bool cpuSaturated = false, bool renderLate = false)
+        bool cpuSaturated = false, bool renderLate = false, long slowTicks = 0)
     {
         if (elapsed <= TimeSpan.Zero) return false;
         _hold -= elapsed;
@@ -52,7 +52,8 @@ public sealed class RenderPressure
         // continuous pressure requires another slow tick even on a busy GPU.
         _renderPressure = renderLate ? _renderPressure + elapsed : TimeSpan.Zero;
         // A single stall while a decoder starts is not sustained render pressure.
-        var behind = missedTicks >= Math.Max(2, elapsed.TotalSeconds * 4);
+        var behind = missedTicks >= Math.Max(2, elapsed.TotalSeconds * 4) ||
+            (renderLate && slowTicks >= Math.Max(2, elapsed.TotalSeconds * 6));
         var sustained = behind && _missedLastWindow;
         _missedLastWindow = behind;
         if (overflows > 0 || sustained || _overloaded >= TimeSpan.FromSeconds(1) ||

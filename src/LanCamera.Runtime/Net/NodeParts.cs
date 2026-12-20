@@ -40,14 +40,22 @@ internal sealed class BurstRecovery
     private TimeSpan _lastCut = TimeSpan.FromSeconds(-3);
     private TimeSpan _requestAt;
     private bool _recovering;
+    private TimeSpan _ignoreUntil;
+
+    public void LowerQualityStarted(TimeSpan now) => _ignoreUntil = now + TimeSpan.FromMilliseconds(600);
 
     public bool Observe(ReceiverReport report, TimeSpan now)
     {
         var lost = report.CumulativeLost - _lastLoss;
         if (lost > 0) _lastLoss = report.CumulativeLost;
         if (_traffic.Resumed(report.ReceivedBitrateBps > 0, now)) return false;
-        if (_recovering || lost < 24 || report.FractionLost < 0.4 || report.ReceivedBitrateBps <= 0 ||
-            now - _lastCut < TimeSpan.FromSeconds(3)) return false;
+        if (now < _ignoreUntil || lost < 24 || report.FractionLost < 0.4 || report.ReceivedBitrateBps <= 0) return false;
+        return BeginDrain(now);
+    }
+
+    public bool BeginDrain(TimeSpan now)
+    {
+        if (_recovering || now - _lastCut < TimeSpan.FromSeconds(3)) return false;
         _recovering = true;
         _lastCut = now;
         _requestAt = now + TimeSpan.FromMilliseconds(160);
@@ -100,6 +108,12 @@ internal sealed class Publication(string peerId, string key, long generation, Me
     private readonly BurstRecovery _recovery = new();
     private readonly long _created = Stopwatch.GetTimestamp();
 
+    // Caller holds Sync. The pending encoder can warm up during the drain.
+    public void DrainForDownshift()
+    {
+        if (_recovery.BeginDrain(Stopwatch.GetElapsedTime(_created))) Sender.RetirePreviousFrames();
+    }
+
     public void ObserveLoss(ReceiverReport report)
     {
         lock (Sync)
@@ -135,6 +149,12 @@ internal sealed class Publication(string peerId, string key, long generation, Me
             {
                 if (!packet.Keyframe) return;
                 released = Publisher;
+                if (released is not null && from.Quality.BitrateKbps < released.Quality.BitrateKbps)
+                {
+                    // The new IDR supersedes the entire previous dependency chain.
+                    Sender.RetirePreviousFrames();
+                    _recovery.LowerQualityStarted(Stopwatch.GetElapsedTime(_created));
+                }
                 Publisher = Pending;
                 Pending = null;
                 Rate = null; // the new quality starts its own rate control
@@ -545,13 +565,13 @@ internal sealed class RemoteInput : IDisposable
 
     private long _qualityVersion;
 
-    public void SetDesiredQuality(QualityProfile q, bool urgent)
+    public void SetDesiredQuality(QualityProfile q, bool urgent, bool drain = false)
     {
         if (_desired == q && !urgent) return;
         if (!urgent) Interlocked.Exchange(ref _lastQualityAttempt, Stopwatch.GetTimestamp());
         _desired = q;
         var version = Interlocked.Increment(ref _qualityVersion);
-        if (urgent) _ = ApplyQualityAsync();
+        if (urgent) _ = ApplyQualityAsync(drain ? q : null);
         else _ = ApplySettledQualityAsync(version, _node.Stopping);
     }
 
@@ -605,7 +625,8 @@ internal sealed class RemoteInput : IDisposable
             }
             var key = new MediaKey(body.Ssrc, body.Key, body.Salt, (int)(body.Generation & 0x7FFFFFFF));
             var senderEp = new IPEndPoint(session.Connection.RemoteEndPoint.Address, body.SenderMediaPort);
-            var receiver = new MediaReceiver(_node.MediaSocket, senderEp, key, new MediaReceiverOptions());
+            var receiver = new MediaReceiver(_node.MediaSocket, senderEp, key,
+                new MediaReceiverOptions { SlowTrainSignal = _node.SignalCongestion });
             var trend = new TransitTrend();
             Transit = trend;
             receiver.FrameReceived += f =>
@@ -632,7 +653,7 @@ internal sealed class RemoteInput : IDisposable
         }
     }
 
-    private async Task ApplyQualityAsync()
+    private async Task ApplyQualityAsync(QualityProfile? drainTarget = null)
     {
         if (_closed) return;
         await _lock.WaitAsync(_node.Stopping).ConfigureAwait(false);
@@ -644,7 +665,7 @@ internal sealed class RemoteInput : IDisposable
             if (session is null) return;
             _lastQualityAttempt = Stopwatch.GetTimestamp();
             var resp = await session.Connection.RequestAsync(
-                ControlMessage.Create(MessageTypes.SetQuality, new SetQualityBody(Input.CameraKey, Generation, quality.Name)),
+                ControlMessage.Create(MessageTypes.SetQuality, new SetQualityBody(Input.CameraKey, Generation, quality.Name, quality == drainTarget)),
                 TimeSpan.FromSeconds(5), _node.Stopping).ConfigureAwait(false);
             if (resp.GetBody<SetQualityResultBody>()?.Ok == true) _active = quality;
         }
@@ -717,6 +738,7 @@ internal sealed class RemoteInput : IDisposable
     }
 
     public MediaReceiverStats? ReceiverStats => Volatile.Read(ref _receiver)?.Stats;
+    internal bool ConsumeSlowTrain() => Volatile.Read(ref _receiver)?.ConsumeSlowTrain() == true;
 
     internal TrafficContinuity Traffic { get; } = new();
 

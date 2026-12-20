@@ -30,7 +30,7 @@ public sealed record SubscribeResultBody(bool Ok, string Reason, long Generation
 
 public sealed record UnsubscribeBody(string Key, long Generation);
 
-public sealed record SetQualityBody(string Key, long Generation, string Quality);
+public sealed record SetQualityBody(string Key, long Generation, string Quality, bool Drain = false);
 
 public sealed record SetQualityResultBody(bool Ok, string Reason);
 

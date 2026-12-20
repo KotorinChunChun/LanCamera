@@ -23,6 +23,8 @@ public sealed class MediaReceiverOptions
     public TimeSpan KeyframeRequestRepeat { get; init; } = TimeSpan.FromMilliseconds(250);
 
     public TimeSpan ReportInterval { get; init; } = TimeSpan.FromMilliseconds(250);
+    /// <summary>Non-blocking wake-up only. Runs inside the receiver lock.</summary>
+    public Action? SlowTrainSignal { get; init; }
 
     /// <summary>Upper bound for one access unit.</summary>
     public int MaxFrameBytes { get; init; } = 16 * 1024 * 1024;
@@ -132,6 +134,16 @@ public sealed class MediaReceiver : IDisposable, IMediaEndpoint
     /// the next keyframe on). Runs on the socket's receive or timer thread; hand the frame off quickly.
     /// </summary>
     public event Action<ReceivedFrame>? FrameReceived;
+    private int _slowTrain;
+    private long _nextTrain;
+    public bool ConsumeSlowTrain() => Interlocked.Exchange(ref _slowTrain, 0) != 0;
+
+    // Normal pacing is 5 ms. Ignore isolated stalls, keyframes and reordered packets.
+    internal static bool SlowTrain(int intervals, double spanMs, double largestGapMs)
+        => intervals >= 5 && ((spanMs >= 32 && largestGapMs <= 20 && largestGapMs <= spanMs * 0.45) ||
+            // Small 720p frames can finish in less than 32 ms even as the
+            // bottleneck fills. Require distributed delays on this shorter path.
+            (spanMs >= 16 && largestGapMs <= spanMs * 0.30 && largestGapMs <= 8));
 
     public uint Ssrc => _key.Ssrc;
 
@@ -387,6 +399,20 @@ public sealed class MediaReceiver : IDisposable, IMediaEndpoint
         {
             _malformed++;
             return;
+        }
+        if (fragIndex != frame.ReceivedCount || index != _highest) frame.TrainDone = true;
+        if (!frame.Keyframe && !frame.TrainDone && now >= _nextTrain && _options.SlowTrainSignal is not null)
+        {
+            var gap = now - frame.LastArrival;
+            if (gap >= Stopwatch.Frequency / 1000) frame.Spaced++;
+            frame.MaxGap = Math.Max(frame.MaxGap, gap);
+            if (SlowTrain(frame.Spaced, (now - frame.FirstArrival) * 1000d / Stopwatch.Frequency,
+                frame.MaxGap * 1000d / Stopwatch.Frequency))
+            {
+                frame.TrainDone = true;
+                _nextTrain = now + Stopwatch.Frequency;
+                if (Interlocked.Exchange(ref _slowTrain, 1) == 0) _options.SlowTrainSignal();
+            }
         }
         frame.LastArrival = now;
         if (!frame.Discarded && !frame.Received[fragIndex])
@@ -909,6 +935,9 @@ public sealed class MediaReceiver : IDisposable, IMediaEndpoint
         public long FirstArrival { get; } = firstArrival;
 
         public long LastArrival { get; set; } = firstArrival;
+        public long MaxGap;
+        public int Spaced;
+        public bool TrainDone;
 
         public long CompletedAt { get; set; }
 

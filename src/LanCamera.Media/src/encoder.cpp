@@ -927,7 +927,10 @@ LCM_API lcm_result LCM_CALL lcm_encoder_encode(lcm_encoder* encoder, const lcm_f
         std::lock_guard<std::mutex> lock(encoder->pending_mutex);
         lcm_frame_addref(const_cast<lcm_frame*>(frame));
         encoder->pending.push_back({FrameRef(const_cast<Frame*>(f)), force_keyframe != 0});
-        while (encoder->pending.size() > kMaxPending) {
+        // At 15 fps, two queued inputs already represent 133 ms. Keep the
+        // newest unencoded input and carry the IDR request forward on drops.
+        const size_t limit = encoder->cfg.fps_num <= 15LL * encoder->cfg.fps_den ? 1 : kMaxPending;
+        while (encoder->pending.size() > limit) {
             const bool force = encoder->pending.front().force_key;
             encoder->pending.pop_front();
             encoder->pending.front().force_key |= force;

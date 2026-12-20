@@ -9,6 +9,30 @@ namespace LanCamera.Runtime.Tests;
 public sealed class RecoveryTests
 {
     [Fact]
+    public void Early_downshift_coalesces_signals_and_requires_a_new_keyframe()
+    {
+        var recovery = new BurstRecovery();
+        Assert.True(recovery.BeginDrain(TimeSpan.Zero));
+        Assert.False(recovery.BeginDrain(TimeSpan.FromMilliseconds(90)));
+        Assert.False(recovery.CanForward(TimeSpan.FromMilliseconds(130), true, out _));
+        Assert.False(recovery.CanForward(TimeSpan.FromMilliseconds(180), false, out var request));
+        Assert.True(request);
+        Assert.True(recovery.CanForward(TimeSpan.FromMilliseconds(210), true, out _));
+        Assert.False(recovery.BeginDrain(TimeSpan.FromMilliseconds(500)));
+    }
+
+    [Fact]
+    public void Late_loss_from_previous_quality_does_not_interrupt_new_idr()
+    {
+        var recovery = new BurstRecovery();
+        recovery.LowerQualityStarted(TimeSpan.Zero);
+        var report = new ReceiverReport(.75, 100, TimeSpan.Zero, 500000, null, 155, 8, 1);
+        Assert.False(recovery.Observe(report, TimeSpan.FromMilliseconds(350)));
+        Assert.False(recovery.Observe(report, TimeSpan.FromMilliseconds(620)));
+        Assert.True(recovery.Observe(report with { CumulativeLost = 140 }, TimeSpan.FromMilliseconds(810)));
+    }
+
+    [Fact]
     public void First_report_after_blackout_does_not_pause_the_fresh_keyframe()
     {
         var recovery = new BurstRecovery();

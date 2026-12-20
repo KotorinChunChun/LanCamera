@@ -67,6 +67,8 @@ public sealed class CompositionEngine : IDisposable
     private string _adapter = "";
     private bool _gpuHw;
     private long _pressureUntil;
+    private long _slowTicks;
+    internal long SlowTicks => Interlocked.Read(ref _slowTicks);
     private long _lastSkipped;
     private VideoFrame? _cached;
     private List<SlotLayer>? _cachedLayers;
@@ -289,6 +291,7 @@ public sealed class CompositionEngine : IDisposable
         }
         if (Stopwatch.GetElapsedTime(start).TotalSeconds * _options.Fps >= 0.8)
         {
+            Interlocked.Increment(ref _slowTicks);
             _pressureUntil = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 2;
             return;
         }

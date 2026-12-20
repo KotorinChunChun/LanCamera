@@ -629,6 +629,18 @@ public class PathEstimatorTests
     }
 
     [Fact]
+    public void Repeated_slow_draws_reduce_quality_before_the_clock_stalls()
+    {
+        var pressure = new RenderPressure();
+        var window = TimeSpan.FromMilliseconds(250);
+        Assert.False(pressure.Sample(window, 0, 0, renderLate: true, slowTicks: 3));
+        Assert.False(pressure.Sample(window, 0, 0, renderLate: true));
+        Assert.False(pressure.Sample(window, 0, 0, renderLate: true, slowTicks: 2));
+        Assert.True(pressure.Sample(window, 0, 0, renderLate: true, slowTicks: 2));
+        Assert.Equal(QualityProfile.P720, pressure.Ceiling);
+    }
+
+    [Fact]
     public void Persistent_render_pressure_is_detected_even_below_cpu_saturation()
     {
         var p = new RenderPressure();
@@ -637,6 +649,16 @@ public class PathEstimatorTests
         Assert.False(p.Sample(S + S, 1, 0, renderLate: true));
         Assert.True(p.Sample(S, 1, 0, renderLate: true));
         Assert.Equal(QualityProfile.P720, p.Ceiling);
+    }
+
+    [Fact]
+    public void Early_bandwidth_cut_holds_before_probing_again()
+    {
+        var e = new PathEstimator();
+        Assert.True(e.Update(TimeSpan.FromMilliseconds(70), 2400, 0, 12000, queueGrowing: true, slowTrain: true));
+        Assert.Equal(1680, e.CapKbps);
+        Assert.False(e.Update(TimeSpan.FromSeconds(19), 1000, 0, 12000));
+        Assert.True(e.Update(S, 1000, 0, 12000));
     }
 
     [Fact]

@@ -92,7 +92,7 @@ public sealed class MediaSocket : IDisposable
             throw;
         }
         LocalEndPoint = (IPEndPoint)_socket.LocalEndPoint!;
-        Scheduler = new PreciseScheduler("LanCamera media timer", TimeSpan.FromMilliseconds(2));
+        Scheduler = new PreciseScheduler("LanCamera media timer", TimeSpan.FromMilliseconds(Environment.ProcessorCount <= 2 ? 4 : 2));
         Scheduler.Error += ex => _logger.LogError(ex, "Media timer callback failed");
         _receiveThread = new Thread(ReceiveLoop) { IsBackground = true, Name = "LanCamera media receive", Priority = ThreadPriority.AboveNormal };
         _receiveThread.Start();

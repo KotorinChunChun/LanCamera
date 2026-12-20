@@ -30,7 +30,7 @@ public sealed class PathEstimator
 
     /// <summary>Feeds one interval; returns true when <see cref="CapKbps"/> changed.</summary>
     public bool Update(TimeSpan elapsed, double receivedKbps, double lossFraction, int budgetKbps,
-        bool unrepairedVideoLoss = false, bool queueGrowing = false)
+        bool unrepairedVideoLoss = false, bool queueGrowing = false, bool slowTrain = false)
     {
         if (elapsed <= TimeSpan.Zero || !double.IsFinite(receivedKbps) || receivedKbps <= 0) return false;
         if (_sinceDecrease != TimeSpan.MaxValue) _sinceDecrease += elapsed;
@@ -55,7 +55,7 @@ public sealed class PathEstimator
                     // The first clean interval may simply mean the reduced streams now fit.
                     // Avoid simultaneous IDRs from different receivers on the same bottleneck.
                     var seconds = target == FloorKbps ? 8 : repeated && low ? 36 :
-                        low && lossFraction >= SevereLoss ? 20 : low && urgent ? 15 : 8;
+                        low && (slowTrain || lossFraction >= SevereLoss) ? 20 : low && urgent ? 15 : 8;
                     _recoveryDelay = TimeSpan.FromSeconds(seconds) + _stagger;
                 }
                 if (CapKbps is null || target < CapKbps) CapKbps = target;
