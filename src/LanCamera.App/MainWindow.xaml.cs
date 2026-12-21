@@ -527,14 +527,9 @@ public partial class MainWindow : Window
         var dpi = VisualTreeHelper.GetDpi(this);
         var bmp = new RenderTargetBitmap((int)(root.ActualWidth * dpi.DpiScaleX), (int)(root.ActualHeight * dpi.DpiScaleY), dpi.PixelsPerInchX, dpi.PixelsPerInchY, PixelFormats.Pbgra32);
         var dv = new DrawingVisual();
-        using (var dc = dv.RenderOpen())
-        {
-            var size = new Rect(0, 0, root.ActualWidth, root.ActualHeight);
-            dc.DrawRectangle(Background, null, size);
-            // Only the window's own area: a visual's bounds also include parts that are clipped on screen.
-            dc.DrawRectangle(new VisualBrush(root) { ViewboxUnits = BrushMappingMode.Absolute, Viewbox = size }, null, size);
-        }
+        using (var dc = dv.RenderOpen()) dc.DrawRectangle(Background, null, new Rect(0, 0, root.ActualWidth, root.ActualHeight));
         bmp.Render(dv);
+        bmp.Render(root); // as laid out: clipped parts do not change the scale
         var enc = new PngBitmapEncoder();
         enc.Frames.Add(BitmapFrame.Create(bmp));
         using var fs = File.Create(path);
