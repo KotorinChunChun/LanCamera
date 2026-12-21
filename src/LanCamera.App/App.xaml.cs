@@ -11,6 +11,8 @@ public partial class App : Application
 {
     public const string Version = "v0.0.1";
     private Mutex? _single;
+    private EventWaitHandle? _showRequest;
+    private RegisteredWaitHandle? _showWait;
     private LanCameraNode? _node;
     private NodeHost? _host;
     private TrayIcon? _tray;
@@ -30,9 +32,15 @@ public partial class App : Application
         var data = Opt("--data") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LanCamera", test ? "test" : "default");
         data = Path.GetFullPath(data);
         // One app instance per profile directory (A/B/C test terminals each use their own --data).
-        _single = new Mutex(true, "Local\\LanCamera.App." + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(data.ToLowerInvariant())))[..16], out var first);
+        var instance = "Local\\LanCamera.App." + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(data.ToLowerInvariant())))[..16];
+        _showRequest = new EventWaitHandle(false, EventResetMode.AutoReset, instance + ".Show");
+        _single = new Mutex(true, instance, out var first);
         if (!first)
         {
+            // Already running, maybe hidden in the tray: ask that instance to show its window. This process was
+            // started by the user, so it may pass on the right to take the foreground.
+            _ = AllowSetForegroundWindow(AnyProcess);
+            _showRequest.Set();
             Shutdown(0);
             return;
         }
@@ -81,15 +89,32 @@ public partial class App : Application
         _tray = new TrayIcon(_node, ShowMain, StopSending, Quit);
         Microsoft.Win32.SystemEvents.PowerModeChanged += PowerChanged;
         _main.Show();
+        _showWait = ThreadPool.RegisterWaitForSingleObject(_showRequest, (_, _) => Dispatcher.BeginInvoke(ShowMain), null, Timeout.Infinite, executeOnlyOnce: false);
         if (Opt("--ui-snapshot") is { } snap) _ = _main.SnapshotAsync(Path.GetFullPath(snap));
     }
 
     private void ShowMain()
     {
         if (_main is null) return;
+        _main.CloseTrayNotice();
         _main.Show();
         if (_main.WindowState == WindowState.Minimized) _main.WindowState = WindowState.Normal;
         _main.Activate();
+    }
+
+    private const int AnyProcess = -1; // ASFW_ANY
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    [System.Runtime.InteropServices.DefaultDllImportSearchPaths(System.Runtime.InteropServices.DllImportSearchPath.System32)]
+    private static extern bool AllowSetForegroundWindow(int processId);
+
+    /// <summary>Signing out or shutting down Windows closes the windows: no tray notice then.</summary>
+    public bool IsSessionEnding { get; private set; }
+
+    protected override void OnSessionEnding(SessionEndingCancelEventArgs e)
+    {
+        IsSessionEnding = true;
+        base.OnSessionEnding(e);
     }
 
     private void StopSending() => _node?.StopAllSending();
@@ -102,6 +127,8 @@ public partial class App : Application
     public async void Quit()
     {
         Microsoft.Win32.SystemEvents.PowerModeChanged -= PowerChanged;
+        _showWait?.Unregister(null);
+        _main?.CloseTrayNotice();
         _tray?.Dispose();
         _main?.SavePlacement();
         _main?.AllowClose();

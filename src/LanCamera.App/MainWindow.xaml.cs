@@ -19,6 +19,8 @@ public partial class MainWindow : Window
     private readonly NodeHost _host;
     private readonly LanCameraNode _node;
     private readonly string _placementPath;
+    private readonly string _trayNoticePath;
+    private TrayNoticeWindow? _trayNotice;
     private readonly DispatcherTimer _timer;
     private readonly MonitorSink _preview;
     private readonly MonitorSink _program;
@@ -43,6 +45,7 @@ public partial class MainWindow : Window
         _node = host.Node;
         Title = App.Title("メイン");
         _placementPath = Path.Combine(dataDirectory, "window.json");
+        _trayNoticePath = Path.Combine(dataDirectory, "tray-notice-shown");
         _preview = new MonitorSink(PreviewImage, Dispatcher);
         _program = new MonitorSink(ProgramImage, Dispatcher);
         if (_node.Composition is not null)
@@ -108,7 +111,29 @@ public partial class MainWindow : Window
         // Closing the window keeps the app in the tray; "終了" in the tray quits.
         e.Cancel = true;
         Hide();
+        ShowTrayNoticeOnce();
     }
+
+    /// <summary>The first time the window is closed, explains that the app keeps running and how to quit.</summary>
+    private void ShowTrayNoticeOnce()
+    {
+        var app = (App)Application.Current;
+        if (app.IsSessionEnding || File.Exists(_trayNoticePath)) return;
+        try
+        {
+            File.WriteAllText(_trayNoticePath, "");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            RuntimeLog.Warn($"tray notice mark: {ex.GetType().Name}"); // shown again next time
+        }
+        var area = WindowState == WindowState.Normal || RestoreBounds.IsEmpty ? new Rect(Left, Top, Width, Height) : RestoreBounds;
+        _trayNotice = new TrayNoticeWindow(area, app.Quit);
+        _trayNotice.Closed += (_, _) => _trayNotice = null;
+        _trayNotice.Show();
+    }
+
+    public void CloseTrayNotice() => _trayNotice?.Close();
 
     // ---------------------------------------------------------------- status
 
