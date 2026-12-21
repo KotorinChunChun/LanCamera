@@ -81,7 +81,39 @@ struct Candidate {
     ComPtr<IMFActivate> activate;
     bool hw = false;
     int index = 0; // index within its enumeration (to re-create the same MFT)
+    bool single_device = false; // no second GPU offers an encoder with the same CLSID
 };
+
+GUID TransformClsid(IMFActivate* act) {
+    GUID g = GUID_NULL;
+    act->GetGUID(MFT_TRANSFORM_CLSID_Attribute, &g);
+    return g;
+}
+
+// PnP device instance ("PCI\VEN_...") MFTEnumEx sets on entries from a driver's own
+// catalog. Empty for the machine-wide registration, which lists the same MFT again.
+constexpr GUID kDeviceInstanceAttribute = {0x556155E0, 0x8B27, 0x44AC, {0x8D, 0xBF, 0x25, 0x47, 0xB9, 0xBD, 0x71, 0x12}};
+std::wstring DeviceInstance(IMFActivate* act) {
+    wchar_t* s = nullptr;
+    UINT32 len = 0;
+    if (FAILED(act->GetAllocatedString(kDeviceInstanceAttribute, &s, &len)) || !s) return {};
+    std::wstring r(s, len);
+    CoTaskMemFree(s);
+    return r;
+}
+
+// Two GPUs of one vendor may share a CLSID with different driver files; CoCreateInstance
+// could then load the wrong one.
+bool SingleDevice(const std::vector<ComPtr<IMFActivate>>& list, const GUID& clsid) {
+    if (clsid == GUID_NULL) return false;
+    std::set<std::wstring> devices;
+    for (auto& a : list) {
+        if (TransformClsid(a.Get()) != clsid) continue;
+        std::wstring d = DeviceInstance(a.Get());
+        if (!d.empty()) devices.insert(std::move(d));
+    }
+    return devices.size() <= 1;
+}
 
 std::vector<Candidate> EnumEncoders(uint32_t flags) {
     std::vector<Candidate> out;
@@ -89,7 +121,8 @@ std::vector<Candidate> EnumEncoders(uint32_t flags) {
     if (!(flags & LCM_ENC_FLAG_FORCE_SW)) {
         if (SUCCEEDED(EnumMfts(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
                 MFVideoFormat_NV12, MFVideoFormat_H264, list)))
-            for (size_t i = 0; i < list.size(); ++i) out.push_back({list[i], true, static_cast<int>(i)});
+            for (size_t i = 0; i < list.size(); ++i)
+                out.push_back({list[i], true, static_cast<int>(i), SingleDevice(list, TransformClsid(list[i].Get()))});
     }
     if (!(flags & LCM_ENC_FLAG_REQUIRE_HW)) {
         if (SUCCEEDED(EnumMfts(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
@@ -121,8 +154,9 @@ struct EncSession {
     std::wstring name;
     std::wstring rejected; // CODECAPI properties the MFT refused
 
-    HRESULT Open(IMFActivate* act, bool is_hw, int index, const lcm_encoder_config& cfg);
-    HRESULT Activate(IMFActivate* act, bool is_hw, int index); // ActivateObject + D3D manager (slow part)
+    HRESULT Open(const Candidate& c, const lcm_encoder_config& cfg);
+    HRESULT Activate(const Candidate& c);              // create the MFT + D3D manager (slow part)
+    HRESULT CreateTransform(const Candidate& c, bool direct);
     HRESULT Configure(const lcm_encoder_config& cfg);          // codec settings, types, start streaming
     double activate_ms = 0;
     void ApplyCodecApi(const lcm_encoder_config& cfg, bool record);
@@ -367,15 +401,23 @@ HRESULT EncSession::SetTypes(const lcm_encoder_config& cfg) {
     return hr;
 }
 
-HRESULT EncSession::Activate(IMFActivate* act, bool is_hw, int index) {
-    name = ActivateName(act);
-    hw = is_hw;
-    enum_index = index;
-    Trace(L"encoder: activating %s (%s)", name.c_str(), hw ? L"HW" : L"SW");
-    const int64_t t_start = Now100ns();
-    HRESULT hr = act->ActivateObject(IID_PPV_ARGS(&mft));
+// Creates the MFT and binds it to the shared D3D device.
+//
+// IMFActivate::ActivateObject on a hardware MFT makes MFPlat/combase open the driver's
+// private COM catalog and register a registry watcher that is never released: every
+// instance keeps 3 handles (event, key, wait packet) until the process exits, whatever
+// is done on teardown (measured without LanCamera code). CoCreateInstance on the same
+// CLSID does not, so `direct` is tried first and ActivateObject stays the fallback for
+// encoders registered only in the driver catalog.
+HRESULT EncSession::CreateTransform(const Candidate& c, bool direct) {
+    HRESULT hr = S_OK;
+    if (direct) {
+        hr = CoCreateInstance(TransformClsid(c.activate.Get()), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&mft));
+    } else {
+        hr = c.activate->ActivateObject(IID_PPV_ARGS(&mft));
+        if (SUCCEEDED(hr)) activate = c.activate; // ShutdownObject on teardown
+    }
     if (FAILED(hr)) return hr;
-    activate = act;
     ComPtr<IMFAttributes> attrs;
     if (SUCCEEDED(mft->GetAttributes(&attrs)) && attrs) {
         UINT32 is_async = 0;
@@ -392,17 +434,40 @@ HRESULT EncSession::Activate(IMFActivate* act, bool is_hw, int index) {
             if (SUCCEEDED(GetSharedCodecD3D(d3d))) {
                 const HRESULT mhr = mft->ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, reinterpret_cast<ULONG_PTR>(d3d.manager.Get()));
                 Trace(L"  SET_D3D_MANAGER: 0x%08X", static_cast<unsigned>(mhr));
-                if (FAILED(mhr)) d3d = CodecD3D{};
+                if (FAILED(mhr)) {
+                    d3d = CodecD3D{};
+                    if (direct) return mhr; // let the regular activation decide
+                }
             }
         }
     }
+    return S_OK;
+}
+
+HRESULT EncSession::Activate(const Candidate& c) {
+    name = ActivateName(c.activate.Get());
+    hw = c.hw;
+    enum_index = c.index;
+    Trace(L"encoder: activating %s (%s)", name.c_str(), hw ? L"HW" : L"SW");
+    const int64_t t_start = Now100ns();
+    HRESULT hr = E_FAIL;
+    if (hw && c.single_device) {
+        hr = CreateTransform(c, true);
+        Trace(L"  direct creation: 0x%08X", static_cast<unsigned>(hr));
+        if (FAILED(hr)) {
+            Teardown();
+            async = false;
+        }
+    }
+    if (FAILED(hr)) hr = CreateTransform(c, false);
+    if (FAILED(hr)) return hr;
     mft.As(&api);
     activate_ms = (Now100ns() - t_start) / 1e4;
     return S_OK;
 }
 
-HRESULT EncSession::Open(IMFActivate* act, bool is_hw, int index, const lcm_encoder_config& cfg) {
-    const HRESULT hr = Activate(act, is_hw, index);
+HRESULT EncSession::Open(const Candidate& c, const lcm_encoder_config& cfg) {
+    const HRESULT hr = Activate(c);
     if (FAILED(hr)) return hr;
     return Configure(cfg);
 }
@@ -521,7 +586,7 @@ HRESULT lcm_encoder::Open() {
         auto s = std::make_unique<EncSession>();
         s->owner = this;
         s->id = next_session_id++;
-        hr = s->Open(c.activate.Get(), c.hw, c.index, cfg);
+        hr = s->Open(c, cfg);
         if (SUCCEEDED(hr)) {
             session = std::move(s);
             info.is_hardware = session->hw ? 1 : 0;
@@ -561,7 +626,7 @@ DWORD WINAPI SpareThread(void* p) {
         for (auto& cand : EnumEncoders(LCM_ENC_FLAG_REQUIRE_HW)) {
             if (cand.index != index) continue;
             spare = std::make_unique<EncSession>();
-            if (FAILED(spare->Activate(cand.activate.Get(), true, index))) spare.reset();
+            if (FAILED(spare->Activate(cand))) spare.reset();
             break;
         }
         Trace(L"encoder: spare MFT %s", spare ? L"ready" : L"failed");
@@ -638,7 +703,7 @@ void lcm_encoder::StartRebuild() {
             fresh->id = id;
             for (auto& cand : list) {
                 if (cand.hw == hw && cand.index == index) {
-                    hr = fresh->Open(cand.activate.Get(), hw, index, c);
+                    hr = fresh->Open(cand, c);
                     break;
                 }
             }

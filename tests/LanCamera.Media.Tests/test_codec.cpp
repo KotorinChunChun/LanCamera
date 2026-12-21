@@ -638,6 +638,35 @@ LCM_TEST("codec.encoder_spare_create") {
     LCM_CHECK_MSG(MakeStats(timed).median < 60.0, "creating a hardware encoder with a spare took %.1f ms", MakeStats(timed).median);
 }
 
+LCM_TEST("codec.encoder_create_keeps_no_handles") {
+    // Regression: IMFActivate::ActivateObject on the hardware MFT kept 3 handles per
+    // instance for the process lifetime (497 / 844 handles in the 24 h run).
+    if (!HaveHwEncoder()) { std::printf("    NOTE: no hardware H.264 encoder, skipped\n"); return; }
+    lcm_frame* f = MakeFrame(1280, 720, 0);
+    const int warmup = 4, rounds = 16;
+    DWORD h0 = 0, h1 = 0;
+    for (int i = 0; i < warmup + rounds; ++i) {
+        if (i == warmup) {
+            Sleep(1500); // the detached spare builder has finished
+            GetProcessHandleCount(GetCurrentProcess(), &h0);
+        }
+        EncSink es;
+        lcm_encoder* enc = nullptr;
+        lcm_encoder_config cfg = EncCfg(1280, 720, 4000, LCM_ENC_FLAG_REQUIRE_HW);
+        LCM_CHECK_HR(lcm_encoder_create(&cfg, OnPacket, &es, &enc));
+        LCM_CHECK_HR(lcm_encoder_encode(enc, f, 0));
+        Sleep((i & 1) ? 700 : 30); // odd rounds leave time for a spare, even ones do not
+        lcm_encoder_close(enc);
+        es.closed = true;
+    }
+    Sleep(1500);
+    GetProcessHandleCount(GetCurrentProcess(), &h1);
+    lcm_frame_release(f);
+    const int growth = static_cast<int>(h1) - static_cast<int>(h0);
+    LCM_METRIC("encoder_create.handle_growth", static_cast<double>(growth), "handles");
+    LCM_CHECK_MSG(growth < rounds, "handles grew from %lu to %lu over %d hardware encoders", h0, h1, rounds);
+}
+
 LCM_TEST("codec.encoder_rejects_bad_config") {
     lcm_encoder* enc = nullptr;
     lcm_encoder_config c = EncCfg(1919, 1080, 4000, LCM_ENC_FLAG_FORCE_SW);
@@ -1339,8 +1368,6 @@ LCM_TEST("codec.close_while_busy_50x") {
     LCM_METRIC("close50.handle_growth", static_cast<double>(h1) - h0, "handles");
     LCM_CHECK_MSG(violations == 0, "%d callbacks ran after close returned", violations);
     LCM_CHECK_MSG(grow_mb < 40.0, "private bytes grew by %.1f MB over 50 iterations", grow_mb);
-    // The Intel QSV encoder MFT itself keeps 3 handles per instance (reproduced with
-    // plain MFTEnumEx/ActivateObject/ShutdownObject, without LanCamera code).
-    const int hw_instances = hw ? 25 : 0;
-    LCM_CHECK_MSG(static_cast<int>(h1) - static_cast<int>(h0) < 3 * hw_instances + 25, "handles grew from %lu to %lu", h0, h1);
+    // 25 hardware encoders are created here; see codec.encoder_create_keeps_no_handles.
+    LCM_CHECK_MSG(static_cast<int>(h1) - static_cast<int>(h0) < 25, "handles grew from %lu to %lu", h0, h1);
 }
