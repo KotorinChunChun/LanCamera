@@ -18,7 +18,7 @@
      xmlns:fw="http://wixtoolset.org/schemas/v4/wxs/firewall"
      xmlns:netfx="http://wixtoolset.org/schemas/v4/wxs/netfx">
 
-  <?define ProductVersion = "0.0.1" ?>
+  <?define ProductVersion = "0.1.0" ?>
   <?define VcamClsid = "{24B627AD-423E-4969-9527-7B82393C219F}" ?> <!-- LCM_VCAM_SOURCE_CLSID_STRING -->
 
   <Package Name="LanCamera"

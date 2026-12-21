@@ -11,8 +11,8 @@
   1 件でも NG なら終了コード 1。
   -Stage を省略すると MSI と同じフォルダーの stage を使う。
 .EXAMPLE
-  pwsh tools/Test-Installer.ps1 .artifacts/v0.0.1/release/LanCamera-0.0.1-x64.msi
-  pwsh tools/Test-Installer.ps1 .artifacts/installer-test/out/LanCamera-0.0.1-x64.msi -Stage .artifacts/stage
+  pwsh tools/Test-Installer.ps1 .artifacts/v0.1.0/release/LanCamera-0.1.0-x64.msi
+  pwsh tools/Test-Installer.ps1 .artifacts/installer-test/out/LanCamera-0.1.0-x64.msi -Stage .artifacts/stage
   pwsh tools/Test-Installer.ps1 <msi> -Thumbprint 0123...   # 署名者の拇印も確認
 #>
 [CmdletBinding()]
@@ -25,7 +25,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 $expectedUpgradeCode = '{5FBF8417-51A0-4CC8-A4DF-1A58C86A1D6F}'
-$expectedVersion = '0.0.1'
+$expectedVersion = '0.1.0'
 $clsid = '{24B627AD-423E-4969-9527-7B82393C219F}' # LCM_VCAM_SOURCE_CLSID_STRING
 $NET_FW_PROFILE2_PRIVATE = 2
 $NET_FW_IP_PROTOCOL_TCP = 6
