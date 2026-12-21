@@ -27,7 +27,7 @@
       <AdditionalIncludeDirectories>$(MSBuildThisFileDirectory)src;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
     <Link>
-      <AdditionalDependencies>mfplat.lib;mf.lib;mfreadwrite.lib;mfuuid.lib;d3d11.lib;dxgi.lib;d3dcompiler.lib;ole32.lib;oleaut32.lib;propsys.lib;strmiids.lib;cfgmgr32.lib;gdi32.lib;user32.lib;advapi32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>windowscodecs.lib;mfplat.lib;mf.lib;mfreadwrite.lib;mfuuid.lib;d3d11.lib;dxgi.lib;d3dcompiler.lib;ole32.lib;oleaut32.lib;propsys.lib;strmiids.lib;cfgmgr32.lib;gdi32.lib;user32.lib;advapi32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>

@@ -105,6 +105,12 @@ LCM_API lcm_result LCM_CALL lcm_frame_from_bgra(const uint8_t* bgra, int32_t str
 // Converts a frame to BGRA (BT.709 limited range, scaled to dst size with bilinear filter).
 LCM_API lcm_result LCM_CALL lcm_frame_to_bgra(const lcm_frame* frame, uint8_t* dst, int32_t dst_stride, int32_t dst_width, int32_t dst_height);
 
+// JPEG for the browser page. The encoders write into the caller's buffer and fail when it is too small.
+LCM_API lcm_result LCM_CALL lcm_jpeg_from_bgra(const uint8_t* bgra, int32_t stride, int32_t width, int32_t height, int32_t quality, uint8_t* dst, int32_t capacity, int32_t* out_size);
+LCM_API lcm_result LCM_CALL lcm_jpeg_from_frame(const lcm_frame* frame, int32_t width, int32_t height, int32_t quality, uint8_t* dst, int32_t capacity, int32_t* out_size);
+// Decodes a JPEG received from a browser (at most 1920 on each side). The frame carries LCM_FRAME_FLAG_DECODED.
+LCM_API lcm_result LCM_CALL lcm_frame_from_jpeg(const uint8_t* data, int32_t size, lcm_frame** out_frame);
+
 // ---------------------------------------------------------------------------
 // Scaler / cropper (GPU via D3D11 video processor, CPU fallback)
 // ---------------------------------------------------------------------------

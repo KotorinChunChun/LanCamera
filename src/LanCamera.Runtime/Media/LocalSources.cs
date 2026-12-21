@@ -223,6 +223,9 @@ public sealed class LocalSourceManager : IDisposable
 
     public bool TestGeneratorsAllowed => _testGeneratorsAllowed;
 
+    /// <summary>Test profile: generators start with 配信 on (default) or, like real cameras, only when it was ticked.</summary>
+    public bool TestSourcesAllowed { get; init; } = true;
+
     public IReadOnlyList<LocalSource> Sources
     {
         get { lock (_gate) return [.. _sources.Values.OrderBy(s => s.Key, StringComparer.Ordinal)]; }
@@ -300,7 +303,7 @@ public sealed class LocalSourceManager : IDisposable
         lock (_gate)
         {
             if (_sources.TryGetValue(key, out var existing)) return existing;
-            var desc = new LocalSourceDescriptor(key, InputOrigin.TestGenerator, CameraKind.Unknown, "", true);
+            var desc = new LocalSourceDescriptor(key, InputOrigin.TestGenerator, CameraKind.Unknown, "", TestSourcesAllowed || _allowedCameraKeys.Contains(key));
             var origin = _originBase + 0x1000 + (ulong)spec.Index;
             s = new LocalSource(desc, spec.Label, null, src => OpenTest(src, spec, origin));
             _sources[key] = s;

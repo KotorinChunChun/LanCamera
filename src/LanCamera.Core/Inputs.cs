@@ -73,7 +73,8 @@ public static class SendPolicy
                 if (!source.ExplicitlyAllowed) return SendDecision.Deny("not-allowed-by-user");
                 return SendDecision.Ok;
             case InputOrigin.TestGenerator:
-                return testGeneratorsAllowed ? SendDecision.Ok : SendDecision.Deny("test-generator-disabled");
+                if (!testGeneratorsAllowed) return SendDecision.Deny("test-generator-disabled");
+                return source.ExplicitlyAllowed ? SendDecision.Ok : SendDecision.Deny("not-allowed-by-user");
             case InputOrigin.Decoded:
                 return SendDecision.Deny("received-video");
             case InputOrigin.Composited:

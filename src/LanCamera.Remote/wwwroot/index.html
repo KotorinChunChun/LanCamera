@@ -2,41 +2,66 @@
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="referrer" content="no-referrer">
-<title>スマホ操作 - LanCamera - v0.1.0</title>
+<title>ブラウザー操作 - LanCamera - v0.1.0</title>
 <link rel="stylesheet" href="/app.css">
 <script src="/app.js" defer></script>
 </head>
 <body>
 <div id="conn" class="conn" hidden>再接続中…</div>
 
-<main id="loading" class="view">
+<main id="loading" class="view narrow">
   <p>読み込み中…</p>
 </main>
 
-<main id="pair" class="view" hidden>
-  <h1>端末の登録</h1>
-  <label for="code">PCの登録コード（6桁）</label>
+<main id="pair" class="view narrow" hidden>
+  <h1>この端末を登録</h1>
+  <label for="code">PCに表示された6桁のコード</label>
   <input id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]*">
   <label for="label">この端末の名前</label>
-  <input id="label" maxlength="32" value="スマホ">
+  <input id="label" maxlength="32">
   <button id="pairBtn" class="primary" type="button">登録</button>
   <p id="pairMsg" class="msg" role="status"></p>
 </main>
 
-<main id="ctl" class="view" hidden>
-  <h1 id="node"></h1>
-  <div class="band pv"><span class="tag">プレビュー</span><span id="pv"></span></div>
-  <div class="band pg"><span class="tag">本番</span><span id="pg"></span><span id="tr" class="tr" hidden>切替中</span></div>
+<div id="app" hidden>
+  <nav id="tabs">
+    <button id="tabCtl" type="button">コントローラー</button>
+    <button id="tabCam" type="button">カメラ<span id="live" class="live" hidden>送信中</span></button>
+  </nav>
   <p id="msg" class="msg" role="status"></p>
-  <h2>カメラ</h2>
-  <div id="inputs" class="list"></div>
-  <h2>シーン</h2>
-  <div id="scenes" class="list"></div>
-  <button id="take" class="take" type="button">本番に反映</button>
-  <button id="cut" class="cut" type="button">カット</button>
-  <button id="logout" class="logout" type="button">この端末の登録を解除</button>
-</main>
+
+  <main id="ctl" class="view" hidden>
+    <section class="main">
+      <div class="frame pg"><canvas id="program" width="640" height="360"></canvas><span class="tag">本番</span><span id="tr" class="tr" hidden>切替中</span></div>
+      <p id="pg" class="names"></p>
+      <div id="confirm" hidden>
+        <p class="names"><span class="tag pv">プレビュー</span><span id="pv"></span></p>
+        <div class="pair"><button id="take" class="take" type="button">本番に反映</button><button id="cut" type="button">カット</button></div>
+      </div>
+      <div id="scenes" class="scenes"></div>
+    </section>
+    <section id="inputs" class="tiles"></section>
+  </main>
+
+  <main id="cam" class="view narrow" hidden>
+    <div class="frame"><video id="self" muted playsinline autoplay></video></div>
+    <select id="device" aria-label="カメラ" hidden></select>
+    <div class="pair">
+      <button id="start" class="primary" type="button">送信を開始</button>
+      <button id="stop" class="stop" type="button" hidden>停止</button>
+      <button id="flip" type="button" hidden>前後を切り替え</button>
+    </div>
+    <p id="camMsg" class="msg" role="status"></p>
+    <button id="logout" class="logout" type="button">この端末の登録を解除</button>
+  </main>
+</div>
+
+<div id="zoom" hidden>
+  <div class="bar"><span id="zoomName"></span><button id="zoomReset" type="button">全体</button><button id="zoomClose" type="button">閉じる</button></div>
+  <div id="stage"><canvas id="large" width="960" height="540"></canvas></div>
+  <div class="bar"><button id="zoomOut" type="button" aria-label="縮小">－</button><span id="zoomRate"></span><button id="zoomIn" type="button" aria-label="拡大">＋</button></div>
+</div>
 </body>
 </html>

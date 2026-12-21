@@ -105,7 +105,10 @@ internal static class Program
         {
             Name = Opt(a, "--name") ?? profile.Name,
             Role = role,
-            Mode = Opt(a, "--mode") is { } mode ? Enum.Parse<OperatingMode>(mode, ignoreCase: true) : profile.Mode,
+            // Test scripts state what they want: without these flags the program changes only by take/cut.
+            ConfirmBeforeProgram = !Flag(a, "--instant") && (test || profile.ConfirmBeforeProgram),
+            AutoUseReceived = Flag(a, "--auto-use") || (!test && profile.AutoUseReceived),
+            TestSourcesAllowed = !Flag(a, "--ask-send"),
             TestProfile = test || profile.TestProfile,
             ControlPort = int.TryParse(Opt(a, "--control-port"), out var cp) ? cp : (test ? 0 : profile.ControlPort),
             MediaPort = int.TryParse(Opt(a, "--media-port"), out var mp) ? mp : (test ? 0 : profile.MediaPort),

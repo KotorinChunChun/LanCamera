@@ -66,6 +66,15 @@ public sealed record Scene(string Id, string Name, LayoutKind Layout, IReadOnlyL
 public static class Layouts
 {
     public const int MaxLayers = 16;
+    public const int AutoCapacity = 4;
+
+    /// <summary>Automatic layout for a number of used inputs (v0.1.0 design 2).</summary>
+    public static LayoutKind Auto(int count) => count switch
+    {
+        <= 1 => LayoutKind.Single,
+        2 => LayoutKind.SplitLeftRight,
+        _ => LayoutKind.Grid2x2,
+    };
 
     public static IReadOnlyList<SceneLayer> Build(LayoutKind kind, IReadOnlyList<InputRef> inputs, IReadOnlyList<SceneLayer>? keepAdjustFrom = null)
     {

@@ -95,6 +95,8 @@ public sealed class CompositionEngine : IDisposable
     internal bool HasHeadroom => Stopwatch.GetTimestamp() >= Volatile.Read(ref _pressureUntil);
     internal volatile bool CpuSaturated;
 
+    internal bool IsRenderThread => Thread.CurrentThread == _thread;
+
     public void Start() => _thread.Start();
 
     public void RegisterFeed(InputRef input, IFrameFeed feed)

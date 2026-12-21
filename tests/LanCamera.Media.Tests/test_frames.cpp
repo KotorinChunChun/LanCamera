@@ -39,6 +39,57 @@ LCM_TEST("frame.bgra_roundtrip") {
     for (int c = 0; c < 3; ++c) LCM_CHECK_MSG(std::abs(out[(h / 2 * w + w / 2) * 4 + c] - bgra[c]) <= 4, "channel %d: %d vs %d", c, out[(h / 2 * w + w / 2) * 4 + c], bgra[c]);
 }
 
+LCM_TEST("frame.jpeg_roundtrip_is_marked_received") {
+    const int w = 640, h = 360;
+    std::vector<uint8_t> bgra(w * h * 4);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            uint8_t* p = &bgra[(y * w + x) * 4];
+            const bool left = x < w / 2;
+            p[0] = left ? 40 : 200; p[1] = left ? 160 : 60; p[2] = left ? 220 : 30; p[3] = 255;
+        }
+    std::vector<uint8_t> jpg(w * h);
+    int32_t size = 0;
+    LCM_CHECK_HR(lcm_jpeg_from_bgra(bgra.data(), w * 4, w, h, 80, jpg.data(), static_cast<int32_t>(jpg.size()), &size));
+    LCM_CHECK_MSG(size > 500 && size < 60000, "size %d", size);
+    lcm_frame* f = nullptr;
+    LCM_CHECK_HR(lcm_frame_from_jpeg(jpg.data(), size, &f));
+    lcm_frame_info info{};
+    LCM_CHECK_HR(lcm_frame_get_info(f, &info));
+    LCM_CHECK(info.width == w && info.height == h && (info.flags & LCM_FRAME_FLAG_DECODED) != 0);
+    int32_t again = 0;
+    LCM_CHECK_HR(lcm_jpeg_from_frame(f, 320, 180, 70, jpg.data(), static_cast<int32_t>(jpg.size()), &again));
+    LCM_CHECK(again > 300 && again < size);
+    std::vector<uint8_t> out(w * h * 4);
+    LCM_CHECK_HR(lcm_frame_to_bgra(f, out.data(), w * 4, w, h));
+    lcm_frame_release(f);
+    for (int x : {w / 4, w * 3 / 4})
+        for (int c = 0; c < 3; ++c) {
+            const size_t at = (static_cast<size_t>(h) / 2 * w + x) * 4 + c;
+            LCM_CHECK_MSG(std::abs(out[at] - bgra[at]) <= 8, "x %d channel %d: %d vs %d", x, c, out[at], bgra[at]);
+        }
+    LCM_CHECK(FAILED(lcm_jpeg_from_bgra(bgra.data(), w * 4, w, h, 80, jpg.data(), 200, &size))); // never past the buffer
+}
+
+LCM_TEST("frame.jpeg_rejects_bad_input") {
+    lcm_frame* f = nullptr;
+    const uint8_t text[] = "not a picture at all";
+    LCM_CHECK(FAILED(lcm_frame_from_jpeg(text, sizeof(text), &f)) && f == nullptr);
+    std::vector<uint8_t> bgra(2048 * 64 * 4, 90), jpg(2048 * 64 * 4);
+    int32_t size = 0;
+    LCM_CHECK_HR(lcm_jpeg_from_bgra(bgra.data(), 2048 * 4, 2048, 64, 80, jpg.data(), static_cast<int32_t>(jpg.size()), &size));
+    LCM_CHECK(FAILED(lcm_frame_from_jpeg(jpg.data(), size, &f)) && f == nullptr); // larger than allowed
+    LCM_CHECK_HR(lcm_jpeg_from_bgra(bgra.data(), 640 * 4, 640, 64, 80, jpg.data(), static_cast<int32_t>(jpg.size()), &size));
+    for (int cut = 1; cut < 200; cut += 7) { // truncated or damaged data must fail or decode, never crash
+        lcm_frame* t = nullptr;
+        if (SUCCEEDED(lcm_frame_from_jpeg(jpg.data(), cut, &t))) lcm_frame_release(t);
+        std::vector<uint8_t> bad(jpg.begin(), jpg.begin() + size);
+        bad[static_cast<size_t>(cut) % bad.size()] ^= 0x5A;
+        t = nullptr;
+        if (SUCCEEDED(lcm_frame_from_jpeg(bad.data(), size, &t))) lcm_frame_release(t);
+    }
+}
+
 LCM_TEST("vcam.padded_snapshot_survives_next_read") {
     lcm_vcam_reader* r = nullptr;
     lcm_vcam_writer* w = nullptr;

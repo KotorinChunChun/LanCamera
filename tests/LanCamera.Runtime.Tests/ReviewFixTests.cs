@@ -91,10 +91,4 @@ public class ReviewFixTests
         Assert.False(gate.Enter("B", second));
         Assert.True(gate.Enter("B", 2 * second));
     }
-
-    [Fact]
-    public void Default_mode_is_shared()
-    {
-        Assert.Equal(OperatingMode.Shared, new NodeProfile().Mode);
-    }
 }

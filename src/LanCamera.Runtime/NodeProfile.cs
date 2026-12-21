@@ -12,14 +12,6 @@ public enum NodeRole
     Both,
 }
 
-public enum OperatingMode
-{
-    /// <summary>Dedicated PC: auto-start, capture prepared in advance.</summary>
-    Dedicated,
-    /// <summary>Shared business PC: tray resident, capture only while in use.</summary>
-    Shared,
-}
-
 public sealed record BrokerSettings
 {
     public bool Enabled { get; init; }
@@ -38,7 +30,10 @@ public sealed record NodeProfile
 {
     public string Name { get; init; } = "LanCamera";
     public NodeRole Role { get; init; } = NodeRole.Both;
-    public OperatingMode Mode { get; init; } = OperatingMode.Shared;
+    /// <summary>本番前に確認する: the program changes only by 本番に反映. Off: it follows by itself.</summary>
+    public bool ConfirmBeforeProgram { get; init; }
+    /// <summary>Cameras of other PCs and browsers are used when they arrive for the first time.</summary>
+    public bool AutoUseReceived { get; init; } = true;
     /// <summary>Loopback-only test profile: binds and connects only to 127.0.0.1/::1, no discovery, no external broker.</summary>
     public bool TestProfile { get; init; }
     public int ControlPort { get; init; } = 47600;
@@ -53,6 +48,7 @@ public sealed record NodeProfile
     public bool PhysicalCamerasEnabled { get; init; } = true;
     public List<string> AllowedCameraKeys { get; init; } = [];
     public List<TestSourceSettings> TestSources { get; init; } = [];
+    public bool TestSourcesAllowed { get; init; } = true;
     /// <summary>Virtual camera channel for program output (only one node per PC should use "LanCamera").</summary>
     public string? OutputChannel { get; init; } = "LanCamera";
     public bool RegisterVirtualCamera { get; init; } = true;
@@ -60,7 +56,6 @@ public sealed record NodeProfile
     public int ReceiveBudgetKbps { get; init; } = 20000;
     public List<PeerEndpoint> ManualPeers { get; init; } = [];
     public BrokerSettings Broker { get; init; } = new();
-    public List<string> Subscriptions { get; init; } = [];
 
     [JsonIgnore]
     public IPAddress BindAddress => TestProfile ? IPAddress.Loopback : IPAddress.Any;

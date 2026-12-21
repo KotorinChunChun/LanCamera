@@ -13,6 +13,8 @@ public sealed class NodeHost : IAsyncDisposable
     private readonly LanCameraNode _node;
     private LanCamera.Remote.RemoteControlHost? _remote;
     private RemoteBridge? _bridge;
+    private readonly SemaphoreSlim _remoteGate = new(1, 1);
+    private IDisposable? _view;
 
     public NodeHost(LanCameraNode node)
     {
@@ -23,38 +25,99 @@ public sealed class NodeHost : IAsyncDisposable
     public string? RemoteUrl => _remote?.Url?.ToString();
     public LanCamera.Remote.RemoteControlHost? Remote => _remote;
 
+    /// <summary>Starts the browser page when it was enabled before.</summary>
+    public Task StartAsync() => _node.Profile.RemoteControlEnabled ? EnableRemoteAsync() : Task.CompletedTask;
+
     /// <summary>
-    /// Starts the phone control page when enabled. Test profiles bind loopback only (HTTP allowed there for the
-    /// in-app browser check); normal profiles bind the configured address with HTTPS only.
+    /// Turns the browser page on now and for the next starts. Test profiles bind loopback only (HTTP allowed there
+    /// for the in-app browser check); normal profiles bind the configured address with HTTPS only.
     /// </summary>
-    public async Task StartAsync()
+    public async Task<bool> EnableRemoteAsync()
     {
-        if (!_node.Profile.RemoteControlEnabled || _node.Switcher is null) return;
-        _bridge = new RemoteBridge(_node);
-        var test = _node.Profile.TestProfile;
-        _remote = new LanCamera.Remote.RemoteControlHost(_bridge, new LanCamera.Remote.RemoteServerOptions
+        if (_node.Switcher is null)
         {
-            DataDirectory = Path.Combine(_node.DataDirectory, "remote"),
-            BindAddress = test ? System.Net.IPAddress.Loopback : _node.Profile.BindAddress,
-            Port = _node.Profile.RemotePort,
-            AllowInsecureLoopbackHttp = test && _node.Profile.RemoteInsecureLoopbackHttp,
-        });
+            RemoteError = "この端末は送信だけのため、ブラウザーを追加できません。";
+            return false;
+        }
+        await _remoteGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            await _remote.StartAsync().ConfigureAwait(false);
+            if (_remote is not null) return true;
+            RemoteError = null;
+            var bridge = new RemoteBridge(_node);
+            var test = _node.Profile.TestProfile;
+            var remote = new LanCamera.Remote.RemoteControlHost(bridge, new LanCamera.Remote.RemoteServerOptions
+            {
+                DataDirectory = Path.Combine(_node.DataDirectory, "remote"),
+                BindAddress = test ? System.Net.IPAddress.Loopback : _node.Profile.BindAddress,
+                Port = _node.Profile.RemotePort,
+                AllowInsecureLoopbackHttp = test && _node.Profile.RemoteInsecureLoopbackHttp,
+            });
+            try
+            {
+                await remote.StartAsync().ConfigureAwait(false);
+            }
+            catch (Exception ex) when (PortUnavailableException.FindBindFailure(ex) is { } se)
+            {
+                // The page is optional: a busy port disables it, video and the main window keep working.
+                RuntimeLog.Warn($"browser page port {_node.Profile.RemotePort}/tcp unavailable: {se.SocketErrorCode}");
+                RemoteError = PortUnavailableException.Describe("TCP", _node.Profile.RemotePort, "ブラウザー用のページ", se.SocketErrorCode);
+                await remote.DisposeAsync().ConfigureAwait(false);
+                bridge.Dispose();
+                return false;
+            }
+            (_remote, _bridge) = (remote, bridge);
+            if (!_node.Profile.RemoteControlEnabled) _node.UpdateProfile(p => p with { RemoteControlEnabled = true });
+            RuntimeLog.Info($"browser page {remote.Url}");
+            return true;
         }
-        catch (Exception ex) when (PortUnavailableException.FindBindFailure(ex) is { } se)
+        finally
         {
-            // The phone page is optional: a busy port disables it, video and the main window keep working.
-            RuntimeLog.Warn($"remote control port {_node.Profile.RemotePort}/tcp unavailable: {se.SocketErrorCode}");
-            RemoteError = PortUnavailableException.Describe("TCP", _node.Profile.RemotePort, "スマホ操作ページ", se.SocketErrorCode);
-            await _remote.DisposeAsync().ConfigureAwait(false);
-            _remote = null;
-            _bridge.Dispose();
-            _bridge = null;
-            return;
+            _remoteGate.Release();
         }
-        RuntimeLog.Info($"remote control page {_remote.Url}");
+    }
+
+    /// <summary>Turns the page off; registered browsers stay registered.</summary>
+    public async Task DisableRemoteAsync()
+    {
+        await _remoteGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            _node.UpdateProfile(p => p with { RemoteControlEnabled = false });
+            RemoteError = null;
+            await StopRemoteAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            _remoteGate.Release();
+        }
+    }
+
+    private async Task StopRemoteAsync()
+    {
+        var (remote, bridge) = (_remote, _bridge);
+        (_remote, _bridge) = (null, null);
+        if (remote is not null) await remote.DisposeAsync().ConfigureAwait(false);
+        bridge?.Dispose();
+    }
+
+    /// <summary>Addresses other devices can open, the most likely one first (real adapters with a default route).</summary>
+    public IReadOnlyList<Uri> RemoteAddresses()
+    {
+        if (_remote?.Url is not { } url) return [];
+        if (_node.Profile.TestProfile) return [url];
+        return [.. NetworkInventory.Enumerate()
+            .Where(i => i.IsUp && i.Type is not (LocalLinkType.Loopback or LocalLinkType.Virtual))
+            .OrderByDescending(i => i.CarriesDefaultRoute)
+            .SelectMany(i => i.Addresses.Where(a => a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork && !a.ToString().StartsWith("169.254.", StringComparison.Ordinal)))
+            .Distinct().Select(a => new UriBuilder(url) { Host = a.ToString() }.Uri)];
+    }
+
+    /// <summary>Text of the QR code: the one-time code is in the fragment, which browsers never send or log on the way.</summary>
+    public static string RegistrationLink(Uri address, string code)
+    {
+        ArgumentNullException.ThrowIfNull(address);
+        return $"{address.GetLeftPart(UriPartial.Path)}#c={code}";
     }
 
     /// <summary>Why the phone page is not running although it is enabled (null when running or disabled).</summary>
@@ -132,6 +195,22 @@ public sealed class NodeHost : IAsyncDisposable
                     var sel = InputRef.TryParse(S("input"), out var r) ? r : throw new FormatException("bad input ref");
                     return Switch(new SelectCameraCommand(reqId, CommandSource.Api, sel), [sel]);
                 }
+            case "use":
+                return Switch(new UseInputCommand(reqId, CommandSource.Api, Ref("input"), cmd["on"]?.GetValue<bool>() ?? true));
+            case "layout":
+                return Switch(new SetLayoutCommand(reqId, CommandSource.Api, S("layout") == "auto" ? null : Enum.Parse<LayoutKind>(S("layout"), true)));
+            case "crop":
+                return Switch(new AdjustInputCommand(reqId, CommandSource.Api, Ref("input"), new RectF(F("x", 0), F("y", 0), F("w", 1), F("h", 1)), null));
+            case "confirm":
+                _node.SetConfirmBeforeProgram(cmd["on"]?.GetValue<bool>() ?? true);
+                return "ok";
+            case "view":
+                // Like opening (on) or closing (off) the main window.
+                _view?.Dispose();
+                _view = cmd["on"]?.GetValue<bool>() ?? true ? _node.BeginViewing() : null;
+                return "ok";
+            case "inputs":
+                return _node.Inputs().Select(i => new { input = i.Input.ToString(), kind = i.Kind.ToString(), i.Name, i.State });
             case "save":
                 return Switch(new SavePreviewCommand(reqId, CommandSource.Api, cmd["sceneId"]?.GetValue<string>(), cmd["name"]?.GetValue<string>()));
             case "take":
@@ -161,14 +240,21 @@ public sealed class NodeHost : IAsyncDisposable
             case "remote-pair":
                 {
                     var c = _remote?.OpenPairing(TimeSpan.FromSeconds(cmd["seconds"]?.GetValue<int>() ?? 120)) ?? throw new InvalidOperationException("remote control disabled");
-                    return new { code = c.Code, expiresAt = c.ExpiresAt, url = RemoteUrl, fingerprint = _remote.CertificateFingerprint };
+                    return new { code = c.Code, expiresAt = c.ExpiresAt, url = RemoteUrl, link = RegistrationLink(_remote.Url!, c.Code), fingerprint = _remote.CertificateFingerprint };
                 }
+            case "remote-devices":
+                return _remote?.Devices;
+            case "remote-roles":
+                return _remote?.SetRoles(S("browser"), Enum.Parse<LanCamera.Remote.BrowserRoles>(S("roles"), true));
+            case "remote-revoke":
+                return _remote?.Revoke(S("browser"));
             case "quit":
                 return "quit";
             default:
                 throw new ArgumentException("unknown cmd " + name);
         }
 
+        InputRef Ref(string k) => InputRef.TryParse(S(k), out var r) ? r : throw new FormatException("bad input ref");
         float F(string k, float d) => cmd[k]?.GetValue<float>() ?? d;
     }
 
@@ -210,6 +296,10 @@ public sealed class NodeHost : IAsyncDisposable
             Wanted = _node.Wanted.Select(i => i.ToString()),
             ActiveInputs = _node.ActiveInputs.Select(i => i.ToString()),
             Remote = _node.RemoteInputs(),
+            Browsers = _node.BrowserInputs(),
+            snap?.Instant,
+            snap?.Pending,
+            Layout = snap?.Program.Layout.ToString(),
             Program = snap?.Program.Inputs.Select(i => i.ToString()),
             Preview = snap?.Preview.Inputs.Select(i => i.ToString()),
             ProgramScene = snap?.Program.Name,
@@ -223,7 +313,8 @@ public sealed class NodeHost : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        if (_remote is not null) await _remote.DisposeAsync().ConfigureAwait(false);
-        _bridge?.Dispose();
+        _view?.Dispose();
+        await StopRemoteAsync().ConfigureAwait(false);
+        _remoteGate.Dispose();
     }
 }

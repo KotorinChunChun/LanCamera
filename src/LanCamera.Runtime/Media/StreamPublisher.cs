@@ -350,6 +350,13 @@ public sealed class RemoteInputFeed : IFrameFeed, IDisposable
 
     public VideoFrame? AcquireLatest() => _latest.Acquire();
 
+    /// <summary>A browser without H.264 sends finished pictures. They must carry the received-video mark.</summary>
+    internal void PublishDecoded(VideoFrame frame)
+    {
+        if (!frame.IsDerived) throw new ArgumentException("only received pictures", nameof(frame));
+        if (!_disposed) _latest.Publish(frame);
+    }
+
     /// <summary>Called on the socket thread: copies and enqueues only.</summary>
     public void Push(ReadOnlySpan<byte> accessUnit, long capture100ns, long sequence, bool keyframe = false)
     {

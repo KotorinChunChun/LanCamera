@@ -28,7 +28,7 @@
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
-      <AdditionalDependencies>$(OutDir)LanCamera.Media.lib;mfplat.lib;mf.lib;mfreadwrite.lib;mfuuid.lib;d3d11.lib;dxgi.lib;d3dcompiler.lib;ole32.lib;oleaut32.lib;propsys.lib;strmiids.lib;cfgmgr32.lib;gdi32.lib;user32.lib;advapi32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>$(OutDir)LanCamera.Media.lib;windowscodecs.lib;mfplat.lib;mf.lib;mfreadwrite.lib;mfuuid.lib;d3d11.lib;dxgi.lib;d3dcompiler.lib;ole32.lib;oleaut32.lib;propsys.lib;strmiids.lib;cfgmgr32.lib;gdi32.lib;user32.lib;advapi32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>

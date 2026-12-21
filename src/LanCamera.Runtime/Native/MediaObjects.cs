@@ -85,6 +85,23 @@ public sealed unsafe class VideoFrame : IDisposable
             Lcm.Check(Lcm.lcm_frame_to_bgra(Handle, p, dstStride, dstWidth, dstHeight), "lcm_frame_to_bgra");
     }
 
+    /// <summary>Decodes a JPEG received from a browser; the frame is marked as received video (never sendable).</summary>
+    public static VideoFrame FromJpeg(ReadOnlySpan<byte> data)
+    {
+        fixed (byte* p = data)
+        {
+            Lcm.Check(Lcm.lcm_frame_from_jpeg(p, data.Length, out var h), "lcm_frame_from_jpeg");
+            return new VideoFrame(h);
+        }
+    }
+
+    /// <summary>Scaled JPEG of this frame for the browser page.</summary>
+    public byte[] ToJpeg(int width, int height, int quality) => Jpeg.Encode(width, height, (dst, capacity) =>
+    {
+        Lcm.Check(Lcm.lcm_jpeg_from_frame(Handle, width, height, quality, (byte*)dst, capacity, out var size), "lcm_jpeg_from_frame");
+        return size;
+    });
+
     public MeterReading ReadMeter(Core.RectF? region = null)
     {
         Lcm.MeterResult r;
@@ -104,6 +121,36 @@ public sealed unsafe class VideoFrame : IDisposable
     {
         var h = Interlocked.Exchange(ref _handle, 0);
         if (h != 0) Lcm.lcm_frame_release(h);
+    }
+}
+
+internal static unsafe class Jpeg
+{
+    public static byte[] Encode(int width, int height, Func<nint, int, int> encode)
+    {
+        // Noise at high quality stays below two bytes per pixel in 4:2:0; the native side fails rather than overruns.
+        var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(width * height * 2 + 4096);
+        try
+        {
+            fixed (byte* p = buffer) return buffer.AsSpan(0, encode((nint)p, buffer.Length)).ToArray();
+        }
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    public static byte[] FromBgra(ReadOnlySpan<byte> bgra, int stride, int width, int height, int quality)
+    {
+        fixed (byte* p = bgra)
+        {
+            var src = (nint)p;
+            return Encode(width, height, (dst, capacity) =>
+            {
+                Lcm.Check(Lcm.lcm_jpeg_from_bgra((byte*)src, stride, width, height, quality, (byte*)dst, capacity, out var size), "lcm_jpeg_from_bgra");
+                return size;
+            });
+        }
     }
 }
 

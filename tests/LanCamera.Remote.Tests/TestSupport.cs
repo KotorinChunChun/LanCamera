@@ -28,6 +28,20 @@ internal sealed class TestTarget : IRemoteControlTarget
     }
 
     public string NodeName => "試験PC";
+    public IRemoteVideoSource? Video { get; init; }
+    public List<FakeCamera> Cameras { get; } = [];
+    public List<string> Forgotten { get; } = [];
+    public bool CamerasFull { get; set; }
+
+    public IBrowserCamera? OpenBrowserCamera(string browserId, string label, Action requestKeyframe)
+    {
+        if (CamerasFull) return null;
+        var camera = new FakeCamera(requestKeyframe);
+        Cameras.Add(camera);
+        return camera;
+    }
+
+    public void ForgetBrowser(string browserId) => Forgotten.Add(browserId);
     public string DeviceId { get; }
     public Switcher Switcher { get; }
     public event Action? Changed;

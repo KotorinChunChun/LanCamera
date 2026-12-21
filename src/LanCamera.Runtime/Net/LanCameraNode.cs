@@ -18,6 +18,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
 {
     private readonly object _gate = new();
     private readonly CancellationTokenSource _cts = new();
+    private volatile bool _stopping;
     private readonly ConcurrentDictionary<string, PeerSession> _sessions = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, PeerLink> _links = new(StringComparer.Ordinal);
     private readonly Dictionary<(string Key, string Quality), StreamPublisher> _publishers = [];
@@ -50,19 +51,19 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         Trust.PeerRevoked += OnPeerRevoked;
         Subscriptions = new SubscriptionRegistry(Identity.DeviceId);
         Sources = new LocalSourceManager(Profile.TestProfile, // test generators are never sendable outside test profiles
-            Profile.AllowedCameraKeys, OriginBase(Identity.DeviceId));
+            Profile.AllowedCameraKeys, OriginBase(Identity.DeviceId)) { TestSourcesAllowed = Profile.TestSourcesAllowed };
         Scenes = new SceneStore(Path.Combine(dataDirectory, "scenes.json"));
         Scenes.Load();
         if (Profile.Role != NodeRole.Sender)
         {
-            Switcher = new Switcher(Switcher.EmptyScene, Scenes, i => Composition?.IsReady(i) ?? false);
+            Switcher = new Switcher(Switcher.EmptyScene with { Transition = Transition.DefaultFade }, Scenes, i => Composition?.IsReady(i) ?? false)
+                { Instant = !Profile.ConfirmBeforeProgram };
             Composition = new CompositionEngine(Switcher, new CompositionOptions { OutputChannel = Profile.OutputChannel });
             Switcher.StateChanged += snap =>
             {
                 // Whatever placed an input in the preview (desktop, hotkey, phone, API) is received now so the
                 // following Take is ready, and whatever is on program (or fading in/out) keeps being received even
-                // if the user unticks it (review R1). These scene inputs are NOT added to the user's explicit list,
-                // so they are neither persisted nor restored at the next start (review R2).
+                // if the user unticks it (review R1).
                 var scene = SceneInputs(snap);
                 bool changed;
                 lock (_gate)
@@ -70,8 +71,13 @@ public sealed partial class LanCameraNode : IAsyncDisposable
                     changed = !scene.SetEquals(_sceneInputs);
                     if (changed) _sceneInputs = scene;
                 }
-                if (changed) ApplyWanted();
+                if (changed)
+                {
+                    // A finished fade releases inputs from the render clock: closing a camera there would stall the output.
+                    if (Composition!.IsRenderThread) ApplySoon(); else ApplyWanted();
+                }
                 ReplanQuality();
+                SaveOutputSoon();
             };
         }
     }
@@ -144,17 +150,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
 
         Composition?.Start();
         StartVirtualCamera();
-        // Dedicated PC: prepare last session's inputs in advance. Shared business PC: capture nothing until the
-        // user (or a scene) asks for it again (design 2: 未使用時の撮影停止; review R2). The saved list is kept.
-        if (Profile.Mode == OperatingMode.Dedicated)
-        {
-            foreach (var s in Profile.Subscriptions)
-                if (InputRef.TryParse(s, out var r)) _wanted.Add(r);
-        }
-        else if (Profile.Subscriptions.Count > 0)
-        {
-            RuntimeLog.Info($"shared mode: {Profile.Subscriptions.Count} saved input(s) not restored at start");
-        }
+        RestoreOutput(); // what was used last time, with order, layout and crops (v0.1.0)
         foreach (var (id, ep) in LoadKnownEndpoints())
             if (Trust.TryGet(id, out _)) EnsureLink(id).AddEndpoint(ep, EndpointSource.Known);
         foreach (var p in Profile.ManualPeers) EnsureLink(p.DeviceId).AddEndpoint(p.Host, p.Port, EndpointSource.Manual);
@@ -225,6 +221,8 @@ public sealed partial class LanCameraNode : IAsyncDisposable
                 PtzPeers = Profile.PtzPeers.Where(id => id != deviceId).ToList() };
             Profile.Save(ProfilePath);
         }
+        _peerInputs.TryRemove(deviceId, out _);
+        ForgetInputs(i => i.DeviceId == deviceId);
         if (_links.TryRemove(deviceId, out var link)) link.Dispose();
         if (_known.TryRemove(deviceId, out _))
         {
@@ -363,7 +361,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
     }
 
     /// <summary>Only sources that pass the send policy are ever advertised. Received inputs never are.</summary>
-    private List<AdvertisedInput> AdvertisedInputs()
+    internal List<AdvertisedInput> AdvertisedInputs()
     {
         if (Profile.Role == NodeRole.Receiver || SendingStopped) return [];
         return Sources.Sources
@@ -381,6 +379,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
             if (d is null || !d.Allowed) EndInput(s.Key, d?.Reason ?? "absent");
         }
         _ = BroadcastInputsAsync();
+        ApplySoon(); // a camera that came (back) is captured when it is used or viewed
         Changed?.Invoke();
     }
 
@@ -411,6 +410,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
                         _peerInputs[s.Connection.RemoteDeviceId] = h.Inputs ?? [];
                         Changed?.Invoke();
                         ResubscribePeer(s.Connection.RemoteDeviceId);
+                        OnPeerInputs(s.Connection.RemoteDeviceId);
                         break;
                     }
                 case MessageTypes.Inputs:
@@ -419,6 +419,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
                         _peerInputs[s.Connection.RemoteDeviceId] = b?.Inputs ?? [];
                         Changed?.Invoke();
                         ResubscribePeer(s.Connection.RemoteDeviceId);
+                        OnPeerInputs(s.Connection.RemoteDeviceId);
                         break;
                     }
                 case MessageTypes.Subscribe:
@@ -748,8 +749,6 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         {
             _wanted.Clear();
             foreach (var i in inputs) if (i.DeviceId != Identity.DeviceId || Sources.Find(i.CameraKey) is not null) _wanted.Add(i);
-            Profile = Profile with { Subscriptions = _wanted.Select(w => w.ToString()).ToList() };
-            Profile.Save(ProfilePath);
         }
         ApplyWanted();
     }
@@ -796,7 +795,6 @@ public sealed partial class LanCameraNode : IAsyncDisposable
     /// </summary>
     private void ApplyWanted()
     {
-        if (Composition is null) return;
         lock (_applyGate) ApplyWantedCore();
         ReplanQuality();
         Changed?.Invoke();
@@ -804,9 +802,10 @@ public sealed partial class LanCameraNode : IAsyncDisposable
 
     private void ApplyWantedCore()
     {
-        if (Composition is null) return;
+        if (_stopping) return;
         HashSet<InputRef> wanted;
         lock (_gate) wanted = [.. _wanted.Union(_sceneInputs)];
+        wanted.UnionWith(ViewedInputs());
         // Local inputs: one capture shared with sending (提案3).
         foreach (var w in wanted.Where(w => w.DeviceId == Identity.DeviceId))
         {
@@ -818,7 +817,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
                 try { _localLeases[w.CameraKey] = src.Acquire(); }
                 catch (NativeMediaException ex) { RuntimeLog.Error($"local input {w.CameraKey}", ex); continue; }
             }
-            Composition.RegisterFeed(w, src);
+            Composition?.RegisterFeed(w, src);
         }
         foreach (var key in _localLeases.Keys.ToList())
         {
@@ -828,10 +827,11 @@ public sealed partial class LanCameraNode : IAsyncDisposable
             {
                 if (_localLeases.Remove(key, out var lease)) lease.Dispose();
             }
-            Composition.UnregisterFeed(r);
+            Composition?.UnregisterFeed(r);
         }
-        // Remote inputs.
-        foreach (var w in wanted.Where(w => w.DeviceId != Identity.DeviceId))
+        if (Composition is null) return; // sender only: nothing is received
+        // Remote inputs. Browser cameras come to us by themselves and register their own feed.
+        foreach (var w in wanted.Where(w => w.DeviceId != Identity.DeviceId && !IsBrowser(w)))
         {
             RemoteInput r;
             lock (_gate)
@@ -1010,6 +1010,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
             if (Profile.PhysicalCamerasEnabled && (resumed || Stopwatch.GetElapsedTime(lastEnum) > TimeSpan.FromSeconds(5)))
             {
                 lastEnum = Stopwatch.GetTimestamp();
+                if (IsViewed) ApplySoon(); // a camera that could not be opened (busy, starting) is tried again
                 try { Sources.RefreshCameras(); } catch (Exception ex) when (ex is not OutOfMemoryException) { RuntimeLog.Error("enumerate", ex); }
             }
             try
@@ -1135,7 +1136,11 @@ public sealed partial class LanCameraNode : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        SaveOutput();
+        _saveTimer?.Dispose();
+        _stopping = true;
         _cts.Cancel();
+        lock (_applyGate) { } // a pass that already started finishes before inputs are released
         _vcam?.Dispose();
         if (_housekeeping is not null) { try { await _housekeeping.ConfigureAwait(false); } catch (OperationCanceledException) { } }
         StopDiscovery();
@@ -1155,6 +1160,13 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         }
         foreach (var p in pubs) StopPublication(p);
         Composition?.Dispose();
+        List<BrowserInput> browsers;
+        lock (_gate)
+        {
+            browsers = [.. _browserInputs.Values];
+            _browserInputs.Clear();
+        }
+        foreach (var b in browsers) b.Dispose();
         lock (_gate)
         {
             foreach (var l in _localLeases.Values) l.Dispose();

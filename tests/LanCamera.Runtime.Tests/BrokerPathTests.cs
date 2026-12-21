@@ -19,7 +19,7 @@ public sealed class BrokerPathTests
         var root = Directory.CreateTempSubdirectory();
         try
         {
-            var profile = new NodeProfile { Role = NodeRole.Sender, TestProfile = true,
+            var profile = new NodeProfile { AutoUseReceived = false, ConfirmBeforeProgram = true, Role = NodeRole.Sender, TestProfile = true,
                 OutputChannel = null, ControlPort = 0, MediaPort = 0 };
             await using var a = new LanCameraNode(Path.Combine(root.FullName, "a"), profile);
             await using var b = new LanCameraNode(Path.Combine(root.FullName, "b"), profile);
@@ -59,7 +59,7 @@ public sealed class BrokerPathTests
         var root = Directory.CreateTempSubdirectory();
         try
         {
-            var profile = new NodeProfile { Role = NodeRole.Receiver, TestProfile = true,
+            var profile = new NodeProfile { AutoUseReceived = false, ConfirmBeforeProgram = true, Role = NodeRole.Receiver, TestProfile = true,
                 OutputChannel = null, ControlPort = 0, MediaPort = 0, DefaultQuality = QualityProfile.P540.Name };
             await using var a = new LanCameraNode(Path.Combine(root.FullName, "a"), profile with
             {

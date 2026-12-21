@@ -39,10 +39,15 @@ internal sealed class BrowserRegistry
         public DateTimeOffset LastSeen { get; set; }
         public DateTimeOffset LastSeenPersisted { get; set; }
 
+        public BrowserRoles Roles { get; set; } = BrowserRoles.Both;
+
+        /// <summary>Cancelled (and replaced) when the PC changes the roles: ends the video connections.</summary>
+        public CancellationTokenSource RolesChanged { get; set; } = new();
+
         /// <summary>Cancelled when the browser is revoked or logs out: ends its SSE streams.</summary>
         public CancellationTokenSource Revoked { get; } = new();
 
-        public RegisteredBrowser ToPublic() => new(Id, Label, RegisteredAt, LastSeen, ExpiresAt);
+        public RegisteredBrowser ToPublic() => new(Id, Label, RegisteredAt, LastSeen, ExpiresAt, Roles);
     }
 
     public IReadOnlyList<RegisteredBrowser> List()
@@ -68,6 +73,7 @@ internal sealed class BrowserRegistry
                     {
                         Id = b.Id, TokenHash = b.TokenHash, Label = b.Label ?? "", RegisteredAt = b.RegisteredAt,
                         ExpiresAt = b.ExpiresAt, LastSeen = b.LastSeen, LastSeenPersisted = b.LastSeen,
+                        Roles = b.Roles is { } roles ? (BrowserRoles)roles & BrowserRoles.Both : BrowserRoles.Both,
                     };
                 }
             }
@@ -159,6 +165,29 @@ internal sealed class BrowserRegistry
         return true;
     }
 
+    public bool SetRoles(string id, BrowserRoles roles)
+    {
+        CancellationTokenSource old;
+        lock (_gate)
+        {
+            var e = _byHash.Values.FirstOrDefault(e => e.Id == id);
+            if (e is null) return false;
+            roles &= BrowserRoles.Both;
+            if (e.Roles == roles) return true;
+            e.Roles = roles;
+            old = e.RolesChanged;
+            e.RolesChanged = new CancellationTokenSource();
+            SaveLocked();
+        }
+        _ = old.CancelAsync();
+        return true;
+    }
+
+    public (BrowserRoles Roles, CancellationToken Changed) RolesOf(Entry e)
+    {
+        lock (_gate) return (e.Roles, e.RolesChanged.Token);
+    }
+
     public void Flush()
     {
         lock (_gate) SaveLocked();
@@ -182,7 +211,7 @@ internal sealed class BrowserRegistry
             Browsers = [.. _byHash.Values.Select(e => new BrowserDto
             {
                 Id = e.Id, TokenHash = e.TokenHash, Label = e.Label, RegisteredAt = e.RegisteredAt,
-                ExpiresAt = e.ExpiresAt, LastSeen = e.LastSeen,
+                ExpiresAt = e.ExpiresAt, LastSeen = e.LastSeen, Roles = (int)e.Roles,
             })],
         };
         var bytes = JsonSerializer.SerializeToUtf8Bytes(dto, Json);
@@ -207,6 +236,7 @@ internal sealed class BrowserRegistry
         public DateTimeOffset RegisteredAt { get; set; }
         public DateTimeOffset ExpiresAt { get; set; }
         public DateTimeOffset LastSeen { get; set; }
+        public int? Roles { get; set; }
     }
 }
 

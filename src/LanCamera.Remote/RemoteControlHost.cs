@@ -16,10 +16,10 @@ using Microsoft.Extensions.Logging;
 namespace LanCamera.Remote;
 
 /// <summary>
-/// HTTPS server for the phone control page (imp P7, security 4 / S09).
+/// HTTPS server for the browser page: controller and camera (v0.1.0 design 5; v0.0.1 security 4 / S09).
 /// Every state change goes through <see cref="Switcher.Execute"/>; the host keeps no preview/program state.
 /// </summary>
-public sealed class RemoteControlHost : IAsyncDisposable
+public sealed partial class RemoteControlHost : IAsyncDisposable
 {
     internal const string CsrfHeader = "X-LanCamera-CSRF";
     internal const string SecureCookieName = "__Host-lancamera";
@@ -82,8 +82,19 @@ public sealed class RemoteControlHost : IAsyncDisposable
     {
         if (string.IsNullOrEmpty(browserId)) return false;
         var ok = _browsers.Revoke(browserId);
+        if (ok) _target.ForgetBrowser(browserId);
         _log?.LogInformation("remote: revoke device={Device} result={Result}", Short(browserId), ok ? "Done" : "NotFound");
         return ok;
+    }
+
+    /// <summary>Limits a browser to camera or controller. Takes effect at once: open video connections end.</summary>
+    public bool SetRoles(string browserId, BrowserRoles roles)
+    {
+        if (string.IsNullOrEmpty(browserId) || !_browsers.SetRoles(browserId, roles)) return false;
+        if (!roles.HasFlag(BrowserRoles.Camera)) _target.ForgetBrowser(browserId);
+        _log?.LogInformation("remote: roles device={Device} roles={Roles}", Short(browserId), roles);
+        OnTargetChanged(); // the page reloads its state
+        return true;
     }
 
     public async Task StartAsync(CancellationToken ct = default)
@@ -118,12 +129,14 @@ public sealed class RemoteControlHost : IAsyncDisposable
             k.Limits.MaxRequestBodySize = 8 * 1024;
             k.Limits.MaxRequestHeadersTotalSize = 16 * 1024;
             k.Limits.MaxConcurrentConnections = 128;
+            k.Limits.MaxConcurrentUpgradedConnections = 64;
             k.Listen(bind, _options.Port, lo =>
             {
                 if (!insecure) lo.UseHttps(_certificate!);
             });
         });
         var app = builder.Build();
+        app.UseWebSockets(new WebSocketOptions { KeepAliveInterval = TimeSpan.FromSeconds(5), KeepAliveTimeout = TimeSpan.FromSeconds(10) });
         app.Run(HandleAsync);
         _app = app;
 
@@ -206,6 +219,7 @@ public sealed class RemoteControlHost : IAsyncDisposable
         res.Headers["Referrer-Policy"] = "no-referrer";
         res.Headers["X-Frame-Options"] = "DENY";
         res.Headers["Cache-Control"] = "no-store";
+        res.Headers["Permissions-Policy"] = "camera=(self), microphone=(), geolocation=()";
         res.Headers["Content-Security-Policy"] =
             "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
@@ -232,6 +246,9 @@ public sealed class RemoteControlHost : IAsyncDisposable
                 if (!RequireGet(ctx)) return;
                 await ServeResourceAsync(ctx, "app.css", "text/css; charset=utf-8").ConfigureAwait(false);
                 return;
+            case "/favicon.ico": // browsers ask for it by themselves
+                res.StatusCode = StatusCodes.Status204NoContent;
+                return;
             case "/api/state":
                 if (!RequireGet(ctx)) return;
                 await StateAsync(ctx).ConfigureAwait(false);
@@ -244,7 +261,13 @@ public sealed class RemoteControlHost : IAsyncDisposable
                 if (!HttpMethods.IsPost(method)) { MethodNotAllowed(ctx, "POST"); return; }
                 await PairAsync(ctx).ConfigureAwait(false);
                 return;
-            case "/api/select" or "/api/recall" or "/api/take" or "/api/cut" or "/api/logout":
+            case "/ws/view":
+                await ViewAsync(ctx).ConfigureAwait(false);
+                return;
+            case "/ws/camera":
+                await CameraAsync(ctx).ConfigureAwait(false);
+                return;
+            case "/api/select" or "/api/use" or "/api/crop" or "/api/recall" or "/api/take" or "/api/cut" or "/api/logout":
                 if (!HttpMethods.IsPost(method)) { MethodNotAllowed(ctx, "POST"); return; }
                 await CommandAsync(ctx, path[5..]).ConfigureAwait(false);
                 return;
@@ -344,12 +367,14 @@ public sealed class RemoteControlHost : IAsyncDisposable
             return;
         }
         var snap = _target.Switcher.Snapshot();
-        var inputs = _target.Inputs();
+        var roles = _browsers.RolesOf(e).Roles;
+        var control = roles.HasFlag(BrowserRoles.Control);
+        var inputs = control ? _target.Inputs() : [];
         var names = inputs.ToDictionary(i => i.InputRef, i => i.Name, StringComparer.Ordinal);
         SceneDto Describe(Scene s) => new(
             s.Id,
             s.Id.StartsWith("camera:", StringComparison.Ordinal) ? "カメラ選択" : s.Name,
-            [.. s.Inputs.Select(i => new InputNameDto(i.ToString(), names.GetValueOrDefault(i.ToString(), i.ToString())))]);
+            !control ? [] : [.. s.Inputs.Select(i => new InputNameDto(i.ToString(), names.GetValueOrDefault(i.ToString(), i.ToString())))]);
         var dto = new StateDto(
             _target.NodeName,
             _target.DeviceId,
@@ -360,9 +385,14 @@ public sealed class RemoteControlHost : IAsyncDisposable
             snap.ActiveTransition is not null,
             snap.TransitionTarget is null ? null : Describe(snap.TransitionTarget),
             inputs,
-            _target.Scenes(),
+            control ? _target.Scenes() : [],
             CsrfFor(e),
-            e.Label);
+            e.Label,
+            roles.HasFlag(BrowserRoles.Camera),
+            control,
+            control && _target.Video is not null,
+            snap.Instant,
+            _target.BrowserInputRef(e.Id));
         await WriteJsonAsync(ctx, StatusCodes.Status200OK, dto).ConfigureAwait(false);
     }
 
@@ -513,9 +543,16 @@ public sealed class RemoteControlHost : IAsyncDisposable
         if (op == "logout")
         {
             _browsers.Revoke(e.Id);
+            _target.ForgetBrowser(e.Id);
             ctx.Response.Cookies.Delete(_cookieName, CookieOptionsFor(DateTimeOffset.UnixEpoch));
             _log?.LogInformation("remote: logout device={Device} result={Result}", Short(e.Id), "Done");
             await WriteJsonAsync(ctx, StatusCodes.Status200OK, new ResultDto("Done", _target.Switcher.Snapshot().StateVersion, "登録を解除しました", [])).ConfigureAwait(false);
+            return;
+        }
+
+        if (!_browsers.RolesOf(e).Roles.HasFlag(BrowserRoles.Control))
+        {
+            await Reject(ctx, StatusCodes.Status403Forbidden, "NoRole", "この端末からの操作は許可されていません").ConfigureAwait(false);
             return;
         }
 
@@ -535,6 +572,18 @@ public sealed class RemoteControlHost : IAsyncDisposable
                     ? new SelectCameraCommand(requestId, CommandSource.Remote, input)
                     : null;
                 invalid = "入力が見つかりません";
+                break;
+            case "use":
+                command = InputRef.TryParse(body.Input, out var used) && body.Use is { } on && _target.Inputs().Any(i => i.InputRef == body.Input)
+                    ? new UseInputCommand(requestId, CommandSource.Remote, used, on)
+                    : null;
+                invalid = "入力が見つかりません";
+                break;
+            case "crop":
+                command = InputRef.TryParse(body.Input, out var cropped) && ValidCrop(body.Crop) && _target.Inputs().Any(i => i.InputRef == body.Input)
+                    ? new AdjustInputCommand(requestId, CommandSource.Remote, cropped, body.Crop, null)
+                    : null;
+                invalid = "切り出しの範囲が正しくありません";
                 break;
             case "recall":
                 command = body.SceneId is { } sid && _target.Scenes().Any(s => s.Id == sid)
@@ -559,12 +608,15 @@ public sealed class RemoteControlHost : IAsyncDisposable
             return;
         }
 
-        if (body.ExpectedStateVersion is not { } expected)
+        // Absolute operations need no version: a crop names its input, and in instant mode there is no preview that
+        // could differ from what the page showed. With 本番前に確認する the page must have seen the current preview.
+        var versionFree = op == "crop" || (op is "select" or "use" or "recall" && _target.Switcher.Instant);
+        if (body.ExpectedStateVersion is null && !versionFree)
         {
             await Reject(ctx, StatusCodes.Status400BadRequest, "Invalid", "画面の版が必要です").ConfigureAwait(false);
             return;
         }
-        var result = _target.Switcher.Execute(command with { ExpectedStateVersion = expected });
+        var result = _target.Switcher.Execute(command with { ExpectedStateVersion = versionFree ? null : body.ExpectedStateVersion });
         _log?.LogInformation("remote: {Op} device={Device} result={Result}", op, Short(e.Id), result.Status);
         var names = _target.Inputs().ToDictionary(i => i.InputRef, i => i.Name, StringComparer.Ordinal);
         var dto = new ResultDto(
@@ -581,6 +633,13 @@ public sealed class RemoteControlHost : IAsyncDisposable
         };
         await WriteJsonAsync(ctx, status, dto).ConfigureAwait(false);
     }
+
+    private const float MinCrop = 1f / 8;
+
+    internal static bool ValidCrop(RectF? crop) => crop is { } c
+        && float.IsFinite(c.X) && float.IsFinite(c.Y) && float.IsFinite(c.W) && float.IsFinite(c.H)
+        && c.W >= MinCrop - 0.001f && c.H >= MinCrop - 0.001f && c.X >= -0.001f && c.Y >= -0.001f
+        && c.X + c.W <= 1.001f && c.Y + c.H <= 1.001f;
 
     // ---- helpers ----
 
@@ -616,7 +675,7 @@ public sealed class RemoteControlHost : IAsyncDisposable
 
     // ---- DTOs ----
 
-    internal sealed record RequestDto(string? RequestId, string? DeviceId, string? Input, string? SceneId, long? ExpectedStateVersion, string? Code, string? Label);
+    internal sealed record RequestDto(string? RequestId, string? DeviceId, string? Input, string? SceneId, long? ExpectedStateVersion, string? Code, string? Label, bool? Use = null, RectF? Crop = null);
 
     internal sealed record InputNameDto(string InputRef, string Name);
 
@@ -636,5 +695,10 @@ public sealed class RemoteControlHost : IAsyncDisposable
         IReadOnlyList<RemoteInputInfo> Inputs,
         IReadOnlyList<RemoteSceneInfo> Scenes,
         string Csrf,
-        string BrowserLabel);
+        string BrowserLabel,
+        bool CanCamera,
+        bool CanControl,
+        bool HasVideo,
+        bool Instant,
+        string SelfInput);
 }
