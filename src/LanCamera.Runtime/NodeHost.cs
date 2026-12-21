@@ -15,6 +15,7 @@ public sealed class NodeHost : IAsyncDisposable
     private RemoteBridge? _bridge;
     private readonly SemaphoreSlim _remoteGate = new(1, 1);
     private IDisposable? _view;
+    private string _remoteBuiltFor = "";
 
     public NodeHost(LanCameraNode node)
     {
@@ -42,7 +43,9 @@ public sealed class NodeHost : IAsyncDisposable
         await _remoteGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            if (_remote is not null) return true;
+            var addresses = string.Join(",", LanAddresses(_node.Profile).Order(Comparer<System.Net.IPAddress>.Create((a, b) => string.CompareOrdinal(a.ToString(), b.ToString()))));
+            if (_remote is not null && addresses == _remoteBuiltFor) return true;
+            await StopRemoteAsync().ConfigureAwait(false); // the PC moved to another network: names and certificate are per address
             RemoteError = null;
             var bridge = new RemoteBridge(_node);
             var test = _node.Profile.TestProfile;
@@ -66,7 +69,7 @@ public sealed class NodeHost : IAsyncDisposable
                 bridge.Dispose();
                 return false;
             }
-            (_remote, _bridge) = (remote, bridge);
+            (_remote, _bridge, _remoteBuiltFor) = (remote, bridge, addresses);
             if (!_node.Profile.RemoteControlEnabled) _node.UpdateProfile(p => p with { RemoteControlEnabled = true });
             RuntimeLog.Info($"browser page {remote.Url}");
             return true;
@@ -101,17 +104,21 @@ public sealed class NodeHost : IAsyncDisposable
         bridge?.Dispose();
     }
 
-    /// <summary>Addresses other devices can open, the most likely one first (real adapters with a default route).</summary>
-    public IReadOnlyList<Uri> RemoteAddresses()
+    /// <summary>Addresses of this PC for other devices, the most likely one first (real adapters, default route first).</summary>
+    public static IReadOnlyList<System.Net.IPAddress> LanAddresses(NodeProfile profile)
     {
-        if (_remote?.Url is not { } url) return [];
-        if (_node.Profile.TestProfile) return [url];
+        ArgumentNullException.ThrowIfNull(profile);
+        if (profile.TestProfile) return [System.Net.IPAddress.Loopback];
         return [.. NetworkInventory.Enumerate()
             .Where(i => i.IsUp && i.Type is not (LocalLinkType.Loopback or LocalLinkType.Virtual))
             .OrderByDescending(i => i.CarriesDefaultRoute)
             .SelectMany(i => i.Addresses.Where(a => a.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork && !a.ToString().StartsWith("169.254.", StringComparison.Ordinal)))
-            .Distinct().Select(a => new UriBuilder(url) { Host = a.ToString() }.Uri)];
+            .Distinct()];
     }
+
+    /// <summary>The page's address for each of this PC's addresses.</summary>
+    public IReadOnlyList<Uri> RemoteAddresses() => _remote?.Url is { } url
+        ? [.. LanAddresses(_node.Profile).Select(a => new UriBuilder(url) { Host = a.ToString() }.Uri)] : [];
 
     /// <summary>Text of the QR code: the one-time code is in the fragment, which browsers never send or log on the way.</summary>
     public static string RegistrationLink(Uri address, string code)

@@ -314,6 +314,10 @@
     const wanted = () => !!state && state.canControl && state.hasVideo && !document.hidden && !$("ctl").hidden;
     const text = new TextDecoder();
 
+    function paint(canvas, image) {
+      if (canvas.width !== image.width || canvas.height !== image.height) { canvas.width = image.width; canvas.height = image.height; }
+      canvas.getContext("2d").drawImage(image, 0, 0);
+    }
     async function picture(from, data) {
       const head = new Uint8Array(data, 0, 2);
       const ref = text.decode(new Uint8Array(data, 2, head[1]));
@@ -322,7 +326,7 @@
         if (head[0] === 0) $("program").getContext("2d").drawImage(image, 0, 0, 640, 360);
         else if (head[0] === 1) {
           const t = tiles.get(ref);
-          if (t) { t.canvas.getContext("2d").drawImage(image, 0, 0, 320, 180); t.last = performance.now(); t.none.hidden = true; }
+          if (t) { paint(t.canvas, image); t.last = performance.now(); t.none.hidden = true; }
         } else if (zoom && zoom.ref === ref) {
           if (zoom.image) zoom.image.close();
           zoom.image = image;
@@ -376,7 +380,7 @@
     const t = tiles.get(ref);
     zoom = { ref, crop: cropOf(ref), image: null, dirty: false };
     $("zoomName").textContent = t ? t.name.textContent : "";
-    $("large").getContext("2d").clearRect(0, 0, 960, 540);
+    $("large").getContext("2d").clearRect(0, 0, $("large").width, $("large").height);
     $("zoom").hidden = false;
     drawZoom();
     viewer.large();
@@ -398,7 +402,13 @@
   function drawZoom() {
     const c = zoom.crop;
     $("zoomRate").textContent = `${(1 / c.w).toFixed(1)}倍`;
-    if (zoom.image) $("large").getContext("2d").drawImage(zoom.image, c.x * zoom.image.width, c.y * zoom.image.height, c.w * zoom.image.width, c.w * zoom.image.height, 0, 0, 960, 540);
+    const i = zoom.image, large = $("large");
+    if (!i) return;
+    if (large.width !== i.width || large.height !== i.height) {
+      large.width = i.width; large.height = i.height;
+      large.style.setProperty("--shape", String(i.width / i.height));
+    }
+    large.getContext("2d").drawImage(i, c.x * i.width, c.y * i.height, c.w * i.width, c.w * i.height, 0, 0, i.width, i.height);
   }
   function moveZoom(crop) {
     zoom.crop = fit(crop);

@@ -7,6 +7,17 @@ public readonly record struct RectF(float X, float Y, float W, float H)
 {
     public static readonly RectF Full = new(0, 0, 1, 1);
 
+    /// <summary>Largest centred part of this cell that shows a picture without changing its shape. Differences too
+    /// small to see fill the cell. Both arguments are width / height; the cell belongs to an output of that shape.</summary>
+    public RectF FitPicture(double pictureShape, double outputShape)
+    {
+        if (!(pictureShape > 0) || !(outputShape > 0) || W <= 0 || H <= 0) return this;
+        var ratio = pictureShape / (W * outputShape / H);
+        if (Math.Abs(ratio - 1) < 0.01) return this;
+        var (w, h) = ratio > 1 ? (W, (float)(H / ratio)) : ((float)(W * ratio), H);
+        return new RectF(X + (W - w) / 2, Y + (H - h) / 2, w, h);
+    }
+
     public RectF Clamp()
     {
         var x = Math.Clamp(X, 0f, 1f);

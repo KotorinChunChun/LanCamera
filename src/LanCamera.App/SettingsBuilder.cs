@@ -3,7 +3,7 @@ using System.Windows.Controls;
 using System.Windows.Media;
 using LanCamera.Runtime;
 using LanCamera.Runtime.Net;
-using LanCamera.Transport;
+using LanCamera.Runtime.Media;
 using LanCamera.Core;
 
 namespace LanCamera.App;
@@ -12,15 +12,13 @@ namespace LanCamera.App;
 internal sealed class SettingsBuilder(MainWindow owner, NodeHost host, StackPanel body)
 {
     private readonly LanCameraNode _node = host.Node;
-    private TextBlock? _pinText;
-    private TextBlock? _pairResult;
+    private PcPairingPanel? _pairing;
+    private BrowserPairingPanel? _browserPairing;
     private StackPanel? _peers;
     private StackPanel? _cameras;
     private string _peerSig = "";
     private string _camSig = "";
-    private PairingWindow? _window;
     private StackPanel? _browsers;
-    private LanCamera.Remote.RemoteControlHost? _remote;
     private string _browserSig = "";
 
     private Brush Sub => (Brush)owner.FindResource("SubText");
@@ -56,68 +54,24 @@ internal sealed class SettingsBuilder(MainWindow owner, NodeHost host, StackPane
         body.Children.Add(quality);
         body.Children.Add(Line($"端末ID: {_node.Identity.DeviceId}", sub: true));
         body.Children.Add(Line($"指紋: {Group(_node.Identity.FingerprintHex)}", sub: true));
-        var dedicated = new CheckBox
-        {
-            Content = "専用 PC（起動時に前回の入力を準備する。外すと使うときだけ撮影）",
-            IsChecked = _node.Profile.Mode == OperatingMode.Dedicated,
-        };
-        dedicated.Click += (_, _) => _node.UpdateProfile(p => p with { Mode = dedicated.IsChecked == true ? OperatingMode.Dedicated : OperatingMode.Shared });
-        body.Children.Add(dedicated);
         body.Children.Add(Line($"待受: 制御 {_node.ControlEndPoint}　映像 {_node.MediaEndPoint}{(_node.Profile.TestProfile ? "（試験プロファイル: この PC 内のみ）" : "")}", sub: true));
 
-        // Pairing: accept
-        body.Children.Add(owner.Section("ペアリング"));
-        var open = new Button { Content = "この端末への登録を受け付ける（2分）", HorizontalAlignment = HorizontalAlignment.Left };
-        _pinText = new TextBlock { FontSize = 28, Margin = new Thickness(8, 4, 0, 4) };
-        open.Click += (_, _) =>
+        if (_node.Switcher is not null)
         {
-            _window = _node.OpenPairing(TimeSpan.FromMinutes(2));
-            Refresh();
-        };
-        body.Children.Add(new StackPanel { Orientation = Orientation.Horizontal, Children = { open, _pinText } });
+            body.Children.Add(owner.Section("本番"));
+            body.Children.Add(Check("本番前に確認する（「本番に反映」を押すまで切り替えない）", _node.Profile.ConfirmBeforeProgram, _node.SetConfirmBeforeProgram));
+            body.Children.Add(Check("他の端末から届いたカメラを自動で使用にする", _node.Profile.AutoUseReceived, on => _node.UpdateProfile(p => p with { AutoUseReceived = on })));
+        }
 
-        // Pairing: connect to another device
-        var hostBox = new TextBox { Width = 200, Text = "127.0.0.1" };
-        var portBox = new TextBox { Width = 90, Text = "47600" };
-        var pinBox = new TextBox { Width = 120 };
-        var pair = new Button { Content = "登録する" };
-        _pairResult = new TextBlock { Margin = new Thickness(8, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
-        pair.Click += async (_, _) =>
-        {
-            if (!int.TryParse(portBox.Text, out var port)) { Show("ポート番号を確認してください", false); return; }
-            pair.IsEnabled = false;
-            try
-            {
-                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-                var p = await _node.PairWithAsync(hostBox.Text.Trim(), port, pinBox.Text.Trim(), cts.Token);
-                Show($"{p.DisplayName} を登録しました", true);
-                pinBox.Text = "";
-            }
-            catch (PairingFailedException ex)
-            {
-                Show(ex.Reason switch { "wrong-pin" => $"PIN が違います（残り {ex.RemainingAttempts} 回）", "channel-binding" => "通信が中継されている可能性があるため中止しました", _ => "相手側で受付が終了しています" }, false);
-            }
-            catch (Exception ex) when (ex is TransportAuthenticationException or TransportProtocolException or System.Net.Sockets.SocketException or System.IO.IOException or OperationCanceledException or TimeoutException)
-            {
-                Show("接続できませんでした: " + ex.Message, false);
-            }
-            finally
-            {
-                pair.IsEnabled = true;
-            }
-        };
-        body.Children.Add(new WrapPanel
-        {
-            Children =
-            {
-                Label("相手のアドレス"), hostBox, Label("ポート"), portBox, Label("PIN"), pinBox, pair, _pairResult,
-            },
-        });
+        // Pairing
+        body.Children.Add(owner.Section("PC アプリの登録"));
+        _pairing = new PcPairingPanel(_node);
+        body.Children.Add(_pairing);
 
         if (!_node.Profile.TestProfile)
         {
             body.Children.Add(owner.Section("Wi-Fi Direct"));
-            body.Children.Add(owner.Direct.Controls(hostBox));
+            body.Children.Add(owner.Direct.Controls(_pairing.HostBox));
         }
 
         // Peers
@@ -126,8 +80,7 @@ internal sealed class SettingsBuilder(MainWindow owner, NodeHost host, StackPane
         body.Children.Add(_peers);
 
         // Local cameras
-        body.Children.Add(owner.Section("この端末のカメラ（送信の許可）"));
-        body.Children.Add(Line("許可したカメラだけを他の端末へ送ります。受信・合成した映像や仮想カメラは送りません。", sub: true));
+        body.Children.Add(owner.Section("この端末のカメラ"));
         _cameras = new StackPanel();
         body.Children.Add(_cameras);
         body.Children.Add(owner.Section("接続仲介（次回起動時）"));
@@ -152,27 +105,20 @@ internal sealed class SettingsBuilder(MainWindow owner, NodeHost host, StackPane
         body.Children.Add(new WrapPanel { Children = { broker, url, save } });
         body.Children.Add(result);
 
-        // Phone
-        body.Children.Add(owner.Section("スマホ操作"));
-        var enable = new CheckBox { Content = "スマホからの切替を使う（再起動後に反映）", IsChecked = _node.Profile.RemoteControlEnabled };
-        enable.Click += (_, _) => _node.UpdateProfile(p => p with { RemoteControlEnabled = enable.IsChecked == true });
-        body.Children.Add(enable);
-        if (host.RemoteError is { } remoteError) body.Children.Add(Line(remoteError));
-        if (host.Remote is { } remote)
+        // Browsers
+        if (_node.Switcher is not null)
         {
-            body.Children.Add(Line(_node.Profile.TestProfile ? $"このPC専用　{remote.Url}" : $"アドレス: https://<この PC の IP>:{remote.Url?.Port}/　（この PC: {remote.Url}）"));
-            if (!string.IsNullOrWhiteSpace(remote.CertificateFingerprint))
-                body.Children.Add(Line($"証明書の指紋: {Group(remote.CertificateFingerprint)}", sub: true));
-            var code = new TextBlock { FontSize = 28, Margin = new Thickness(8, 4, 0, 4) };
-            var issue = new Button { Content = "スマホを登録（コードを表示・2分）", HorizontalAlignment = HorizontalAlignment.Left };
-            issue.Click += (_, _) =>
+            body.Children.Add(owner.Section("ブラウザー（スマホ・PC）"));
+            body.Children.Add(Check("ブラウザーからの接続を使う", _node.Profile.RemoteControlEnabled, async on =>
             {
-                var c = remote.OpenPairing(TimeSpan.FromMinutes(2));
-                code.Text = $"コード {c.Code}";
-            };
-            body.Children.Add(new StackPanel { Orientation = Orientation.Horizontal, Children = { issue, code } });
+                try { if (on) await host.EnableRemoteAsync(); else await host.DisableRemoteAsync(); }
+                catch (Exception ex) when (ex is InvalidOperationException or System.IO.IOException or System.Security.Cryptography.CryptographicException) { RuntimeLog.Error("browser page", ex); }
+                _browserSig = "";
+                Refresh();
+            }));
+            _browserPairing = new BrowserPairingPanel(host);
+            body.Children.Add(_browserPairing);
             _browsers = new StackPanel();
-            _remote = remote;
             body.Children.Add(_browsers);
         }
 
@@ -198,18 +144,17 @@ internal sealed class SettingsBuilder(MainWindow owner, NodeHost host, StackPane
         };
     }
 
-    private void Show(string text, bool ok)
+    private static CheckBox Check(string text, bool on, Action<bool> set)
     {
-        _pairResult!.Text = text;
-        _pairResult.Foreground = (Brush)owner.FindResource(ok ? "Preview" : "Warn");
+        var box = new CheckBox { Content = text, IsChecked = on };
+        box.Click += (_, _) => set(box.IsChecked == true);
+        return box;
     }
 
     private void Refresh()
     {
-        if (_window is { IsOpen: true } w)
-            _pinText!.Text = $"PIN {w.Pin}　残り {Math.Max(0, (int)(w.ExpiresAt - DateTimeOffset.UtcNow).TotalSeconds)} 秒";
-        else
-            _pinText!.Text = _window is null ? "" : _window.ClosedReason == "paired" ? "登録されました" : "受付を終了しました";
+        _pairing!.Refresh();
+        _browserPairing?.Refresh();
 
         var peers = _node.Peers();
         var sig = string.Join("|", peers.Select(p => p.DeviceId + p.Connected + p.Endpoint + p.LastError));
@@ -237,20 +182,21 @@ internal sealed class SettingsBuilder(MainWindow owner, NodeHost host, StackPane
             }
         }
 
-        if (_remote is not null && _browsers is not null)
+        if (_browsers is not null)
         {
-            var devs = _remote.Devices;
-            var bsig = string.Join("|", devs.Select(d => d.Id));
+            var devs = host.Remote?.Devices ?? [];
+            var bsig = $"{host.Remote?.Url}{host.RemoteError}" + string.Join("|", devs.Select(d => d.Id + d.Roles));
             if (bsig != _browserSig)
             {
                 _browserSig = bsig;
                 _browsers.Children.Clear();
-                foreach (var d in devs)
+                if (host.RemoteError is { } error) _browsers.Children.Add(Line(error));
+                if (host.Remote is { } remote)
                 {
-                    var revoke = new Button { Content = "解除" };
-                    var id = d.Id;
-                    revoke.Click += (_, _) => { _remote.Revoke(id); _browserSig = ""; };
-                    _browsers.Children.Add(new DockPanel { Children = { revoke, new TextBlock { Text = $"{d.Label}　登録 {d.RegisteredAt.LocalDateTime:M/d HH:mm}", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) } } });
+                    _browsers.Children.Add(Line("アドレス: " + string.Join("　", host.RemoteAddresses()), sub: true));
+                    if (!string.IsNullOrWhiteSpace(remote.CertificateFingerprint))
+                        _browsers.Children.Add(Line($"証明書の指紋: {Group(remote.CertificateFingerprint)}", sub: true));
+                    foreach (var d in devs) _browsers.Children.Add(BrowserRow(remote, d));
                 }
             }
         }
@@ -264,14 +210,30 @@ internal sealed class SettingsBuilder(MainWindow owner, NodeHost host, StackPane
             if (cams.Count == 0) _cameras.Children.Add(Line("カメラがありません", sub: true));
             foreach (var c in cams)
             {
-                var cb = new CheckBox { Content = $"{c.DisplayName}{(c.Present ? "" : "（取り外し）")}", IsChecked = c.Descriptor.ExplicitlyAllowed };
-                var key = c.Key;
-                cb.Click += (_, _) => { _node.SetCameraAllowed(key, cb.IsChecked == true); _camSig = ""; };
-                _cameras.Children.Add(cb);
+                _cameras.Children.Add(Line($"{c.DisplayName}{(c.Present ? "" : "（取り外し）")}　{LocalSourceStatusText.Ja(c.Status)}"));
                 if (c.CaptureStats is { } cap)
                     _cameras.Children.Add(Line($"{cap.Width}×{cap.Height} {cap.MeasuredFps:0.0}fps　{cap.ReasonText}　{cap.Candidates}", sub: true));
             }
         }
+    }
+
+    private DockPanel BrowserRow(LanCamera.Remote.RemoteControlHost remote, LanCamera.Remote.RegisteredBrowser d)
+    {
+        var revoke = new Button { Content = "解除" }.Named("解除 " + d.Label);
+        revoke.Click += (_, _) => { remote.Revoke(d.Id); _browserSig = ""; Refresh(); };
+        var row = new DockPanel { Margin = new Thickness(0, 2, 0, 2), Children = { revoke } };
+        foreach (var (role, text) in new[] { (LanCamera.Remote.BrowserRoles.Camera, "カメラ"), (LanCamera.Remote.BrowserRoles.Control, "コントローラー") })
+        {
+            var box = Check(text, d.Roles.HasFlag(role), on =>
+            {
+                var now = remote.Devices.FirstOrDefault(x => x.Id == d.Id)?.Roles ?? d.Roles;
+                remote.SetRoles(d.Id, on ? now | role : now & ~role);
+            });
+            box.VerticalAlignment = VerticalAlignment.Center;
+            row.Children.Add(box.Named($"{text} {d.Label}"));
+        }
+        row.Children.Add(new TextBlock { Text = $"{d.Label}　登録 {d.RegisteredAt.LocalDateTime:M/d HH:mm}", VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 0, 0) });
+        return row;
     }
 
     private TextBlock Line(string text, bool sub = false) => new() { Text = text, TextWrapping = TextWrapping.Wrap, Foreground = sub ? Sub : (Brush)owner.FindResource("Text"), Margin = new Thickness(0, 2, 0, 2) };

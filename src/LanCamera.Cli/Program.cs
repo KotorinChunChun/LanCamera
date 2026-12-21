@@ -58,7 +58,7 @@ internal static class Program
     private static int Usage()
     {
         Console.WriteLine("lancam local-check [--physical]   offline 4K pattern or a single physical camera");
-        Console.WriteLine("lancam devices | node --data DIR [--name N] [--role sender|receiver|both] [--mode shared|dedicated] [--test] [--control-port P] [--media-port P] [--remote-port P] [--test-source W:H:FPS:LABEL]... [--output CHANNEL|none] [--no-cameras] [--broker URL --broker-cert CER] | inspect --channel NAME [--width W --height H] [--seconds S] [--region x,y,w,h]");
+        Console.WriteLine("lancam devices | node --data DIR [--name N] [--role sender|receiver|both] [--instant] [--auto-use] [--ask-send] [--test] [--control-port P] [--media-port P] [--remote-port P] [--test-source W:H:FPS:LABEL]... [--output CHANNEL|none] [--no-cameras] [--broker URL --broker-cert CER] | inspect --channel NAME [--width W --height H] [--seconds S] [--region x,y,w,h]");
         return 1;
     }
 

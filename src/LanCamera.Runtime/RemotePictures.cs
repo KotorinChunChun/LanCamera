@@ -7,6 +7,16 @@ using LanCamera.Runtime.Net;
 
 namespace LanCamera.Runtime;
 
+public static class PictureSize
+{
+    /// <summary>Largest even size within the limits that keeps the picture's shape (4:3 cameras stay 4:3).</summary>
+    public static (int Width, int Height) Fit(int width, int height, int maxWidth, int maxHeight)
+    {
+        var scale = Math.Min(1.0, Math.Min((double)maxWidth / width, (double)maxHeight / height));
+        return (Math.Clamp((int)Math.Round(width * scale / 2) * 2, 2, maxWidth), Math.Clamp((int)Math.Round(height * scale / 2) * 2, 2, maxHeight));
+    }
+}
+
 /// <summary>JPEG pictures for controller pages. Each picture is encoded once, on demand, and shared by all viewers.</summary>
 internal sealed class RemotePictures(LanCameraNode node, CompositionEngine composition) : IRemoteVideoSource
 {
@@ -102,7 +112,8 @@ internal sealed class RemotePictures(LanCameraNode node, CompositionEngine compo
         lock (_encodeGate)
         {
             if (_inputs.TryGetValue((input, large), out var cached) && cached.Version == count) return cached;
-            var picture = new RemotePicture(count, large ? frame.ToJpeg(LargeWidth, LargeHeight, 78) : frame.ToJpeg(TileWidth, TileHeight, 65));
+            var (w, h) = large ? PictureSize.Fit(frame.Width, frame.Height, LargeWidth, LargeHeight) : PictureSize.Fit(frame.Width, frame.Height, TileWidth, TileHeight);
+            var picture = new RemotePicture(count, frame.ToJpeg(w, h, large ? 78 : 65));
             _inputs[(input, large)] = picture;
             return picture;
         }

@@ -41,6 +41,20 @@ public class InstantSwitchTests
         public InputRef[] Program => [.. Sw.Snapshot().Program.Inputs];
     }
 
+    [Theory]
+    [InlineData(16 / 9.0, 0, 0, 1, 1)]        // same shape: fills
+    [InlineData(4 / 3.0, 0.125, 0, 0.75, 1)]  // 4:3 camera: bars left and right
+    [InlineData(9 / 16.0, 0.3418, 0, 0.3164, 1)] // phone held upright
+    [InlineData(32 / 9.0, 0, 0.25, 1, 0.5)]
+    public void Pictures_keep_their_shape_inside_a_cell(double shape, double x, double y, double w, double h)
+    {
+        var r = RectF.Full.FitPicture(shape, 16 / 9.0);
+        Assert.Equal(x, r.X, 3);
+        Assert.Equal(y, r.Y, 3);
+        Assert.Equal(w, r.W, 3);
+        Assert.Equal(h, r.H, 3);
+    }
+
     [Fact]
     public void Used_cameras_reach_program_without_a_take_in_order_and_layout_follows_the_count()
     {

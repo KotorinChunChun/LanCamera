@@ -52,6 +52,7 @@ public sealed class CompositionEngine : IDisposable
     private readonly CompositionOptions _options;
     private readonly object _gate = new();
     private readonly Dictionary<InputRef, (int Slot, IFrameFeed Feed)> _feeds = [];
+    private readonly double[] _shapes = new double[GpuCompositor.MaxSlots]; // width / height of the last picture
     private readonly (long Seq, long Capture, bool Present)[] _uploaded = new (long, long, bool)[GpuCompositor.MaxSlots];
     private readonly RollingStats _latency = new(900);
     private readonly RollingStats _render = new(900);
@@ -94,6 +95,8 @@ public sealed class CompositionEngine : IDisposable
     public long MissedTicks => Interlocked.Read(ref _pacerSkipped);
     internal bool HasHeadroom => Stopwatch.GetTimestamp() >= Volatile.Read(ref _pressureUntil);
     internal volatile bool CpuSaturated;
+    /// <summary>The computer has no time left: pictures that are only for viewing should be thinned out.</summary>
+    public bool IsCpuSaturated => CpuSaturated;
 
     internal bool IsRenderThread => Thread.CurrentThread == _thread;
 
@@ -252,8 +255,6 @@ public sealed class CompositionEngine : IDisposable
         Dictionary<InputRef, int> slots;
         lock (_gate) slots = _feeds.ToDictionary(kv => kv.Key, kv => kv.Value.Slot);
 
-        var a = ToLayers(snap.Program, slots);
-        var b = snap.TransitionTarget is null ? null : ToLayers(snap.TransitionTarget, slots);
         if (_writer is not null)
         {
             var (w, h, consumer, open) = _writer.Request();
@@ -271,6 +272,10 @@ public sealed class CompositionEngine : IDisposable
                 _outH = h;
             }
         }
+        // The output size is known only now; every picture keeps its own shape inside its cell.
+        var shape = (double)_outW / _outH;
+        var a = ToLayers(snap.Program, slots, shape);
+        var b = snap.TransitionTarget is null ? null : ToLayers(snap.TransitionTarget, slots, shape);
         var sw = Stopwatch.StartNew();
         using (var frame = RenderProgram(comp, a, b, snap.TransitionMix))
         {
@@ -301,14 +306,20 @@ public sealed class CompositionEngine : IDisposable
         if (!monitors) return;
         var mw = _options.MonitorWidth;
         var mh = _options.MonitorHeight;
+        var monitorShape = (double)mw / mh;
         if (ProgramMonitor is not null)
         {
+            if (Math.Abs(monitorShape - shape) > 0.01)
+            {
+                a = ToLayers(snap.Program, slots, monitorShape);
+                b = snap.TransitionTarget is null ? null : ToLayers(snap.TransitionTarget, slots, monitorShape);
+            }
             comp.RenderBgra(a, b, snap.TransitionMix, mw, mh, programBuf, mw * 4);
             ProgramMonitor(new MonitorImage(programBuf, mw, mh, snap.StateVersion));
         }
         if (PreviewMonitor is not null)
         {
-            comp.RenderBgra(ToLayers(snap.Preview, slots), null, 0, mw, mh, previewBuf, mw * 4);
+            comp.RenderBgra(ToLayers(snap.Preview, slots, monitorShape), null, 0, mw, mh, previewBuf, mw * 4);
             PreviewMonitor(new MonitorImage(previewBuf, mw, mh, snap.StateVersion));
         }
     }
@@ -343,6 +354,7 @@ public sealed class CompositionEngine : IDisposable
             comp.SetInput(slot, f);
             _uploads++;
             _uploaded[slot] = (seq, cap, true);
+            _shapes[slot] = (double)f.Width / f.Height;
         }
         for (var s = 0; s < GpuCompositor.MaxSlots; s++)
         {
@@ -355,9 +367,10 @@ public sealed class CompositionEngine : IDisposable
         }
     }
 
-    private static List<SlotLayer> ToLayers(Scene scene, Dictionary<InputRef, int> slots)
-        => scene.Layers.Take(Layouts.MaxLayers).Select(l => new SlotLayer(
-            slots.TryGetValue(l.Input, out var s) ? s : MissingSlot, l.Source, l.Dest, l.Adjust, l.Opacity, l.Border)).ToList();
+    private List<SlotLayer> ToLayers(Scene scene, Dictionary<InputRef, int> slots, double outputShape)
+        => [.. scene.Layers.Take(Layouts.MaxLayers).Select(l => slots.TryGetValue(l.Input, out var s) && _uploaded[s].Present
+            ? new SlotLayer(s, l.Source, l.Dest.FitPicture(_shapes[s] * l.Source.W / l.Source.H, outputShape), l.Adjust, l.Opacity, l.Border)
+            : new SlotLayer(slots.TryGetValue(l.Input, out s) ? s : MissingSlot, l.Source, l.Dest, l.Adjust, l.Opacity, l.Border))];
 
     public void Dispose()
     {

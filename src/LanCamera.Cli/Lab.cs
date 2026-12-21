@@ -191,27 +191,41 @@ internal static class Lab
                     ["recoveredAfterResumeMs"] = back < 0 ? null : Math.Round(back),
                 };
             }
-            // --- S6: restart of a receiver (review R2). Shared mode (default) prepares nothing at start; dedicated
-            // mode restores the saved inputs in advance. C saved [A1, B1] in S2.
+            // --- S6: restart of a receiver. C had [A1, B1] on its output in S2. In the confirm mode the preview comes
+            // back and program stays empty; in the instant mode the output itself comes back without any operation.
             {
                 await C.Kill().ConfigureAwait(false);
                 C = await lab.StartNode("C", "receiver", ["--output", ChanC]).ConfigureAwait(false);
                 await Task.Delay(1500).ConfigureAwait(false);
-                var shared = await C.Cmd(new JsonObject { ["cmd"] = "status" }).ConfigureAwait(false);
+                var confirm = await C.Cmd(new JsonObject { ["cmd"] = "status" }).ConfigureAwait(false);
                 await C.Kill().ConfigureAwait(false);
-                C = await lab.StartNode("C", "receiver", ["--output", ChanC, "--mode", "dedicated"]).ConfigureAwait(false);
-                await Task.Delay(1500).ConfigureAwait(false);
-                var dedicated = await C.Cmd(new JsonObject { ["cmd"] = "status" }).ConfigureAwait(false);
-                var sharedActive = Strings(shared?["ActiveInputs"]);
-                var dedicatedActive = Strings(dedicated?["ActiveInputs"]);
-                report["s6_restart_mode"] = new JsonObject
+                C = await lab.StartNode("C", "receiver", ["--output", ChanC, "--instant"]).ConfigureAwait(false);
+                using var inspC = new VirtualCameraInspector(ChanC, 1920, 1080);
+                var restored = Measure.WaitForTags(inspC, [A.Tag(1), B.Tag(1)], [Left, Right], TimeSpan.FromSeconds(15));
+                var confirmActive = Strings(confirm?["ActiveInputs"]);
+                report["s6_restart"] = new JsonObject
                 {
-                    ["sharedActiveInputs"] = shared?["ActiveInputs"]?.DeepClone(),
-                    ["sharedRemote"] = shared?["Remote"]?.DeepClone(),
-                    ["dedicatedActiveInputs"] = dedicated?["ActiveInputs"]?.DeepClone(),
-                    ["sharedPreparesNothing"] = sharedActive.Count == 0 && (shared?["Remote"]?.AsArray().Count ?? 0) == 0,
-                    ["dedicatedRestores"] = dedicatedActive.Contains(a1) && dedicatedActive.Contains(b1),
+                    ["confirmActiveInputs"] = confirm?["ActiveInputs"]?.DeepClone(),
+                    ["confirmProgram"] = confirm?["Program"]?.DeepClone(),
+                    ["confirmPreparesOnly"] = confirmActive.Contains(a1) && confirmActive.Contains(b1) && !(confirm?["Program"]?.ToJsonString() ?? "").Contains(a1, StringComparison.Ordinal),
+                    ["instantOutputBackAfterMs"] = restored < 0 ? null : Math.Round(restored),
                 };
+
+                // --- S7: the instant mode: 使用, scene and fade reach the output with one operation each, without a bad frame.
+                async Task<JsonObject> Step(JsonObject command, uint[] tags, Core.RectF[] regions)
+                {
+                    var answer = await C.Cmd(command).ConfigureAwait(false);
+                    var ms = Measure.WaitForTags(inspC, tags, regions, TimeSpan.FromSeconds(10));
+                    return new JsonObject { ["answer"] = answer?.DeepClone(), ["onOutputAfterMs"] = ms < 0 ? null : Math.Round(ms) };
+                }
+                var whole = Core.RectF.Full;
+                var saved = await C.Cmd(new JsonObject { ["cmd"] = "save", ["sceneId"] = "s7-split", ["name"] = "S7" }).ConfigureAwait(false);
+                var one = await Step(new JsonObject { ["cmd"] = "use", ["input"] = a1, ["on"] = false }, [B.Tag(1)], [whole]).ConfigureAwait(false);
+                var scene = await Step(new JsonObject { ["cmd"] = "recall", ["sceneId"] = "s7-split" }, [A.Tag(1), B.Tag(1)], [Left, Right]).ConfigureAwait(false);
+                var faded = await Step(new JsonObject { ["cmd"] = "preview", ["layout"] = "Single", ["inputs"] = new JsonArray(a1), ["fadeMs"] = 500 }, [A.Tag(1)], [whole]).ConfigureAwait(false);
+                await Task.Delay(700).ConfigureAwait(false);
+                var steady = Measure.Run(inspC, [whole], TimeSpan.FromSeconds(2));
+                report["s7_instant"] = new JsonObject { ["save"] = saved, ["untick"] = one, ["scene"] = scene, ["fade"] = faded, ["steady"] = steady };
             }
 
             // "completed" alone only means every step ran (review §4): the verdict also needs the video checks.
@@ -230,8 +244,12 @@ internal static class Lab
                 ["s4_recovered"] = report["s4_sender_restart"]?["recoveredAfterSenderBackMs"] is not null,
                 ["s4_steadyClean"] = Clean(report["s4_sender_restart"]?["steadyAfterRecovery"]),
                 ["s5_recovered"] = report["s5_emergency_stop"]?["recoveredAfterResumeMs"] is not null,
-                ["s6_sharedPreparesNothing"] = report["s6_restart_mode"]?["sharedPreparesNothing"]?.GetValue<bool>() == true,
-                ["s6_dedicatedRestores"] = report["s6_restart_mode"]?["dedicatedRestores"]?.GetValue<bool>() == true,
+                ["s6_confirmPreparesOnly"] = report["s6_restart"]?["confirmPreparesOnly"]?.GetValue<bool>() == true,
+                ["s6_instantRestoresOutput"] = report["s6_restart"]?["instantOutputBackAfterMs"] is not null,
+                ["s7_untick"] = report["s7_instant"]?["untick"]?["onOutputAfterMs"] is not null,
+                ["s7_scene"] = report["s7_instant"]?["scene"]?["onOutputAfterMs"] is not null,
+                ["s7_fade"] = report["s7_instant"]?["fade"]?["onOutputAfterMs"] is not null,
+                ["s7_steadyClean"] = Clean(report["s7_instant"]?["steady"]),
             };
             report["checks"] = checks;
             report["result"] = checks.All(c => c.Value?.GetValue<bool>() == true) ? "completed" : "failed";

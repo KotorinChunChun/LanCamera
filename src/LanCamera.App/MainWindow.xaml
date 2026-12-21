@@ -6,34 +6,35 @@
   <Grid>
     <Grid.RowDefinitions>
       <RowDefinition Height="Auto" />
-      <RowDefinition Height="*" />
+      <RowDefinition x:Name="MonitorRow" Height="*" />
       <RowDefinition Height="Auto" />
       <RowDefinition Height="Auto" />
+      <RowDefinition x:Name="TileRow" Height="Auto" />
     </Grid.RowDefinitions>
 
     <!-- top bar -->
-    <DockPanel Grid.Row="0" Background="{StaticResource Panel}" LastChildFill="False">
+    <DockPanel Grid.Row="0" Background="{StaticResource Panel}" LastChildFill="True">
       <TextBlock x:Name="NodeTitle" DockPanel.Dock="Left" FontSize="18" Margin="12,8" VerticalAlignment="Center" />
-      <TextBlock x:Name="PeerSummary" DockPanel.Dock="Left" Foreground="{StaticResource SubText}" Margin="8,0" VerticalAlignment="Center" />
       <Button x:Name="SettingsButton" DockPanel.Dock="Right" Content="設定" Click="OnSettings" />
       <Button x:Name="StopButton" DockPanel.Dock="Right" Content="配信を停止" Click="OnStopSending" />
-      <TextBlock x:Name="CaptureState" DockPanel.Dock="Right" Margin="10,0" VerticalAlignment="Center" />
+      <TextBlock x:Name="CaptureState" DockPanel.Dock="Right" Margin="10,0" VerticalAlignment="Center" MaxWidth="560" TextTrimming="CharacterEllipsis" />
+      <TextBlock x:Name="PeerSummary" Foreground="{StaticResource SubText}" Margin="8,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
     </DockPanel>
 
-    <!-- monitors -->
-    <Grid Grid.Row="1" Margin="6">
+    <!-- monitors: only what is needed is visible -->
+    <Grid x:Name="Monitors" Grid.Row="1" Margin="4,4,4,0">
       <Grid.ColumnDefinitions>
-        <ColumnDefinition Width="*" />
+        <ColumnDefinition x:Name="PreviewColumn" Width="*" />
         <ColumnDefinition Width="*" />
       </Grid.ColumnDefinitions>
-      <Border Grid.Column="0" BorderBrush="{StaticResource Preview}" BorderThickness="3" Margin="4" Background="Black">
+      <Border x:Name="PreviewPane" Grid.Column="0" BorderBrush="{StaticResource Preview}" BorderThickness="3" Margin="2" Background="Black">
         <Grid>
           <Image x:Name="PreviewImage" Stretch="Uniform" RenderOptions.BitmapScalingMode="Linear" />
           <TextBlock Text="プレビュー" Background="{StaticResource Preview}" Padding="8,2" HorizontalAlignment="Left" VerticalAlignment="Top" />
           <TextBlock x:Name="PreviewName" Background="#A0000000" Padding="8,2" HorizontalAlignment="Right" VerticalAlignment="Top" />
         </Grid>
       </Border>
-      <Border Grid.Column="1" BorderBrush="{StaticResource Program}" BorderThickness="3" Margin="4" Background="Black">
+      <Border Grid.Column="1" BorderBrush="{StaticResource Program}" BorderThickness="3" Margin="2" Background="Black">
         <Grid>
           <Image x:Name="ProgramImage" Stretch="Uniform" RenderOptions.BitmapScalingMode="Linear" />
           <TextBlock Text="本番" Background="{StaticResource Program}" Padding="8,2" HorizontalAlignment="Left" VerticalAlignment="Top" />
@@ -44,37 +45,29 @@
     </Grid>
 
     <!-- switching -->
-    <DockPanel Grid.Row="2" Background="{StaticResource Panel}" LastChildFill="True">
-      <StackPanel x:Name="LayoutButtons" DockPanel.Dock="Left" Orientation="Horizontal" Margin="6,4" />
-      <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Margin="6,4">
+    <DockPanel x:Name="SwitchBar" Grid.Row="2" Background="{StaticResource Panel}" LastChildFill="False">
+      <StackPanel x:Name="LayoutButtons" DockPanel.Dock="Left" Orientation="Horizontal" Margin="4,2" />
+      <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Margin="4,2">
+        <Button x:Name="SaveSceneButton" Content="シーンを保存" Click="OnSaveScene" />
         <Button x:Name="FadeButton" Click="OnFadeDuration" ToolTip="クロスフェード時間" />
-        <Button Content="カット" Click="OnCut" ToolTip="即時切替" />
-        <Button Content="本番に反映" Click="OnTake" Background="{StaticResource Program}" FontWeight="Bold" ToolTip="Ctrl+Enter" />
+        <Button x:Name="CutButton" Content="カット" Click="OnCut" ToolTip="即時切替" />
+        <Button x:Name="TakeButton" Content="本番に反映" Click="OnTake" Background="{StaticResource Program}" FontWeight="Bold" ToolTip="Ctrl+Enter" />
       </StackPanel>
-      <TextBlock x:Name="Message" Margin="10,0" VerticalAlignment="Center" Foreground="{StaticResource Warn}" TextTrimming="CharacterEllipsis" />
     </DockPanel>
 
-    <!-- inputs and scenes -->
-    <Grid Grid.Row="3" Background="{StaticResource Bg}" Margin="6,4,6,8">
-      <Grid.ColumnDefinitions>
-        <ColumnDefinition Width="3*" />
-        <ColumnDefinition Width="2*" />
-      </Grid.ColumnDefinitions>
-      <DockPanel Grid.Column="0">
-        <TextBlock DockPanel.Dock="Top" Text="入力（クリックした順にプレビューへ配置）" Foreground="{StaticResource SubText}" Margin="4,0,0,2" />
-        <WrapPanel x:Name="InputTiles" />
-      </DockPanel>
-      <DockPanel Grid.Column="1">
-        <DockPanel DockPanel.Dock="Top">
-          <Button DockPanel.Dock="Right" Content="プレビューを保存" Click="OnSaveScene" />
-          <TextBlock Text="シーン（クリックでプレビューへ）" Foreground="{StaticResource SubText}" Margin="4,0,0,2" VerticalAlignment="Center" />
-        </DockPanel>
-        <WrapPanel x:Name="SceneButtons" />
-      </DockPanel>
-    </Grid>
+    <!-- scenes and messages -->
+    <DockPanel x:Name="SceneBar" Grid.Row="3" LastChildFill="True" Margin="4,0">
+      <WrapPanel x:Name="SceneButtons" DockPanel.Dock="Left" />
+      <TextBlock x:Name="Message" Margin="10,4" VerticalAlignment="Center" Foreground="{StaticResource Warn}" TextTrimming="CharacterEllipsis" />
+    </DockPanel>
+
+    <!-- cameras -->
+    <ScrollViewer x:Name="TileScroll" Grid.Row="4" VerticalScrollBarVisibility="Auto" Margin="4,0,4,4" SizeChanged="OnTileAreaChanged">
+      <WrapPanel x:Name="InputTiles" />
+    </ScrollViewer>
 
     <!-- overlay (settings / dialogs) -->
-    <Grid x:Name="Overlay" Grid.RowSpan="4" Background="#C0000000" Visibility="Collapsed">
+    <Grid x:Name="Overlay" Grid.RowSpan="5" Background="#C0000000" Visibility="Collapsed">
       <Border Background="{StaticResource Panel}" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="8" Margin="60,40" Padding="16">
         <DockPanel>
           <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
