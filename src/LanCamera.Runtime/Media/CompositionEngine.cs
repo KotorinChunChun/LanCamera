@@ -307,7 +307,9 @@ public sealed class CompositionEngine : IDisposable
         var mw = _options.MonitorWidth;
         var mh = _options.MonitorHeight;
         var monitorShape = (double)mw / mh;
-        if (ProgramMonitor is not null)
+        // Taken once: the window detaches its handlers from another thread at any time.
+        var (programMonitor, previewMonitor) = (ProgramMonitor, PreviewMonitor);
+        if (programMonitor is not null)
         {
             if (Math.Abs(monitorShape - shape) > 0.01)
             {
@@ -315,12 +317,12 @@ public sealed class CompositionEngine : IDisposable
                 b = snap.TransitionTarget is null ? null : ToLayers(snap.TransitionTarget, slots, monitorShape);
             }
             comp.RenderBgra(a, b, snap.TransitionMix, mw, mh, programBuf, mw * 4);
-            ProgramMonitor(new MonitorImage(programBuf, mw, mh, snap.StateVersion));
+            programMonitor(new MonitorImage(programBuf, mw, mh, snap.StateVersion));
         }
-        if (PreviewMonitor is not null)
+        if (previewMonitor is not null)
         {
             comp.RenderBgra(ToLayers(snap.Preview, slots, monitorShape), null, 0, mw, mh, previewBuf, mw * 4);
-            PreviewMonitor(new MonitorImage(previewBuf, mw, mh, snap.StateVersion));
+            previewMonitor(new MonitorImage(previewBuf, mw, mh, snap.StateVersion));
         }
     }
 

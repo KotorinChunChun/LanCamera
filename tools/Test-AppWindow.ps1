@@ -17,19 +17,22 @@ $work = Join-Path ([IO.Path]::GetTempPath()) "lancamera-window-$([guid]::NewGuid
 $data = New-Item -ItemType Directory (Join-Path $work 'app')
 $failed = 0
 $script:id = 0
+$script:logs = $false
 
 function Check($name, $ok, $detail = '') { if (-not $ok) { $script:failed++ }; '{0} {1}  {2}' -f ($ok ? 'OK  ' : 'NG  '), $name, $detail | Write-Host }
 function Until($what, [scriptblock]$test, $seconds = 15) {
     $end = (Get-Date).AddSeconds($seconds)
     while ((Get-Date) -lt $end) { $r = & $test; if ($r) { return $r }; Start-Sleep -Milliseconds 150 }
-    Write-Host "  (時間切れ: $what)"; return $null
+    Write-Host "  (時間切れ: $what)"; $script:logs = $true; return $null
 }
 function StartApp { Start-Process $App -ArgumentList '--test', '--data', "`"$data`"" -PassThru }
-function Window($p) { Until 'window' { $p.Refresh(); if ($p.MainWindowHandle -ne 0 -and $p.MainWindowTitle -like 'メイン*') { $A::FromHandle($p.MainWindowHandle) } } }
-function Find($name, $in = $script:win) { $in.FindFirst($tree, [Windows.Automation.PropertyCondition]::new($A::NameProperty, $name)) }
-function FindLike($pattern, $in = $script:win) {
+function Window($p) { Until 'window' { $p.Refresh(); if ($p.MainWindowHandle -ne 0 -and $p.MainWindowTitle -like 'メイン*') { $p.MainWindowHandle } } }
+# Always from the handle: an element taken while the window was still being built stays empty.
+function Root { $A::FromHandle($script:win) }
+function Find($name) { (Root).FindFirst($tree, [Windows.Automation.PropertyCondition]::new($A::NameProperty, $name)) }
+function FindLike($pattern) {
     # Tiles are rebuilt while cameras come and go: an element may vanish during the search.
-    foreach ($e in $in.FindAll($tree, [Windows.Automation.Condition]::TrueCondition)) { try { if ($e.Current.Name -like $pattern -and -not $e.Current.IsOffscreen) { return $e } } catch { } }
+    foreach ($e in (Root).FindAll($tree, [Windows.Automation.Condition]::TrueCondition)) { try { if ($e.Current.Name -like $pattern -and -not $e.Current.IsOffscreen) { return $e } } catch { } }
 }
 function Press($name) { $e = Until $name { Find $name }; $e.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke() }
 function Toggle($name) { $e = Until $name { Find $name }; $e.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Toggle() }
@@ -96,11 +99,41 @@ try {
 
     # adjust window
     Press '調整 X1（別室）'
-    $adjust = Until 'adjust' { $win.FindAll([Windows.Automation.TreeScope]::Children, [Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -like 'カメラ調整*' } | Select-Object -First 1 }
+    $adjust = Until 'adjust' { (Root).FindAll([Windows.Automation.TreeScope]::Children, [Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -like 'カメラ調整*' } | Select-Object -First 1 }
     Check '「調整」で色・切り出しの画面を開く' ([bool]$adjust)
-    if ($adjust) { Press2 = $null }
+    if ($adjust) { $adjust.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).Close() }
+
+    # confirm mode
+    Press '設定'
+    Toggle '本番前に確認する（「本番に反映」を押すまで切り替えない）'
+    Press '閉じる'
+    Check '「本番前に確認する」でプレビューと「本番に反映」を出す' ([bool](Until 'confirm' { (Shown 'プレビュー') -and (Shown '本番に反映') }))
+    Toggle '使用 自席1（この端末）'
+    # Names over プレビュー and 本番: both show one camera only after the take.
+    Check '反映するまで本番は変わらない' ([bool](Until 'kept' { (Shown 'X1') -and (Shown 'X1＋自席1') }))
+    Press '本番に反映'
+    Check '「本番に反映」で変わる' ([bool](Until 'taken' { -not (Shown 'X1＋自席1') }))
+
+    # tray: only used cameras keep running
+    $before = Until 'both' { (Capturing) -eq 2 }
+    $h = $win
+    $null = [T.W]::PostMessageW($h, 0x10, 0, 0)
+    Check 'ウィンドウを閉じると使わないカメラの受信と撮影が止まる' ($before -and (Until 'released' { (Capturing) -eq 1 }) -and -not [T.W]::IsWindowVisible($h))
+    $second = StartApp # asks the running one to show its window, then ends
+    Check '二重に起動しない' ($second.WaitForExit(10000))
+    Check '開き直すと再開する' ([bool](Until 'resumed' { (Capturing) -eq 2 }))
+
+    # restart (the output is saved half a second after the last change)
+    Start-Sleep -Milliseconds 700
+    $p.Kill(); $null = $p.WaitForExit(5000)
+    $p = StartApp
+    $win = Window $p
+    Check '再起動後に使用と配信を復元' ([bool](Until 'restored' { (IsOn '使用 X1（別室）') -and -not (IsOn '使用 X2（別室）') -and (IsOn '配信 自席2（この端末）') }))
+    Check '確認の設定も残る' ([bool](Until 'confirm kept' { Shown '本番に反映' }))
+    if ($script:logs) { Get-Content (Join-Path $data 'logs/*') | Select-Object -Last 30 }
 } catch { $failed++; Write-Host "NG   $($_.Exception.Message) ($($_.InvocationInfo.ScriptLineNumber))" }
 finally {
+    if ($p -and $p.HasExited -and $p.ExitCode -notin 0, -1) { $failed++; Write-Host "NG   アプリが異常終了しました（$($p.ExitCode)）" }
     foreach ($x in $p, $node) { if ($x -and -not $x.HasExited) { $x.Kill(); $null = $x.WaitForExit(5000) } }
     Start-Sleep -Milliseconds 300
     Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue

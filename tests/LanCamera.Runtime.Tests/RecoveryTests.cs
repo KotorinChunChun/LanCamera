@@ -146,4 +146,30 @@ public sealed class RecoveryTests
         Assert.False(engine.Stats().GpuHardware);
         Assert.Null(engine.LastError);
     }
+
+    /// <summary>Closing the window detaches the monitors while the render thread is about to use them.</summary>
+    [Fact]
+    public async Task Monitors_can_be_detached_while_a_frame_is_rendered()
+    {
+        using var engine = new CompositionEngine(new Switcher(new Scene("none", "none", LayoutKind.Single, [], Transition.Cut), null, _ => true),
+            new CompositionOptions { OutputChannel = null, DefaultWidth = 640, DefaultHeight = 360 });
+        long pictures = 0;
+        void Count(MonitorImage _) => Interlocked.Increment(ref pictures);
+        engine.Start();
+        await Task.Run(() =>
+        {
+            var end = System.Diagnostics.Stopwatch.StartNew();
+            while (end.ElapsedMilliseconds < 2000)
+            {
+                engine.PreviewMonitor += Count;
+                engine.ProgramMonitor += Count;
+                engine.PreviewMonitor -= Count;
+                engine.ProgramMonitor -= Count;
+            }
+        });
+        var frames = engine.Stats().ProgramFrames;
+        await Task.Delay(500);
+        Assert.True(engine.Stats().ProgramFrames > frames); // the render thread is alive
+        Assert.True(Interlocked.Read(ref pictures) > 0);
+    }
 }

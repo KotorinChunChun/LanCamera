@@ -21,6 +21,13 @@ internal static class Ui
         AutomationProperties.SetName(element, name);
         return element;
     }
+    /// <summary>Reacts to every way of ticking. Click is not raised by assistive technology (UI Automation).</summary>
+    public static CheckBox OnTicked(this CheckBox box, Action<bool> set)
+    {
+        box.Checked += (_, _) => set(true);
+        box.Unchecked += (_, _) => set(false);
+        return box;
+    }
     public static int SecondsLeft(DateTimeOffset end) => Math.Max(0, (int)Math.Ceiling((end - DateTimeOffset.UtcNow).TotalSeconds));
 }
 

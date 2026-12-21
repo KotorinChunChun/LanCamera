@@ -24,6 +24,7 @@ internal sealed class CameraTile : Border
     private readonly CheckBox _send = new() { Content = "配信" };
     private readonly Button _adjust = new() { Content = "調整", Padding = new Thickness(8, 1, 8, 2), Margin = new Thickness(3, 0, 0, 0) };
     private readonly Grid _screen;
+    private bool _updating;
 
     public CameraTile(InputRef input, Dispatcher dispatcher, Action<InputRef, bool> use, Action<InputRef, bool> send, Action<InputRef, string> adjust)
     {
@@ -35,8 +36,8 @@ internal sealed class CameraTile : Border
         BorderThickness = new Thickness(2);
         Background = Res("Panel2");
         _screen = new Grid { Background = Brushes.Black, Children = { _image, _state } };
-        _use.Click += (_, _) => use(input, _use.IsChecked == true);
-        _send.Click += (_, _) => send(input, _send.IsChecked == true);
+        _use.OnTicked(on => { if (!_updating) use(input, on); });
+        _send.OnTicked(on => { if (!_updating) send(input, on); });
         _adjust.Click += (_, _) => adjust(input, State?.Item.Name ?? "");
         DockPanel.SetDock(_adjust, Dock.Right);
         var controls = new DockPanel { LastChildFill = false, Height = 32, Margin = new Thickness(0, 4, 0, 0), Children = { _adjust, _use, _send } };
@@ -63,12 +64,14 @@ internal sealed class CameraTile : Border
     public void Update(TileState s)
     {
         State = s;
+        _updating = true;
         _name.Text = (s.Order > 0 ? $"[{s.Order}] " : "") + s.Item.Name;
         _name.ToolTip = s.Item.Name;
         _use.Visibility = _adjust.Visibility = s.CanUse ? Visibility.Visible : Visibility.Collapsed;
         _use.IsChecked = s.Order > 0;
         _send.Visibility = s.Sending is null ? Visibility.Collapsed : Visibility.Visible;
         _send.IsChecked = s.Sending == true;
+        _updating = false;
         _send.Content = s.SentTo.Count > 0 ? $"配信（{s.SentTo.Count}台へ）" : "配信";
         _send.ToolTip = s.SentTo.Count > 0 ? string.Join("、", s.SentTo) : null;
         AutomationProperties.SetName(_use, "使用 " + s.Item.Name);

@@ -30,7 +30,7 @@ internal sealed class TrayNoticeWindow : Window
                 new TextBlock { Text = "LanCamera はトレイで動作中です", FontSize = 20, Margin = new Thickness(0, 0, 0, 8) },
                 new TextBlock
                 {
-                    Text = "画面を閉じても、映像の受信・配信は続きます。\n画面を戻す：トレイの LanCamera アイコンをダブルクリック、またはアプリをもう一度起動\n終了する：トレイのアイコンを右クリックして「終了」",
+                    Text = "画面を閉じても、使用中と配信中のカメラは動き続けます。\n画面を戻す：トレイの LanCamera アイコンをダブルクリック、またはアプリをもう一度起動\n終了する：トレイのアイコンを右クリックして「終了」",
                     TextWrapping = TextWrapping.Wrap,
                 },
                 new TextBlock { Text = "この案内は初回だけ表示します。", Foreground = (Brush)Application.Current.Resources["SubText"], Margin = new Thickness(0, 6, 0, 8) },

@@ -146,9 +146,7 @@ internal sealed class SettingsBuilder(MainWindow owner, NodeHost host, StackPane
 
     private static CheckBox Check(string text, bool on, Action<bool> set)
     {
-        var box = new CheckBox { Content = text, IsChecked = on };
-        box.Click += (_, _) => set(box.IsChecked == true);
-        return box;
+        return new CheckBox { Content = text, IsChecked = on }.OnTicked(set);
     }
 
     private void Refresh()
@@ -167,11 +165,10 @@ internal sealed class SettingsBuilder(MainWindow owner, NodeHost host, StackPane
             {
                 var revoke = new Button { Content = "解除" };
                 var id = p.DeviceId;
-                var ptz = new CheckBox { Content = "配信中の物理操作", IsChecked = _node.Profile.PtzPeers.Contains(id) };
-                ptz.Click += (_, _) => _node.UpdateProfile(cfg => cfg with
+                var ptz = Check("配信中の物理操作", _node.Profile.PtzPeers.Contains(id), on => _node.UpdateProfile(cfg => cfg with
                 {
-                    PtzPeers = ptz.IsChecked == true ? [.. cfg.PtzPeers.Append(id).Distinct()] : [.. cfg.PtzPeers.Where(x => x != id)],
-                });
+                    PtzPeers = on ? [.. cfg.PtzPeers.Append(id).Distinct()] : [.. cfg.PtzPeers.Where(x => x != id)],
+                }));
                 revoke.Click += (_, _) => { _node.RevokePeer(id); _peerSig = ""; };
                 var state = p.Connected ? $"接続中 {p.Endpoint}{(p.RttMs is { } r ? $"　往復 {r:0.0}ms" : "")}" : $"未接続{(p.LastError is null ? "" : "（" + p.LastError + "）")}";
                 _peers.Children.Add(new DockPanel
