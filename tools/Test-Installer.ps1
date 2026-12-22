@@ -11,7 +11,7 @@
   1 件でも NG なら終了コード 1。
   -Stage を省略すると MSI と同じフォルダーの stage を使う。
 .EXAMPLE
-  pwsh tools/Test-Installer.ps1 .artifacts/v0.1.0/release/LanCamera-0.1.1-x64.msi
+  pwsh tools/Test-Installer.ps1 .artifacts/v0.1.1/release/LanCamera-0.1.1-x64.msi
   pwsh tools/Test-Installer.ps1 .artifacts/installer-test/out/LanCamera-0.1.1-x64.msi -Stage .artifacts/stage
   pwsh tools/Test-Installer.ps1 <msi> -Thumbprint 0123...   # 署名者の拇印も確認
 #>
