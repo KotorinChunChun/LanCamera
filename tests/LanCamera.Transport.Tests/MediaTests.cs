@@ -144,6 +144,25 @@ public class MediaTests(ITestOutputHelper output)
         Assert.Equal(new long[] { 1, 4, 5, 6 }, link.Received.Select(f => f.Frame.Sequence));
     }
 
+    [Fact]
+    public async Task A_small_frame_does_not_overtake_the_paced_packets_of_a_large_one()
+    {
+        // A dark or still picture: a keyframe of many packets, then frames of a single packet right behind it.
+        using var link = new MediaLink();
+        var sequence = 0;
+        for (var round = 0; round < 20; round++)
+        {
+            link.Sender.SendFrame(new byte[24_000], ++sequence * 333333L, sequence, true);
+            for (var i = 0; i < 3; i++) link.Sender.SendFrame([1], ++sequence * 333333L, sequence, false);
+            await Task.Delay(20);
+        }
+        await ControlTests.WaitUntil(() => link.Received.Count == sequence, TimeSpan.FromSeconds(3));
+        var stats = link.Receiver.Stats;
+        output.WriteLine($"METRIC overtaking: lost={stats.PacketsLost} of {stats.PacketsReceived} retransmits={link.Sender.Stats.PacketsRetransmitted}");
+        Assert.Equal(Enumerable.Range(1, sequence).Select(i => (long)i), link.Received.Select(f => f.Frame.Sequence));
+        Assert.Equal(0, stats.PacketsLost);
+    }
+
     private static double Ms(long ticks) => ticks * 1000.0 / Stopwatch.Frequency;
 
     private static (double Median, double P95, double Max) Latency(MediaLink link, List<(ReceivedFrame Frame, long At)> frames)

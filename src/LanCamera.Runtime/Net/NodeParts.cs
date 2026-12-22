@@ -638,10 +638,12 @@ internal sealed class RemoteInput : IDisposable
                 new MediaReceiverOptions { SlowTrainSignal = _node.SignalCongestion });
             var trend = new TransitTrend();
             Transit = trend;
+            var clock = new CaptureClock();
             receiver.FrameReceived += f =>
             {
-                trend.Record(f.Capture100ns, MediaLibrary.Now100ns());
-                Feed.Push(f.Data, f.Capture100ns, f.Sequence, f.Keyframe);
+                var now = MediaLibrary.Now100ns();
+                trend.Record(f.Capture100ns, now);
+                Feed.Push(f.Data, clock.ToLocal(f.Capture100ns, now, session.Connection.RemoteClockOffset100ns), f.Sequence, f.Keyframe);
             };
             Generation = body.Generation;
             _active = quality;

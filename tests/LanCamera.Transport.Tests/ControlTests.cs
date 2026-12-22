@@ -224,6 +224,9 @@ public class ControlTests(ITestOutputHelper output)
         await using var client = await ControlConnector.ConnectAsync(proxy.EndPoint, viewer.Identity, viewer.Trust, camera.Identity.DeviceId, TestUtil.Token);
         var server = await TestUtil.WithTimeout(accepted.Task);
         await WaitUntil(() => client.LastRtt is not null && server.LastRtt is not null, TimeSpan.FromSeconds(3));
+        // Both ends run on the same clock here.
+        Assert.InRange(client.RemoteClockOffset100ns!.Value, -200_000, 200_000);
+        Assert.InRange(server.RemoteClockOffset100ns!.Value, -200_000, 200_000);
         output.WriteLine($"METRIC control_rtt_ms client={client.LastRtt!.Value.TotalMilliseconds:F2} server={server.LastRtt!.Value.TotalMilliseconds:F2}");
 
         var serverClosed = ClosedReason(server);

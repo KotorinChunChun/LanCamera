@@ -9,7 +9,7 @@
   既に別の署名者で署名済みのファイル (Microsoft 配布の DLL など) は署名を上書きしないよう既定で飛ばす (-Force で上書き)。
 .EXAMPLE
   pwsh tools/Sign-Artifacts.ps1 -Path .artifacts/stage
-  pwsh tools/Sign-Artifacts.ps1 -Path out\LanCamera-0.1.0-x64.msi -Thumbprint 0123... -TimestampUrl http://timestamp.example
+  pwsh tools/Sign-Artifacts.ps1 -Path out\LanCamera-0.1.1-x64.msi -Thumbprint 0123... -TimestampUrl http://timestamp.example
 #>
 [CmdletBinding()]
 param(

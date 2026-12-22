@@ -82,6 +82,32 @@ public sealed class PathEstimator
     }
 }
 
+/// <summary>
+/// Places the capture times of one received stream on this PC's clock (both count from the boot of their PC).
+/// While the offset is unknown (older peers) the fastest frame so far counts as having had no delay, so the
+/// latency shown is a lower bound instead of the difference between two uptimes.
+/// </summary>
+public sealed class CaptureClock
+{
+    private long _shift = long.MaxValue;
+    private long _last = long.MinValue;
+
+    public long ToLocal(long capture100ns, long now100ns, long? remoteOffset100ns)
+    {
+        long local;
+        if (remoteOffset100ns is { } offset) local = capture100ns - offset;
+        else
+        {
+            _shift = Math.Min(_shift, now100ns - capture100ns);
+            local = capture100ns + _shift;
+        }
+        local = Math.Min(local, now100ns);
+        // The offset is refined while the stream runs; frame times still only go forward.
+        _last = local > _last ? local : _last + 1;
+        return _last;
+    }
+}
+
 /// <summary>Excess transit time relative to this stream's best observation. Clocks need no common epoch.</summary>
 public sealed class TransitTrend
 {

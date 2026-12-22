@@ -69,6 +69,7 @@ public sealed class MediaSender : IDisposable, IMediaEndpoint
     private long _nextFrameId;
     private long _nextControlIndex;
     private long _pacerNext;
+    private int _queued; // packets handed to the scheduler and not sent yet
     private long _nextReportDue;
     private long _framesSent, _packetsSent, _bytesSent, _retransmitted, _nacks, _missingHistory, _plis, _reports, _rejected;
     private long _rttTicks = -1;
@@ -145,17 +146,11 @@ public sealed class MediaSender : IDisposable, IMediaEndpoint
             ObjectDisposedException.ThrowIf(_disposed, this);
             var frameId = _nextFrameId++;
             var now = Stopwatch.GetTimestamp();
-            var pacing = Pacing && count > 1;
-            long start = now, spacing = 0;
-            if (pacing)
-            {
-                start = Math.Max(now, _pacerNext);
-                if (start - now > MediaSocket.ToTicks(TimeSpan.FromMilliseconds(50)))
-                {
-                    start = now;
-                }
-                spacing = MediaSocket.ToTicks(_options.PacingWindow) / count;
-            }
+            // Every frame waits behind the packets still queued: a frame of one packet (dark or still picture) that
+            // overtook a keyframe would look like the loss of all its remaining packets.
+            var start = Math.Max(now, _pacerNext);
+            var backlog = start - now > MediaSocket.ToTicks(TimeSpan.FromMilliseconds(50));
+            var spacing = Pacing && count > 1 && !backlog ? MediaSocket.ToTicks(_options.PacingWindow) / count : 0;
 
             for (var i = 0; i < count; i++)
             {
@@ -186,19 +181,21 @@ public sealed class MediaSender : IDisposable, IMediaEndpoint
                 _bytesSent += packet.Length;
 
                 var due = start + (i * spacing);
-                if (!pacing || due <= now)
+                if (due <= now && Volatile.Read(ref _queued) == 0)
                 {
                     _socket.Send(packet, _remote);
                 }
                 else
                 {
-                    _socket.Scheduler.Schedule(due, () => _socket.Send(packet, _remote));
+                    Interlocked.Increment(ref _queued);
+                    _socket.Scheduler.Schedule(due, () =>
+                    {
+                        try { _socket.Send(packet, _remote); }
+                        finally { Interlocked.Decrement(ref _queued); }
+                    });
                 }
             }
-            if (pacing)
-            {
-                _pacerNext = start + (count * spacing);
-            }
+            _pacerNext = start + (count * spacing);
             _framesSent++;
         }
     }

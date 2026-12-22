@@ -1,7 +1,7 @@
 <Window x:Class="LanCamera.App.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="メイン - LanCamera - v0.1.0" Width="1280" Height="820" MinWidth="900" MinHeight="600"
+        Title="メイン - LanCamera - v0.1.1" Width="1280" Height="820" MinWidth="900" MinHeight="600"
         Background="{StaticResource Bg}" UseLayoutRounding="True">
   <Grid>
     <Grid.RowDefinitions>

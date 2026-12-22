@@ -564,6 +564,29 @@ public class PathEstimatorTests
     }
 
     [Fact]
+    public void Capture_times_of_another_pc_are_placed_on_the_local_clock()
+    {
+        const long ms = 10_000, week = 7L * 24 * 3600 * 1000 * ms;
+        foreach (var ahead in new[] { week, -week })
+        {
+            var now = 30 * 24 * 3600 * 1000L * ms;
+            var clock = new CaptureClock();
+            // Known offset: the real delay of 40 ms is seen.
+            Assert.Equal(40 * ms, now - clock.ToLocal(now + ahead - (40 * ms), now, ahead));
+            // Older peer: only the delay above the fastest frame.
+            clock = new CaptureClock();
+            Assert.Equal(0, now - clock.ToLocal(now + ahead - (40 * ms), now, null));
+            now += 33 * ms;
+            Assert.Equal(25 * ms, now - clock.ToLocal(now + ahead - (65 * ms), now, null));
+            // The offset arrives later: times still only go forward, never into the future.
+            now += 33 * ms;
+            var a = clock.ToLocal(now + ahead - (40 * ms), now, ahead);
+            var b = clock.ToLocal(now + ahead - (40 * ms), now, ahead + (5 * ms));
+            Assert.True(b > a && b <= now + 1);
+        }
+    }
+
+    [Fact]
     public void Queue_signal_uses_relative_time_and_rejects_spikes_and_clock_resets()
     {
         var trend = new TransitTrend();

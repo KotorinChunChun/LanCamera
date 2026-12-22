@@ -17,7 +17,7 @@ internal static class Lab
 {
     public static async Task<int> RunAsync(string[] a)
     {
-        var root = Path.GetFullPath(Opt(a, "--out") ?? Path.Combine(".artifacts", "v0.1.0", "lab", DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture)));
+        var root = Path.GetFullPath(Opt(a, "--out") ?? Path.Combine(".artifacts", "v0.1.1", "lab", DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture)));
         var scenario = Opt(a, "--scenario") ?? "all";
         var seconds = int.Parse(Opt(a, "--seconds") ?? "10", CultureInfo.InvariantCulture);
         var res = Opt(a, "--res") ?? "1920:1080:30";

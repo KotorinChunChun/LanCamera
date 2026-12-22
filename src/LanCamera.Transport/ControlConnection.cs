@@ -35,6 +35,7 @@ public sealed class ControlConnection : IAsyncDisposable
     private Queue<ControlMessage>? _backlog = new();
     private long _lastReceivedTimestamp = Stopwatch.GetTimestamp();
     private long _lastRttTicks = -1;
+    private readonly ClockOffset _clock = new();
     private string? _closeReason;
     private Task _writerTask = Task.CompletedTask;
     private int _started;
@@ -71,6 +72,13 @@ public sealed class ControlConnection : IAsyncDisposable
             return ticks < 0 ? null : TimeSpan.FromTicks(ticks);
         }
     }
+
+    /// <summary>How far the peer's monotonic clock (100 ns since its boot) is ahead of ours, or null while unknown
+    /// (before the first pong, or a peer older than v0.1.1).</summary>
+    public long? RemoteClockOffset100ns => _clock.Value;
+
+    private static long Clock100ns(long timestamp) =>
+        (timestamp / Stopwatch.Frequency * 10_000_000) + (timestamp % Stopwatch.Frequency * 10_000_000 / Stopwatch.Frequency);
 
     public bool IsClosed => Volatile.Read(ref _closeReason) is not null;
 
@@ -354,16 +362,22 @@ public sealed class ControlConnection : IAsyncDisposable
             switch (message.Type)
             {
                 case WireTypes.Ping:
-                    _outgoing.Writer.TryWrite(ControlMessage.Internal(WireTypes.Pong, message.Body).Serialize());
+                    // "t" is echoed as it came; "clock" lets the other side place our capture times on its own clock.
+                    if (message.Body.ValueKind == System.Text.Json.JsonValueKind.Object
+                        && message.Body.TryGetProperty("t", out var echo) && echo.TryGetInt64(out var theirs))
+                        _outgoing.Writer.TryWrite(ControlMessage.Internal(WireTypes.Pong, new PongBody(theirs, Clock100ns(Stopwatch.GetTimestamp()))).Serialize());
                     return;
                 case WireTypes.Pong:
                     if (message.Body.ValueKind == System.Text.Json.JsonValueKind.Object
                         && message.Body.TryGetProperty("t", out var t) && t.TryGetInt64(out var sent))
                     {
-                        var elapsed = Stopwatch.GetElapsedTime(sent);
+                        var received = Stopwatch.GetTimestamp();
+                        var elapsed = Stopwatch.GetElapsedTime(sent, received);
                         if (elapsed >= TimeSpan.Zero && elapsed < TimeSpan.FromMinutes(1))
                         {
                             Interlocked.Exchange(ref _lastRttTicks, elapsed.Ticks);
+                            if (message.Body.TryGetProperty("clock", out var c) && c.TryGetInt64(out var clock) && clock >= 0)
+                                _clock.Record(clock - (Clock100ns(received) - (elapsed.Ticks / 2)), elapsed.Ticks);
                         }
                     }
                     return;
@@ -460,6 +474,8 @@ public sealed class ControlConnection : IAsyncDisposable
     }
 
     private sealed record PingBody(long T);
+
+    private sealed record PongBody(long T, long Clock);
 
     private sealed record ByeBody(string Reason);
 }
