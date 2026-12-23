@@ -15,7 +15,7 @@
   </ItemGroup>
   <ItemGroup>
     <None Include="$(LcmNativeDir)LanCamera.Media.dll" Link="LanCamera.Media.dll" CopyToOutputDirectory="PreserveNewest" Condition="Exists('$(LcmNativeDir)LanCamera.Media.dll')" />
-    <None Include="$(LcmNativeDir)LanCamera.Media.pdb" Link="LanCamera.Media.pdb" CopyToOutputDirectory="PreserveNewest" Condition="Exists('$(LcmNativeDir)LanCamera.Media.pdb')" />
+    <None Include="$(LcmNativeDir)LanCamera.Media.pdb" Link="LanCamera.Media.pdb" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="Never" Condition="Exists('$(LcmNativeDir)LanCamera.Media.pdb')" />
     <None Include="$(LcmNativeDir)LanCamera.VirtualCamera.dll" Link="LanCamera.VirtualCamera.dll" CopyToOutputDirectory="PreserveNewest" Condition="Exists('$(LcmNativeDir)LanCamera.VirtualCamera.dll')" />
   </ItemGroup>
 </Project>

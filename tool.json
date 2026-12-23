@@ -10,7 +10,7 @@
   "appId": "KotorinToys.LanCamera",
   "manual": "README.md",
   "readme": "README.md",
-  "distributionStatus": "unpublished",
+  "distributionStatus": "published",
   "repositoryUrl": "https://github.com/KotorinChunChun/LanCamera",
   "supportedEnvironment": "windows11-x64",
   "investigationStatus": "confirmed",
@@ -21,21 +21,6 @@
     "silent-start"
   ],
   "runtimes": [
-    {
-      "id": "dotnet-desktop-10-x64",
-      "name": ".NET 10 デスクトップ ランタイム（x64）",
-      "kind": "dotnet-desktop",
-      "major": 10,
-      "feature": "すべての機能",
-      "guide": "https://dotnet.microsoft.com/ja-jp/download/dotnet/10.0"
-    },
-    {
-      "id": "aspnetcore-10-x64",
-      "name": "ASP.NET Core 10 ランタイム（x64）",
-      "kind": "external",
-      "feature": "すべての機能",
-      "guide": "https://dotnet.microsoft.com/ja-jp/download/dotnet/10.0"
-    },
     {
       "id": "lan-camera-media",
       "name": "LanCamera.Media.dll",
