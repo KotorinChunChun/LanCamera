@@ -1,6 +1,7 @@
 using System.IO;
 using System.Threading;
 using System.Windows;
+using KotorinToys.Integration;
 using LanCamera.Runtime;
 using LanCamera.Runtime.Net;
 
@@ -17,10 +18,15 @@ public partial class App : Application
     private NodeHost? _host;
     private TrayIcon? _tray;
     private MainWindow? _main;
+    private System.Windows.Forms.Control? _dispatcher;
+    private ManagementEndpoint? _management;
+    private StartupErrorWindow? _error;
+    private bool _starting;
+    private bool _quitting;
 
     public static string Title(string window) => $"{window} - LanCamera - {Version}";
 
-    protected override async void OnStartup(StartupEventArgs e)
+    protected override void OnStartup(StartupEventArgs e)
     {
         base.OnStartup(e);
         // Verification aid: software rendering lets window-only capture (PrintWindow) work over remote desktop.
@@ -29,6 +35,7 @@ public partial class App : Application
         var args = e.Args;
         string? Opt(string n) => Array.IndexOf(args, n) is var i and >= 0 && i + 1 < args.Length ? args[i + 1] : null;
         var test = args.Contains("--test");
+        var silent = args.Contains("--startup");
         var data = Opt("--data") ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "LanCamera", test ? "test" : "default");
         data = Path.GetFullPath(data);
         // One app instance per profile directory (A/B/C test terminals each use their own --data).
@@ -39,13 +46,46 @@ public partial class App : Application
         {
             // Already running, maybe hidden in the tray: ask that instance to show its window. This process was
             // started by the user, so it may pass on the right to take the foreground.
-            _ = AllowSetForegroundWindow(AnyProcess);
-            _showRequest.Set();
+            if (!silent)
+            {
+                _ = AllowSetForegroundWindow(AnyProcess);
+                _showRequest.Set();
+            }
             Shutdown(0);
             return;
         }
-        Directory.CreateDirectory(data);
-        RuntimeLog.Configure(Path.Combine(data, "logs"), "app");
+        void Open()
+        {
+            if (_starting || _quitting) return;
+            if (_error is not null) { _error.Activate(); return; }
+            if (_main is not null) { ShowMain(); return; }
+            _starting = true;
+            _ = StartCameraAsync(data, test, Opt("--ui-snapshot"));
+        }
+
+        _showWait = ThreadPool.RegisterWaitForSingleObject(_showRequest, (_, _) => Dispatcher.BeginInvoke(Open), null, Timeout.Infinite, executeOnlyOnce: false);
+        // 独立した試験端末や別の保存先から通常の管理窓口を奪わない。
+        if (test || Opt("--data") is null)
+        {
+            var id = test ? "lan-camera-test-" + instance[^16..].ToLowerInvariant() : "lan-camera";
+            _dispatcher = new System.Windows.Forms.Control();
+            _management = new ManagementEndpoint(id, _dispatcher, Open, Quit, StopBlockReason);
+        }
+        if (!silent) Open();
+    }
+
+    private string? StopBlockReason()
+    {
+        if (_starting || _quitting) return "起動または終了の処理中です。";
+        if (_main?.OwnedWindows.OfType<AdjustWindow>().Any() == true) return "調整画面を閉じてください。";
+        if (_node?.Subscriptions.Snapshot().Any() == true) return "配信を停止してから終了してください。";
+        return null;
+    }
+
+    private async Task StartCameraAsync(string data, bool test, string? snapshot)
+    {
+        // 無表示の管理起動ではここに入らず、撮影・通信・設定の復元は表示要求まで待つ。
+        await System.Windows.Threading.Dispatcher.Yield();
         DispatcherUnhandledException += (_, ex) =>
         {
             RuntimeLog.Error("ui", ex.Exception);
@@ -53,6 +93,8 @@ public partial class App : Application
         };
         try
         {
+            Directory.CreateDirectory(data);
+            RuntimeLog.Configure(Path.Combine(data, "logs"), "app");
             var profile = NodeProfile.LoadForStart(Path.Combine(data, "profile.json"), test,
                 () => new NodeProfile { Name = Environment.MachineName, Role = NodeRole.Both, RemoteControlEnabled = false });
             if (profile.RoleOnRestart is { } next)
@@ -64,10 +106,20 @@ public partial class App : Application
             await _node.StartAsync();
             _host = new NodeHost(_node);
             await _host.StartAsync();
+            _main = new MainWindow(_host, data);
+            _tray = new TrayIcon(_node, ShowMain, StopSending, Quit);
+            Microsoft.Win32.SystemEvents.PowerModeChanged += PowerChanged;
+            _main.Show();
         }
         catch (Exception ex)
         {
             RuntimeLog.Error("startup", ex);
+            Microsoft.Win32.SystemEvents.PowerModeChanged -= PowerChanged;
+            _tray?.Dispose();
+            _tray = null;
+            _main?.AllowClose();
+            _main?.Close();
+            _main = null;
             // Release whatever StartAsync opened (cameras, encoders, sockets) before showing the error.
             try
             {
@@ -80,17 +132,13 @@ public partial class App : Application
             }
             _host = null;
             _node = null;
-            var err = new StartupErrorWindow(ex.Message);
-            err.Closed += (_, _) => Shutdown(1);
-            err.Show();
+            _error = new StartupErrorWindow(ex.Message);
+            _error.Closed += (_, _) => Shutdown(1);
+            _error.Show();
             return;
         }
-        _main = new MainWindow(_host, data);
-        _tray = new TrayIcon(_node, ShowMain, StopSending, Quit);
-        Microsoft.Win32.SystemEvents.PowerModeChanged += PowerChanged;
-        _main.Show();
-        _showWait = ThreadPool.RegisterWaitForSingleObject(_showRequest, (_, _) => Dispatcher.BeginInvoke(ShowMain), null, Timeout.Infinite, executeOnlyOnce: false);
-        if (Opt("--ui-snapshot") is { } snap) _ = _main.SnapshotAsync(Path.GetFullPath(snap));
+        finally { _starting = false; }
+        if (snapshot is not null) _ = _main.SnapshotAsync(Path.GetFullPath(snapshot));
     }
 
     private void ShowMain()
@@ -126,8 +174,9 @@ public partial class App : Application
 
     public async void Quit()
     {
+        if (_quitting || _starting) return;
+        _quitting = true;
         Microsoft.Win32.SystemEvents.PowerModeChanged -= PowerChanged;
-        _showWait?.Unregister(null);
         _main?.CloseTrayNotice();
         _tray?.Dispose();
         _main?.SavePlacement();
@@ -135,7 +184,16 @@ public partial class App : Application
         _main?.Close();
         if (_host is not null) await _host.DisposeAsync();
         if (_node is not null) await _node.DisposeAsync();
-        _single?.ReleaseMutex();
         Shutdown(0);
+    }
+
+    protected override void OnExit(ExitEventArgs e)
+    {
+        _management?.Dispose();
+        _dispatcher?.Dispose();
+        _showWait?.Unregister(null);
+        _showRequest?.Dispose();
+        _single?.Dispose();
+        base.OnExit(e);
     }
 }

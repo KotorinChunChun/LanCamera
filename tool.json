@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "id": "lan-camera",
+  "name": "LanCamera",
+  "version": "0.1.1",
+  "summary": "LAN 内の PC やスマホのカメラ映像を切り替え、合成して会議アプリに出力します。",
+  "category": "撮影、配信",
+  "executable": "src/LanCamera.App/bin/Release/net10.0-windows10.0.19041.0/LanCamera.exe",
+  "installedExecutable": "LanCamera.exe",
+  "appId": "KotorinToys.LanCamera",
+  "manual": "README.md",
+  "readme": "README.md",
+  "distributionStatus": "unpublished",
+  "repositoryUrl": "https://github.com/KotorinChunChun/LanCamera",
+  "supportedEnvironment": "windows11-x64",
+  "investigationStatus": "confirmed",
+  "capabilities": [
+    "status",
+    "show",
+    "stop",
+    "silent-start"
+  ],
+  "runtimes": [
+    {
+      "id": "dotnet-desktop-10-x64",
+      "name": ".NET 10 デスクトップ ランタイム（x64）",
+      "kind": "dotnet-desktop",
+      "major": 10,
+      "feature": "すべての機能",
+      "guide": "https://dotnet.microsoft.com/ja-jp/download/dotnet/10.0"
+    },
+    {
+      "id": "aspnetcore-10-x64",
+      "name": "ASP.NET Core 10 ランタイム（x64）",
+      "kind": "external",
+      "feature": "すべての機能",
+      "guide": "https://dotnet.microsoft.com/ja-jp/download/dotnet/10.0"
+    },
+    {
+      "id": "lan-camera-media",
+      "name": "LanCamera.Media.dll",
+      "kind": "file",
+      "path": "LanCamera.Media.dll",
+      "feature": "映像処理"
+    },
+    {
+      "id": "lan-camera-virtual-camera",
+      "name": "LanCamera.VirtualCamera.dll",
+      "kind": "file",
+      "path": "LanCamera.VirtualCamera.dll",
+      "feature": "仮想カメラ出力"
+    }
+  ]
+}

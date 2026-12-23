@@ -11,3 +11,5 @@ TestResults/
 *.VC.db
 *.VC.opendb
 .dotnet-cli/
+/dev/history/*/logs/
+*.log

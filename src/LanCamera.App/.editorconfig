@@ -1,0 +1,3 @@
+# 共通管理窓口を原本と同一に保つ。応答の能力配列に限って静的フィールド化を求めない。
+[ManagementEndpoint.cs]
+dotnet_diagnostic.CA1861.severity = none

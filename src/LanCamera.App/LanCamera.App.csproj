@@ -10,6 +10,8 @@
   <ItemGroup>
     <Using Remove="System.Windows.Forms" />
     <Using Remove="System.Drawing" />
+    <Using Include="System.IO" />
+    <Using Include="System.Windows.Forms.Control" Alias="Control" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="..\LanCamera.Runtime\LanCamera.Runtime.csproj" />
