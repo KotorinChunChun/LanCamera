@@ -45,10 +45,18 @@ public sealed partial class LanCameraNode
 
     public IReadOnlyList<DiscoveredDevice> Discovered => [.. _discovered.Values.OrderBy(d => d.Name, StringComparer.CurrentCulture)];
 
+    /// <summary>Unregistered PCs announced within the last ten seconds (one announcement every three): the list of 「PC を追加」.</summary>
+    public IReadOnlyList<DiscoveredDevice> PairingCandidates() => PairingCandidates(Discovered, id => Trust.TryGet(id, out _), DateTimeOffset.UtcNow);
+
+    public static IReadOnlyList<DiscoveredDevice> PairingCandidates(IEnumerable<DiscoveredDevice> seen, Func<string, bool> isTrusted, DateTimeOffset now) =>
+        [.. seen.Where(d => now - d.LastSeen < TimeSpan.FromSeconds(10) && !isTrusted(d.DeviceId))];
+
     /// <summary>Verifies an announcement: device id must match the certificate key, signature valid, time fresh.</summary>
     public static bool VerifyAnnouncement(Announcement a, DateTimeOffset now)
     {
         ArgumentNullException.ThrowIfNull(a);
+        // The packet is not authenticated: any member may be missing.
+        if (a.DeviceId is null || a.Name is null || a.Certificate is null || a.Signature is null) return false;
         if (a.V != 1 || a.ControlPort is <= 0 or > 65535 || a.Name.Length > 64) return false;
         if (Math.Abs(now.ToUnixTimeSeconds() - a.Time) > 60) return false;
         try
@@ -99,10 +107,7 @@ public sealed partial class LanCameraNode
         {
             try
             {
-                var a = new Announcement(1, Identity.DeviceId, Profile.Name, ControlEndPoint!.Port, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), Identity.Certificate.RawData, []);
-                a = a with { Signature = Identity.Sign(a.SignedBytes()) };
-                var bytes = JsonSerializer.SerializeToUtf8Bytes(a);
-                await _discovery!.SendAsync(bytes, target, ct).ConfigureAwait(false);
+                await _discovery!.SendAsync(CreateAnnouncement(), target, ct).ConfigureAwait(false);
                 await Task.Delay(TimeSpan.FromSeconds(3), ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) { return; }
@@ -121,27 +126,39 @@ public sealed partial class LanCameraNode
             try { r = await _discovery!.ReceiveAsync(ct).ConfigureAwait(false); }
             catch (OperationCanceledException) { return; }
             catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { return; }
-            if (r.Buffer.Length > 4096) continue;
-            // Unauthenticated input: at most one announcement per source address per second reaches the
-            // (comparatively expensive) certificate parse and signature check.
-            var nowTicks = Environment.TickCount64;
-            if (_lastFromAddress.TryGetValue(r.RemoteEndPoint.Address, out var prevTicks) && nowTicks - prevTicks < 1000) continue;
-            _lastFromAddress[r.RemoteEndPoint.Address] = nowTicks;
-            if (_lastFromAddress.Count > 1024) _lastFromAddress.Clear();
-            Announcement? a;
-            try { a = JsonSerializer.Deserialize<Announcement>(r.Buffer); }
-            catch (JsonException) { continue; }
-            if (a is null || a.DeviceId == Identity.DeviceId || !VerifyAnnouncement(a, DateTimeOffset.UtcNow)) continue;
-            var ep = new IPEndPoint(r.RemoteEndPoint.Address, a.ControlPort);
-            var trusted = Trust.TryGet(a.DeviceId, out _);
-            // Replays of a valid announcement (from spoofed addresses) carry the same time: only strictly newer
-            // announcements may update the endpoint, so a replay cannot push the real endpoints out.
-            if (_lastAnnouncementTime.TryGetValue(a.DeviceId, out var lastTime) && a.Time <= lastTime) continue;
-            _lastAnnouncementTime[a.DeviceId] = a.Time;
-            if (!trusted && !_discovered.ContainsKey(a.DeviceId) && _discovered.Count >= MaxDiscovered) PruneDiscovered();
-            if (!trusted && _discovered.Count >= MaxDiscovered) continue;
-            _discovered[a.DeviceId] = new DiscoveredDevice(a.DeviceId, SanitizeName(a.Name), ep, trusted, DateTimeOffset.UtcNow);
-            if (trusted) EnsureLink(a.DeviceId).AddEndpoint(ep, LanCamera.Core.EndpointSource.Discovery);
+            OnAnnouncement(r.Buffer, r.RemoteEndPoint.Address);
         }
+    }
+
+    /// <summary>One received packet. Anything malformed is dropped: the search must go on.</summary>
+    internal void OnAnnouncement(byte[] packet, IPAddress from)
+    {
+        if (packet.Length > 4096) return;
+        // Unauthenticated input: at most one announcement per source address per second reaches the
+        // (comparatively expensive) certificate parse and signature check.
+        var nowTicks = Environment.TickCount64;
+        if (_lastFromAddress.TryGetValue(from, out var prevTicks) && nowTicks - prevTicks < 1000) return;
+        _lastFromAddress[from] = nowTicks;
+        if (_lastFromAddress.Count > 1024) _lastFromAddress.Clear();
+        Announcement? a;
+        try { a = JsonSerializer.Deserialize<Announcement>(packet); }
+        catch (JsonException) { return; }
+        if (a is null || a.DeviceId == Identity.DeviceId || !VerifyAnnouncement(a, DateTimeOffset.UtcNow)) return;
+        var ep = new IPEndPoint(from, a.ControlPort);
+        var trusted = Trust.TryGet(a.DeviceId, out _);
+        // Replays of a valid announcement (from spoofed addresses) carry the same time: only strictly newer
+        // announcements may update the endpoint, so a replay cannot push the real endpoints out.
+        if (_lastAnnouncementTime.TryGetValue(a.DeviceId, out var lastTime) && a.Time <= lastTime) return;
+        _lastAnnouncementTime[a.DeviceId] = a.Time;
+        if (!trusted && !_discovered.ContainsKey(a.DeviceId) && _discovered.Count >= MaxDiscovered) PruneDiscovered();
+        if (!trusted && _discovered.Count >= MaxDiscovered) return;
+        _discovered[a.DeviceId] = new DiscoveredDevice(a.DeviceId, SanitizeName(a.Name), ep, trusted, DateTimeOffset.UtcNow);
+        if (trusted) EnsureLink(a.DeviceId).AddEndpoint(ep, LanCamera.Core.EndpointSource.Discovery);
+    }
+
+    internal byte[] CreateAnnouncement()
+    {
+        var a = new Announcement(1, Identity.DeviceId, Profile.Name, ControlEndPoint!.Port, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), Identity.Certificate.RawData, []);
+        return JsonSerializer.SerializeToUtf8Bytes(a with { Signature = Identity.Sign(a.SignedBytes()) });
     }
 }

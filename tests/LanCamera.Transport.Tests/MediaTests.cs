@@ -118,6 +118,38 @@ internal sealed class MediaLink : IDisposable
 public class MediaTests(ITestOutputHelper output)
 {
     [Fact]
+    public async Task Time_spent_before_sending_is_told_and_is_not_taken_for_a_queue_on_the_path()
+    {
+        using var link = new MediaLink();
+        static long Now() => (long)(Stopwatch.GetTimestamp() * 1e7 / Stopwatch.Frequency);
+        var trend = new LanCamera.Core.TransitTrend();
+        var asCaptured = new LanCamera.Core.TransitTrend();
+        async Task Frames(int first, int count, int oldMs)
+        {
+            for (var i = first; i < first + count; i++)
+            {
+                link.Sender.SendFrame([1, 2, 3], Now() - oldMs * 10_000L, i, i == 0);
+                await Task.Delay(20);
+            }
+            var limit = Stopwatch.StartNew();
+            while (link.Drain().Count < first + count && limit.Elapsed < TimeSpan.FromSeconds(3)) await Task.Delay(5);
+            foreach (var (f, at) in link.Drain().Skip(first))
+            {
+                var arrival = (long)(at * 1e7 / Stopwatch.Frequency);
+                trend.Record(f.Sent100ns, arrival);
+                asCaptured.Record(f.Capture100ns, arrival);
+                Assert.InRange(f.Sent100ns - f.Capture100ns, (oldMs - 2) * 10_000L, (oldMs + 60) * 10_000L);
+            }
+        }
+        await Frames(0, 5, 40);
+        Assert.False(trend.Sample());
+        Assert.False(asCaptured.Sample());
+        await Frames(5, 8, 240); // a new encoder starts: 200 ms more before the network is reached
+        Assert.True(asCaptured.Sample()); // what lowered the picture for nothing up to v0.1.11
+        Assert.False(trend.Sample());
+    }
+
+    [Fact]
     public async Task Recovery_ignores_late_nacks_but_repairs_new_frames()
     {
         using var link = new MediaLink(new MediaSenderOptions { Pacing = false },

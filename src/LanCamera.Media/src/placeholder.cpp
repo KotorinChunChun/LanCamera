@@ -29,7 +29,7 @@ HFONT MakeFont(int height, int weight) {
 }
 } // namespace
 
-bool DrawPlaceholderBgra(int32_t slot, int32_t width, int32_t height, std::vector<uint8_t>& out) {
+bool DrawPlaceholderBgra(int32_t width, int32_t height, std::vector<uint8_t>& out) {
     out.assign(static_cast<size_t>(width) * height * 4, 0);
     FillBackground(out);
     if (width < 16 || height < 16) return true;
@@ -69,19 +69,12 @@ bool DrawPlaceholderBgra(int32_t slot, int32_t width, int32_t height, std::vecto
     }
 
     HFONT big = MakeFont(height / 6, FW_SEMIBOLD);
-    HFONT small = MakeFont(height / 14, FW_NORMAL);
-    bool ok = big && small;
+    bool ok = big != nullptr;
     if (ok) {
-        RECT r1{0, height * 33 / 100, width, height * 58 / 100};
+        RECT r1{0, 0, width, height};
         HGDIOBJ old_font = SelectObject(dc, big);
         SetTextColor(dc, RGB(0xDC, 0xDC, 0xDC));
         DrawTextW(dc, L"接続待ち", -1, &r1, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-        SelectObject(dc, small);
-        wchar_t label[32];
-        swprintf_s(label, L"スロット %d", slot);
-        RECT r2{0, height * 60 / 100, width, height * 72 / 100};
-        SetTextColor(dc, RGB(0xA0, 0xA0, 0xA0));
-        DrawTextW(dc, label, -1, &r2, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         SelectObject(dc, old_font);
     }
     GdiFlush();
@@ -89,7 +82,6 @@ bool DrawPlaceholderBgra(int32_t slot, int32_t width, int32_t height, std::vecto
     for (size_t i = 3; i < out.size(); i += 4) out[i] = 255; // GDI leaves alpha undefined
 
     if (big) DeleteObject(big);
-    if (small) DeleteObject(small);
     SelectObject(dc, old_bmp);
     DeleteObject(bmp);
     DeleteDC(dc);

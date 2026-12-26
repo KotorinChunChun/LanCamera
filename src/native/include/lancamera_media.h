@@ -104,6 +104,9 @@ LCM_API lcm_result LCM_CALL lcm_frame_set_meta(lcm_frame* frame, int64_t capture
 LCM_API lcm_result LCM_CALL lcm_frame_from_bgra(const uint8_t* bgra, int32_t stride, int32_t width, int32_t height, lcm_frame** out_frame);
 // Converts a frame to BGRA (BT.709 limited range, scaled to dst size with bilinear filter).
 LCM_API lcm_result LCM_CALL lcm_frame_to_bgra(const lcm_frame* frame, uint8_t* dst, int32_t dst_stride, int32_t dst_width, int32_t dst_height);
+typedef struct lcm_rect_f { float x, y, w, h; } lcm_rect_f; // normalised 0..1 source coordinates
+// The same for a part of the frame.
+LCM_API lcm_result LCM_CALL lcm_frame_region_to_bgra(const lcm_frame* frame, const lcm_rect_f* region, uint8_t* dst, int32_t dst_stride, int32_t dst_width, int32_t dst_height);
 
 // JPEG for the browser page. The encoders write into the caller's buffer and fail when it is too small.
 LCM_API lcm_result LCM_CALL lcm_jpeg_from_bgra(const uint8_t* bgra, int32_t stride, int32_t width, int32_t height, int32_t quality, uint8_t* dst, int32_t capacity, int32_t* out_size);
@@ -115,7 +118,6 @@ LCM_API lcm_result LCM_CALL lcm_frame_from_jpeg(const uint8_t* data, int32_t siz
 // Scaler / cropper (GPU via D3D11 video processor, CPU fallback)
 // ---------------------------------------------------------------------------
 typedef struct lcm_scaler lcm_scaler;
-typedef struct lcm_rect_f { float x, y, w, h; } lcm_rect_f; // normalised 0..1 source coordinates
 
 #define LCM_SCALER_FLAG_FORCE_CPU 0x1u
 LCM_API lcm_result LCM_CALL lcm_scaler_create(uint32_t flags, lcm_scaler** out_scaler);
@@ -306,7 +308,7 @@ LCM_API void LCM_CALL lcm_decoder_close(struct lcm_decoder* decoder);
 // ---------------------------------------------------------------------------
 // Compositor (Direct3D 11, GPU; WARP fallback)
 // ---------------------------------------------------------------------------
-#define LCM_MAX_LAYERS 16
+#define LCM_MAX_LAYERS 17 // 16 cameras and one overlay
 #define LCM_MAX_INPUT_SLOTS 32
 
 typedef struct lcm_color_adjust {

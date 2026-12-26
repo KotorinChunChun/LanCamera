@@ -15,10 +15,11 @@ internal sealed class DirectConnection : IDisposable
     private readonly CancellationTokenSource _stop = new();
     private bool _busy;
 
-    internal FrameworkElement Controls(TextBox peerAddress)
+    /// <param name="connected">Gets the address of the other PC.</param>
+    internal FrameworkElement Controls(Action<string> connected)
     {
         var group = new StackPanel();
-        var status = new TextBlock { TextWrapping = TextWrapping.Wrap, Foreground = peerAddress.Foreground, Margin = new Thickness(4) };
+        var status = new TextBlock { TextWrapping = TextWrapping.Wrap, Foreground = Ui.Res("Text"), Margin = new Thickness(4) };
         var choices = new WrapPanel();
         var scan = new Button { Content = "Windows 登録済みの相手を表示" };
         var release = new Button { Content = "直接接続を終了", IsEnabled = _device is not null };
@@ -83,8 +84,8 @@ internal sealed class DirectConnection : IDisposable
                             }
                             _device = next;
                             next = null;
-                            peerAddress.Text = address;
                             status.Text = $"{item.Name}　{address}（端末登録は別途必要）";
+                            connected(address);
                         }
                         catch (Exception ex) when (ex is not OutOfMemoryException)
                         {

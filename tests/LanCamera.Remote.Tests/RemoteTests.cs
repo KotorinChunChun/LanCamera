@@ -130,6 +130,9 @@ public sealed class RemoteAuthTests
     [
         ("/api/select", new { expectedStateVersion = version, requestId = Harness.NewId(), deviceId = target.DeviceId, input = TestTarget.B.ToString() }),
         ("/api/recall", new { expectedStateVersion = version, requestId = Harness.NewId(), deviceId = target.DeviceId, sceneId = "s2" }),
+        ("/api/layout", new { expectedStateVersion = version, requestId = Harness.NewId(), deviceId = target.DeviceId, layout = "Grid2x2" }),
+        ("/api/move", new { requestId = Harness.NewId(), deviceId = target.DeviceId, input = TestTarget.B.ToString() }),
+        ("/api/save", new { requestId = Harness.NewId(), deviceId = target.DeviceId, expectedStateVersion = version }),
         ("/api/take", new { requestId = Harness.NewId(), deviceId = target.DeviceId, expectedStateVersion = version }),
         ("/api/cut", new { requestId = Harness.NewId(), deviceId = target.DeviceId, expectedStateVersion = version }),
         ("/api/logout", new { deviceId = target.DeviceId }),
@@ -219,6 +222,67 @@ public sealed class RemoteCommandTests
     }
 
     [Fact]
+    public async Task Layout_and_order_are_shared_with_the_window()
+    {
+        using var dir = new TempDir();
+        var target = new TestTarget(dir.Path);
+        target.Switcher.Instant = true;
+        await using var host = await Harness.StartAsync(target, dir.Path);
+        using var phone = await Harness.PairedPhoneAsync(host);
+        async Task<string?> Shown() => (await phone.GetStateAsync()).Body.GetProperty("layout").GetString();
+        async Task<HttpStatusCode> Set(string path, object body) => (await phone.PostAsync(path, body)).Status;
+        object Layout(string? layout) => new { requestId = Harness.NewId(), deviceId = target.DeviceId, layout };
+        object Move(string? input, string? before) => new { requestId = Harness.NewId(), deviceId = target.DeviceId, input, before };
+
+        var choices = (await phone.GetStateAsync()).Body.GetProperty("layouts").EnumerateArray().ToList();
+        Assert.Equal(["自動", "単一", "左右", "上下", "2×2", "小窓", "メイン＋サブ"], choices.Select(c => c.GetProperty("name").GetString()));
+        Assert.Equal("auto", await Shown());
+        foreach (var id in choices.Select(c => c.GetProperty("id").GetString()).Reverse())
+        {
+            Assert.Equal(HttpStatusCode.OK, await Set("/api/layout", Layout(id)));
+            Assert.Equal(id, await Shown());
+        }
+        Assert.True(target.Switcher.Snapshot().AutoLayout);
+        target.Switcher.Execute(new SetLayoutCommand("window", CommandSource.Desktop, LayoutKind.PictureInPicture));
+        Assert.Equal("PictureInPicture", await Shown());
+        foreach (var bad in new[] { null, "", "Free", "1", "single" }) Assert.Equal(HttpStatusCode.BadRequest, await Set("/api/layout", Layout(bad)));
+        Assert.Equal("PictureInPicture", await Shown());
+
+        Assert.Equal(HttpStatusCode.OK, await Set("/api/move", Move(TestTarget.B.ToString(), TestTarget.A.ToString())));
+        Assert.Equal(HttpStatusCode.OK, await Set("/api/move", Move(TestTarget.B.ToString(), null)));
+        Assert.Equal([(TestTarget.B.ToString(), TestTarget.A.ToString()), (TestTarget.B.ToString(), null)], target.Moves);
+        foreach (var bad in new[] { null, "pc-x/none" }) Assert.Equal(HttpStatusCode.BadRequest, await Set("/api/move", Move(bad, null)));
+    }
+
+    [Fact]
+    public async Task A_scene_is_saved_with_the_name_of_the_pc_and_a_camera_is_told_that_it_is_on_air()
+    {
+        using var dir = new TempDir();
+        var target = new TestTarget(dir.Path);
+        target.Switcher.Instant = true;
+        await using var host = await Harness.StartAsync(target, dir.Path);
+        using var phone = await Harness.PairedPhoneAsync(host);
+        async Task<bool> Is(string what) => (await phone.GetStateAsync()).Body.GetProperty(what).GetBoolean();
+        async Task<HttpStatusCode> Save() => (await phone.PostAsync("/api/save", new { requestId = Harness.NewId(), deviceId = target.DeviceId })).Status;
+        Assert.False(await Is("canSaveScene"));
+        Assert.Equal(HttpStatusCode.BadRequest, await Save());
+        target.NewSceneName = "左右　A＋B";
+        Assert.True(await Is("canSaveScene"));
+        Assert.Equal(HttpStatusCode.OK, await Save());
+        Assert.Equal(["発表者", "ボード", "分割", "左右　A＋B"], target.Scenes().Select(s => s.Name));
+
+        var id = host.Devices[0].Id;
+        host.SetRoles(id, BrowserRoles.Camera); // sees nothing else of the program
+        Assert.False(await Is("selfOnAir"));
+        Assert.True(InputRef.TryParse(target.BrowserInputRef(id), out var self));
+        target.Switcher.Execute(new SelectCameraCommand("w", CommandSource.Desktop, self));
+        target.Switcher.Tick();
+        Assert.True(await Is("selfOnAir"));
+        Assert.False(await Is("canSaveScene"));
+        Assert.Equal(HttpStatusCode.Forbidden, await Save());
+    }
+
+    [Fact]
     public async Task Csrf_origin_and_device_mismatch_are_rejected_without_state_change()
     {
         using var dir = new TempDir();
@@ -296,7 +360,7 @@ public sealed class RemoteCommandTests
         await phone.PostAsync("/api/select", new { expectedStateVersion = target.Switcher.Snapshot().StateVersion, requestId = Harness.NewId(), deviceId = target.DeviceId, input = TestTarget.B.ToString() });
         var before = target.Switcher.Snapshot();
 
-        var gets = new[] { "/", "/index.html", "/app.js", "/app.css", "/api/state", "/api/pair", "/api/select", "/api/recall", "/api/take", "/api/cut", "/api/logout", "/api/nope" };
+        var gets = new[] { "/", "/index.html", "/app.js", "/app.css", "/api/state", "/api/pair", "/api/select", "/api/lens", "/api/recall", "/api/take", "/api/cut", "/api/logout", "/api/nope" };
         foreach (var path in gets)
         {
             foreach (var query in new[] { "", "?requestId=" + Harness.NewId() + "&deviceId=node-1&input=pc-b/cam1&sceneId=s2&expectedStateVersion=" + before.StateVersion })
@@ -426,6 +490,28 @@ public sealed class RemoteCommandTests
 public sealed class RemotePairingAndStorageTests
 {
     [Fact]
+    public async Task Failed_permission_writes_leave_the_registration_visible_and_retryable()
+    {
+        using var dir = new TempDir();
+        await using var host = await Harness.StartAsync(new TestTarget(dir.Path), dir.Path);
+        using var phone = new Phone(host);
+        using var response = await phone.PairAsync(host.OpenPairing(TimeSpan.FromMinutes(1)).Code);
+        response.EnsureSuccessStatusCode();
+        var device = Assert.Single(host.Devices);
+        var roles = device.Roles ^ BrowserRoles.Control;
+        using (File.Open(Path.Combine(dir.Path, "remote-browsers.bin.tmp"), FileMode.Create, FileAccess.Write, FileShare.None))
+        {
+            Assert.ThrowsAny<IOException>(() => host.SetRoles(device.Id, roles));
+            Assert.Equal(device.Roles, Assert.Single(host.Devices).Roles);
+            Assert.ThrowsAny<IOException>(() => host.Revoke(device.Id));
+            Assert.Equal(device.Id, Assert.Single(host.Devices).Id);
+        }
+        Assert.True(host.SetRoles(device.Id, roles));
+        Assert.True(host.Revoke(device.Id));
+        Assert.Empty(host.Devices);
+    }
+
+    [Fact]
     public async Task Pairing_code_expires_is_single_use_and_dies_after_five_failures()
     {
         using var dir = new TempDir();
@@ -463,6 +549,20 @@ public sealed class RemotePairingAndStorageTests
         for (var i = 0; i < 4; i++) (await second.PairAsync(wrong)).Dispose();
         using (var res = await second.PairAsync(code.Code)) Assert.Equal(HttpStatusCode.OK, res.StatusCode);
         Assert.Equal(2, host.Devices.Count);
+
+        // The one below 「＋」 is only scanned: too long to guess, and closed without touching a newer one.
+        code = host.OpenPairing(TimeSpan.FromMinutes(1), scanOnly: true);
+        Assert.Matches("^[A-Za-z0-9_-]{22}$", code.Code);
+        Assert.True(host.IsPairingOpen(code));
+        using (var scanner = new Phone(host))
+        using (var res = await scanner.PairAsync(code.Code)) Assert.Equal(HttpStatusCode.OK, res.StatusCode);
+        Assert.False(host.IsPairingOpen(code));
+        Assert.True(host.Revoke(host.Devices.OrderBy(d => d.RegisteredAt).Last().Id));
+        var newer = host.OpenPairing(TimeSpan.FromMinutes(1));
+        host.ClosePairing(code);
+        Assert.True(host.IsPairingOpen(newer));
+        host.ClosePairing(newer);
+        Assert.False(host.IsPairingOpen(newer));
 
         // Pairing also requires the server's own Origin.
         code = host.OpenPairing(TimeSpan.FromMinutes(1));
@@ -540,7 +640,7 @@ public sealed class RemotePairingAndStorageTests
         Assert.StartsWith(RemoteControlHost.InsecureCookieName + "=", phone.LastSetCookie, StringComparison.Ordinal);
         using var res = await phone.Http.GetAsync("/");
         var html = await res.Content.ReadAsStringAsync();
-        Assert.Contains("ブラウザー操作 - LanCamera - v0.1.1", html, StringComparison.Ordinal);
+        Assert.Contains("ブラウザー操作 - LanCamera - v0.1.13", html, StringComparison.Ordinal);
         Assert.Contains("default-src 'none'", res.Headers.GetValues("Content-Security-Policy").Single(), StringComparison.Ordinal);
     }
 

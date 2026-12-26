@@ -191,6 +191,146 @@ public class PairingTests
         Assert.Equal(PairingWindow.MaxAttempts, window.RemainingAttempts);
     }
 
+    private static readonly TimeSpan Ten = TimeSpan.FromMinutes(10), Five = TimeSpan.FromMinutes(5);
+
+    private static Task<TrustedPeer> Pair(Device server, Device client, string pin, string? fingerprint = null) =>
+        ControlConnector.PairAsync(server.EndPoint, client.Identity, client.Trust, pin, PeerPermissions.All, new ControlConnectorOptions { ExpectedFingerprint = fingerprint }, TestUtil.Token);
+
+    private static PairingWindow OpenRenewing(Device device, ManualClock clock)
+    {
+        device.Listen();
+        device.Listener!.Pairing.Clock = clock;
+        return device.Listener.Pairing.Open(Ten, PeerPermissions.All, Five);
+    }
+
+    [Fact]
+    public async Task A_new_pin_is_added_every_five_minutes_and_each_lasts_ten()
+    {
+        await using var camera = new Device("Camera");
+        var clock = new ManualClock();
+        var window = OpenRenewing(camera, clock);
+        var a = window.Pin;
+        clock.Advance(Five - TimeSpan.FromSeconds(1));
+        Assert.Equal([a], window.Pins.Select(p => p.Pin));
+        clock.Advance(TimeSpan.FromSeconds(1));
+        var b = window.Pin;
+        Assert.NotEqual(a, b);
+        Assert.Equal([b, a], window.Pins.Select(p => p.Pin));
+        Assert.Equal(Five, window.Pins[0].ExpiresAt - window.Pins[1].ExpiresAt);
+        clock.Advance(Five - TimeSpan.FromSeconds(1));
+        Assert.Equal([b, a], window.Pins.Select(p => p.Pin));
+        clock.Advance(TimeSpan.FromSeconds(1));
+        Assert.Equal([window.Pin, b], window.Pins.Select(p => p.Pin));
+        clock.Advance(TimeSpan.FromHours(1)); // nobody looked for an hour
+        Assert.Single(window.Pins);
+        Assert.True(window.IsOpen);
+        camera.Listener!.Pairing.Close();
+        Assert.Equal("closed", window.ClosedReason);
+        Assert.Empty(window.Pins);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task Either_of_two_pins_pairs_and_then_both_are_used_up(int which)
+    {
+        await using var camera = new Device("Camera");
+        await using var viewer = new Device("Viewer");
+        await using var late = new Device("Late");
+        var clock = new ManualClock();
+        var window = OpenRenewing(camera, clock);
+        clock.Advance(Five);
+        var pins = window.Pins.Select(p => p.Pin).ToArray();
+        Assert.Equal(2, pins.Length);
+        await Pair(camera, viewer, pins[which]);
+        Assert.True(camera.Trust.Contains(viewer.Identity.DeviceId));
+        Assert.True(viewer.Trust.Contains(camera.Identity.DeviceId));
+        Assert.Equal("Viewer", window.PairedPeer?.DisplayName);
+        foreach (var pin in pins)
+            Assert.Equal("pairing-closed", (await Assert.ThrowsAsync<PairingFailedException>(() => Pair(camera, late, pin))).Reason);
+    }
+
+    [Fact]
+    public async Task An_ended_pin_is_wrong_and_attempts_are_not_given_back_by_a_new_pin()
+    {
+        await using var camera = new Device("Camera");
+        await using var viewer = new Device("Viewer");
+        var clock = new ManualClock();
+        var window = OpenRenewing(camera, clock);
+        var first = window.Pin;
+        for (var i = 1; i <= PairingWindow.MaxAttempts; i++)
+        {
+            clock.Advance(Ten);
+            if (window.Pins.Any(p => p.Pin == first)) return; // one in a million: drawn again
+            var ex = await Assert.ThrowsAsync<PairingFailedException>(() => Pair(camera, viewer, first));
+            Assert.Equal("wrong-pin", ex.Reason);
+            Assert.Equal(PairingWindow.MaxAttempts - i, ex.RemainingAttempts);
+        }
+        Assert.Equal("attempts-exhausted", window.ClosedReason);
+        Assert.Empty(camera.Trust.Peers);
+    }
+
+    /// <summary>What a device up to v0.1.2 sends: it knows one challenge and ignores the rest.</summary>
+    [Theory]
+    [InlineData(0, true)]
+    [InlineData(1, false)]
+    public async Task An_older_device_pairs_with_the_newest_pin(int which, bool accepted)
+    {
+        await using var camera = new Device("Camera");
+        using var old = DeviceIdentity.Create("Old");
+        var clock = new ManualClock();
+        var window = OpenRenewing(camera, clock);
+        clock.Advance(Five);
+        var pin = window.Pins[which].Pin;
+        var (client, ssl) = await Tls.ConnectAsync(camera.EndPoint, Tls.CreateContext(old), TestUtil.Token);
+        using (client)
+        await using (ssl)
+        {
+            var (certificate, remoteId, fingerprint) = Tls.RemoteIdentity(ssl);
+            certificate.Dispose();
+            await ControlFraming.WriteAsync(ssl, ControlMessage.Internal(WireTypes.Hello, new PairingProtocol.HelloBody(1, "pair", "Old")), TestUtil.Token);
+            var challenge = (await ControlFraming.ReadAsync(ssl, new byte[4], TestUtil.Token))!.Body;
+            var salt = challenge.GetProperty("salt").GetBytesFromBase64();
+            var (a, m1, k, srp) = PairingProtocol.RunClient(salt, challenge.GetProperty("b").GetBytesFromBase64(), pin);
+            var key = PairingProtocol.DeriveConfirmKey(k, salt);
+            var transcript = new PairingProtocol.Transcript(old.DeviceId, remoteId, old.FingerprintHex, fingerprint);
+            await ControlFraming.WriteAsync(ssl, ControlMessage.Internal(WireTypes.PairResponse,
+                new { A = a.ToByteArrayUnsigned(), M1 = m1.ToByteArrayUnsigned(), Mac = PairingProtocol.ComputeMac(key, "client", transcript) }), TestUtil.Token);
+            var result = (await ControlFraming.ReadAsync(ssl, new byte[4], TestUtil.Token))!.Body;
+            Assert.Equal(accepted, result.GetProperty("ok").GetBoolean());
+            if (accepted)
+            {
+                Assert.True(srp.VerifyServerEvidenceMessage(new Org.BouncyCastle.Math.BigInteger(1, result.GetProperty("m2").GetBytesFromBase64())));
+                Assert.Equal(PairingProtocol.ComputeMac(key, "server", transcript), result.GetProperty("mac").GetBytesFromBase64());
+            }
+        }
+        Assert.Equal(accepted, camera.Trust.Contains(old.DeviceId));
+    }
+
+    [Fact]
+    public async Task Another_device_than_the_expected_one_is_told_nothing()
+    {
+        await using var camera = new Device("Camera");
+        await using var viewer = new Device("Viewer");
+        camera.Listen();
+        var window = camera.Listener!.Pairing.Open(TimeSpan.FromSeconds(30));
+        var ex = await Assert.ThrowsAsync<PairingFailedException>(() => Pair(camera, viewer, window.Pin, viewer.Identity.FingerprintHex));
+        Assert.Equal("different-device", ex.Reason);
+        Assert.Equal(PairingWindow.MaxAttempts, window.RemainingAttempts);
+        Assert.Empty(viewer.Trust.Peers);
+        await Pair(camera, viewer, window.Pin, camera.Identity.FingerprintHex);
+        Assert.True(camera.Trust.Contains(viewer.Identity.DeviceId));
+    }
+
+    private sealed class ManualClock : TimeProvider
+    {
+        private long _ticks = TimeSpan.TicksPerDay;
+        public void Advance(TimeSpan by) => _ticks += by.Ticks;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => _ticks;
+        public override DateTimeOffset GetUtcNow() => new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero).AddTicks(_ticks);
+    }
+
     internal static async Task<ControlMessage?> ReadOrNullAsync(Stream stream)
     {
         try

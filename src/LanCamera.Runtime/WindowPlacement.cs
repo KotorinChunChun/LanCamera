@@ -31,7 +31,7 @@ public static class WindowPlacementStore
         {
             return File.Exists(path) ? JsonSerializer.Deserialize<WindowPlacementData>(File.ReadAllText(path)) : null;
         }
-        catch (JsonException)
+        catch (Exception ex) when (ex is JsonException or IOException or UnauthorizedAccessException)
         {
             return null;
         }

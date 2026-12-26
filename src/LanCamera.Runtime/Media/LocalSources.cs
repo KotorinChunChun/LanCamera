@@ -97,6 +97,10 @@ public sealed class LocalSource : IFrameFeed, IDisposable
     public string? DeviceId { get; }
     public LocalSourceStatus Status { get; internal set; } = LocalSourceStatus.Idle;
     public bool Present { get; internal set; } = true;
+    /// <summary>有効 in the settings. Off: never opened.</summary>
+    public bool Enabled { get => _enabled; internal set { lock (_gate) _enabled = value; } }
+    private volatile bool _enabled = true;
+    public bool Usable => Present && Enabled;
     public CaptureStatistics? CaptureStats { get { lock (_gate) return (_backend as CameraCapture)?.Stats(); } }
     internal int? Move(int axis, int step)
     {
@@ -116,6 +120,7 @@ public sealed class LocalSource : IFrameFeed, IDisposable
     {
         lock (_gate)
         {
+            if (!_enabled) throw new NativeMediaException($"camera {Key}", unchecked((int)0x80070005), "disabled");
             if (_users++ == 0)
             {
                 Status = LocalSourceStatus.Starting;
@@ -210,12 +215,14 @@ public sealed class LocalSourceManager : IDisposable
     private readonly Dictionary<string, LocalSource> _sources = [];
     private readonly bool _testGeneratorsAllowed;
     private readonly HashSet<string> _allowedCameraKeys;
+    private readonly HashSet<string> _disabledCameraKeys;
     private readonly ulong _originBase;
 
-    public LocalSourceManager(bool testGeneratorsAllowed, IEnumerable<string> allowedCameraKeys, ulong originBase)
+    public LocalSourceManager(bool testGeneratorsAllowed, IEnumerable<string> allowedCameraKeys, ulong originBase, IEnumerable<string>? disabledCameraKeys = null)
     {
         _testGeneratorsAllowed = testGeneratorsAllowed;
         _allowedCameraKeys = new HashSet<string>(allowedCameraKeys, StringComparer.Ordinal);
+        _disabledCameraKeys = new HashSet<string>(disabledCameraKeys ?? [], StringComparer.Ordinal);
         _originBase = originBase;
     }
 
@@ -239,7 +246,7 @@ public sealed class LocalSourceManager : IDisposable
     public SendDecision? Sendable(string key)
     {
         var s = Find(key);
-        if (s is null || !s.Present) return null;
+        if (s is null || !s.Usable) return null;
         return SendPolicy.Evaluate(s.Descriptor, _testGeneratorsAllowed);
     }
 
@@ -249,6 +256,16 @@ public sealed class LocalSourceManager : IDisposable
         {
             if (allowed) _allowedCameraKeys.Add(key); else _allowedCameraKeys.Remove(key);
             if (_sources.TryGetValue(key, out var s)) s.Descriptor = s.Descriptor with { ExplicitlyAllowed = allowed };
+        }
+        SourcesChanged?.Invoke();
+    }
+
+    public void SetEnabled(string key, bool enabled)
+    {
+        lock (_gate)
+        {
+            if (enabled) _disabledCameraKeys.Remove(key); else _disabledCameraKeys.Add(key);
+            if (_sources.TryGetValue(key, out var s)) s.Enabled = enabled;
         }
         SourcesChanged?.Invoke();
     }
@@ -282,7 +299,7 @@ public sealed class LocalSourceManager : IDisposable
                 var desc = new LocalSourceDescriptor(key, InputOrigin.PhysicalCamera, d.Kind, d.HardwareKey, _allowedCameraKeys.Contains(key));
                 var deviceId = d.Id;
                 var origin = _originBase + (ulong)(_sources.Count + 1);
-                _sources[key] = new LocalSource(desc, d.Name, deviceId, src => OpenCamera(src, deviceId, origin));
+                _sources[key] = new LocalSource(desc, d.Name, deviceId, src => OpenCamera(src, deviceId, origin)) { Enabled = !_disabledCameraKeys.Contains(key) };
                 changed = true;
             }
             foreach (var s in _sources.Values.Where(s => s.Descriptor.Origin == InputOrigin.PhysicalCamera && !seen.Contains(s.Key) && s.Present))
@@ -305,7 +322,7 @@ public sealed class LocalSourceManager : IDisposable
             if (_sources.TryGetValue(key, out var existing)) return existing;
             var desc = new LocalSourceDescriptor(key, InputOrigin.TestGenerator, CameraKind.Unknown, "", TestSourcesAllowed || _allowedCameraKeys.Contains(key));
             var origin = _originBase + 0x1000 + (ulong)spec.Index;
-            s = new LocalSource(desc, spec.Label, null, src => OpenTest(src, spec, origin));
+            s = new LocalSource(desc, spec.Label, null, src => OpenTest(src, spec, origin)) { Enabled = !_disabledCameraKeys.Contains(key) };
             _sources[key] = s;
         }
         SourcesChanged?.Invoke();

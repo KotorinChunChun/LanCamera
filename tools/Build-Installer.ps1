@@ -29,7 +29,7 @@ $wxs = Join-Path $repo 'installer\LanCamera.wxs'
 $wixWork = Join-Path $repo '.artifacts\wix'           # holds .wix\extensions (gitignored)
 $wixVersion = '5.0.2'
 $extensions = @('WixToolset.Firewall.wixext', 'WixToolset.Netfx.wixext')
-$productVersion = '0.1.1'
+$productVersion = '0.1.13'
 
 $Stage = [IO.Path]::GetFullPath($Stage)
 $Out = [IO.Path]::GetFullPath($Out)
@@ -38,6 +38,13 @@ foreach ($required in 'LanCamera.exe', 'LanCamera.VirtualCamera.dll') {
         throw "ステージに $required がありません: $Stage"
     }
 }
+& (Join-Path $PSScriptRoot 'New-Guide.ps1') -Out (Join-Path $Stage 'guide.html')
+if (Test-Path -LiteralPath (Join-Path $Stage 'zxing.dll')) {
+    $manifest = Get-Content (Join-Path $Stage 'LanCamera.deps.json') -Raw | ConvertFrom-Json -AsHashtable
+    $package = @($manifest.libraries.Keys | Where-Object { $_ -like 'ZXing.Net/*' })
+    if ($package.Count -ne 1 -or $package[0] -notmatch '^ZXing\.Net/(\d+\.\d+\.\d+)$') { throw 'ZXing.Net の配布バージョンを特定できません' }
+    Copy-Item -LiteralPath (Join-Path $repo "installer/ZXing.Net-$($Matches[1])-LICENSE.txt") -Destination (Join-Path $Stage 'ZXing.Net-LICENSE.txt') -ErrorAction Stop
+}
 if (Test-Path -LiteralPath (Join-Path $Stage 'BouncyCastle.Cryptography.dll')) {
     $manifest = Get-Content (Join-Path $Stage 'LanCamera.deps.json') -Raw | ConvertFrom-Json -AsHashtable
     $package = @($manifest.libraries.Keys | Where-Object { $_ -like 'BouncyCastle.Cryptography/*' })
@@ -45,6 +52,12 @@ if (Test-Path -LiteralPath (Join-Path $Stage 'BouncyCastle.Cryptography.dll')) {
     $version = $package[0].Split('/')[1]
     if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'BouncyCastle の版が不正です' }
     Copy-Item -LiteralPath (Join-Path $repo "installer/BouncyCastle.Cryptography-$version-LICENSE.md") -Destination (Join-Path $Stage 'BouncyCastle-LICENSE.md') -ErrorAction Stop
+}
+if (Test-Path -LiteralPath (Join-Path $Stage 'Microsoft.Web.WebView2.Core.dll')) {
+    $manifest = Get-Content (Join-Path $Stage 'LanCamera.deps.json') -Raw | ConvertFrom-Json -AsHashtable
+    $package = @($manifest.libraries.Keys | Where-Object { $_ -like 'Microsoft.Web.WebView2/*' })
+    if ($package.Count -ne 1 -or $package[0] -notmatch '^Microsoft\.Web\.WebView2/(\d+\.\d+\.\d+\.\d+)$') { throw 'WebView2 の配布バージョンを特定できません' }
+    Copy-Item -LiteralPath (Join-Path $repo "installer/WebView2-$($Matches[1])-LICENSE.txt") -Destination (Join-Path $Stage 'WebView2-LICENSE.txt') -ErrorAction Stop
 }
 New-Item -ItemType Directory -Force -Path $Out, $wixWork | Out-Null
 
@@ -80,7 +93,7 @@ try {
     $msi = Join-Path $Out "LanCamera-$productVersion-x64.msi"
     $obj = Join-Path $Out 'obj'
     if (Test-Path -LiteralPath $msi) { Remove-Item -LiteralPath $msi -Force }
-    $buildArgs = @('build', $wxs, '-arch', 'x64', '-bindpath', "stage=$Stage", '-o', $msi, '-intermediatefolder', $obj, '-pdbtype', 'none')
+    $buildArgs = @('build', $wxs, '-arch', 'x64', '-bindpath', "stage=$Stage", '-bindpath', "icons=$repo\src\Icons", '-o', $msi, '-intermediatefolder', $obj, '-pdbtype', 'none')
     foreach ($ext in $extensions) { $buildArgs += @('-ext', $ext) }
     Invoke-Wix @buildArgs
 

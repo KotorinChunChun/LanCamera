@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="referrer" content="no-referrer">
-<title>ブラウザー操作 - LanCamera - v0.1.1</title>
+<title>ブラウザー操作 - LanCamera - v0.1.13</title>
 <link rel="stylesheet" href="/app.css">
 <script src="/app.js" defer></script>
 </head>
@@ -16,7 +16,6 @@
 </main>
 
 <main id="pair" class="view narrow" hidden>
-  <h1>この端末を登録</h1>
   <label for="code">PCに表示された6桁のコード</label>
   <input id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]*">
   <label for="label">この端末の名前</label>
@@ -32,25 +31,44 @@
   </nav>
   <p id="msg" class="msg" role="status"></p>
 
+  <main id="choose" class="view narrow" hidden>
+    <button id="asCam" class="choice" type="button">カメラとして使う</button>
+    <button id="asCtl" class="choice" type="button">コントローラーとして使う</button>
+  </main>
+
   <main id="ctl" class="view" hidden>
-    <section class="main">
-      <div class="frame pg"><canvas id="program" width="640" height="360"></canvas><span class="tag">本番</span><span id="tr" class="tr" hidden>切替中</span></div>
+    <section id="main" class="main">
+      <button class="fold" type="button" data-fold="main" aria-expanded="true">本番</button>
+      <div class="frame pg"><canvas id="program" width="640" height="360"></canvas><span id="tr" class="tr" hidden>切替中</span></div>
       <p id="pg" class="names"></p>
+      <div id="layouts" class="layouts" role="group" aria-label="並べ方" hidden></div>
       <div id="confirm" hidden>
         <p class="names"><span class="tag pv">プレビュー</span><span id="pv"></span></p>
         <div class="pair"><button id="take" class="take" type="button">本番に反映</button><button id="cut" type="button">カット</button></div>
       </div>
       <div id="scenes" class="scenes"></div>
+      <div class="tools"><button id="saveScene" type="button" hidden>シーンを保存</button><button id="qr" type="button" hidden>QRを表示</button><button id="pin" type="button">上に固定</button></div>
     </section>
-    <section id="inputs" class="tiles"></section>
+    <section id="cameras">
+      <button class="fold" type="button" data-fold="cameras" aria-expanded="true">接続中のカメラ<span id="count"></span></button>
+      <div id="modes" class="modes" role="group" aria-label="一覧の表示">
+        <button class="mode" type="button" data-mode="list">リスト</button><button class="mode" type="button" data-mode="small">小</button><button class="mode" type="button" data-mode="medium">中</button><button class="mode" type="button" data-mode="large">大</button>
+      </div>
+      <div id="inputs" class="tiles"></div>
+    </section>
   </main>
 
   <main id="cam" class="view narrow" hidden>
-    <div class="frame"><video id="self" muted playsinline autoplay></video></div>
-    <select id="device" aria-label="カメラ" hidden></select>
+    <div id="offer" hidden>
+      <p>使うカメラ（外すと相手から選べません）</p>
+      <div id="lenses"></div>
+    </div>
+    <div id="selfFrame" class="frame" hidden><video id="self" muted playsinline autoplay></video><span id="selfAir" class="tag" role="status" hidden>本番に出ています</span></div>
+    <label id="selfZoom" class="size" hidden>ズーム<input id="selfRange" type="range" step="0.1"><span id="selfRate"></span></label>
+    <label id="deviceRow" hidden>送るカメラ<select id="device"></select></label>
     <div class="pair">
-      <button id="start" class="primary" type="button">送信を開始</button>
-      <button id="stop" class="stop" type="button" hidden>停止</button>
+      <button id="start" class="primary" type="button">カメラを許可する</button>
+      <button id="stop" class="stop" type="button" hidden>送信を停止</button>
       <button id="flip" type="button" hidden>前後を切り替え</button>
     </div>
     <p id="camMsg" class="msg" role="status"></p>
@@ -58,10 +76,19 @@
   </main>
 </div>
 
+<div id="ask" role="dialog" aria-modal="true" aria-labelledby="askText" hidden>
+  <div>
+    <p id="askText">コントロールを開始しますか？</p>
+    <div class="pair"><button id="askNo" type="button">やめる</button><button id="askYes" class="primary" type="button">開始する</button></div>
+  </div>
+</div>
+
 <div id="zoom" hidden>
-  <div class="bar"><span id="zoomName"></span><button id="zoomReset" type="button">全体</button><button id="zoomClose" type="button">閉じる</button></div>
-  <div id="stage"><canvas id="large" width="960" height="540"></canvas></div>
-  <div class="bar"><button id="zoomOut" type="button" aria-label="縮小">－</button><span id="zoomRate"></span><button id="zoomIn" type="button" aria-label="拡大">＋</button></div>
+  <p id="zoomName"></p>
+  <div id="stage"><canvas id="large" width="960" height="540"></canvas><p id="lost" role="status" hidden></p></div>
+  <select id="zoomLens" class="lens" aria-label="レンズ" hidden></select>
+  <div class="bar"><button id="modeZoom" type="button">ズーム</button><button id="modeFrame" type="button">枠</button><button id="zoomReset" type="button">全体</button><button id="zoomFit" type="button" hidden>横幅に合わせる</button></div>
+  <div class="bar"><button id="zoomOut" type="button" aria-label="縮小">－</button><span id="zoomRate"></span><button id="zoomIn" type="button" aria-label="拡大">＋</button><button id="zoomClose" type="button">閉じる</button></div>
 </div>
 </body>
 </html>

@@ -99,10 +99,15 @@ public sealed class IdentityAndStoreTests : IDisposable
         Assert.Equal(peer.Permissions, loaded.Permissions);
         Assert.Equal(peer.CertificateDer, loaded.CertificateDer);
 
+        reloaded.UpdateDisplayName(peer.DeviceId, "Renamed");
+        Assert.True(reloaded.TryGet(peer.DeviceId, out var renamed));
+        Assert.Equal("Renamed", renamed.DisplayName);
+        Assert.Equal(loaded.Permissions, renamed.Permissions);
         TrustedPeer? revoked = null;
         reloaded.PeerRevoked += p => revoked = p;
         Assert.True(reloaded.Remove(peer.DeviceId));
         Assert.Equal(peer.DeviceId, revoked!.DeviceId);
+        reloaded.UpdateDisplayName(peer.DeviceId, "Late hello");
         Assert.False(reloaded.Remove(peer.DeviceId));
         Assert.Single(TrustStore.Load(path, protector).Peers);
 

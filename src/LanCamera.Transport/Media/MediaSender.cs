@@ -149,6 +149,9 @@ public sealed class MediaSender : IDisposable, IMediaEndpoint
             // Every frame waits behind the packets still queued: a frame of one packet (dark or still picture) that
             // overtook a keyframe would look like the loss of all its remaining packets.
             var start = Math.Max(now, _pacerNext);
+            // Read by the receiver to tell a queue on the path from work done here (encoder start, older cameras in a mix).
+            var age = capture100ns <= 0 ? -1 : (long)(now * (1e7 / Stopwatch.Frequency) - capture100ns) / 10_000;
+            var told = age is >= 0 and < ushort.MaxValue ? (ushort)(age + 1) : (ushort)0;
             var backlog = start - now > MediaSocket.ToTicks(TimeSpan.FromMilliseconds(50));
             var spacing = Pacing && count > 1 && !backlog ? MediaSocket.ToTicks(_options.PacingWindow) / count : 0;
 
@@ -161,6 +164,7 @@ public sealed class MediaSender : IDisposable, IMediaEndpoint
                 var header = packet.AsSpan(0, MediaWire.MediaHeaderSize);
                 header[0] = MediaWire.MakeTypeByte(MediaWire.TypeMedia);
                 header[1] = keyframe ? MediaWire.FlagKeyframe : (byte)0;
+                BinaryPrimitives.WriteUInt16BigEndian(header[2..], told);
                 BinaryPrimitives.WriteUInt32BigEndian(header[4..], _key.Ssrc);
                 BinaryPrimitives.WriteInt32BigEndian(header[8..], _key.Generation);
                 BinaryPrimitives.WriteUInt32BigEndian(header[12..], (uint)index);

@@ -44,7 +44,8 @@ internal static class MediaWire
     public const byte FlagKeyframe = 0x01;
 
     // Media header (48 bytes):
-    //  0 ver<<4|type, 1 flags, 2-3 reserved, 4 ssrc, 8 generation, 12 packet index (low 32 bits),
+    //  0 ver<<4|type, 1 flags, 2-3 age when sent (ms from capture, plus 1; 0 = not told, older versions), 4 ssrc,
+    //  8 generation, 12 packet index (low 32 bits),
     // 16 frame id (low 32 bits), 20 frag index, 22 frag count, 24 frame length, 28 frag offset,
     // 32 capture100ns, 40 sequence
     public const int MediaHeaderSize = 48;

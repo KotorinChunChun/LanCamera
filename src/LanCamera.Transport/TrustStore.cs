@@ -95,6 +95,21 @@ public sealed class TrustStore
 
     public bool Contains(string deviceId) => TryGet(deviceId, out _);
 
+    /// <summary>A delayed hello may rename a current peer, never recreate it or restore old permissions.</summary>
+    public void UpdateDisplayName(string deviceId, string name)
+    {
+        TrustedPeer updated;
+        lock (_gate)
+        {
+            if (!_peers.TryGetValue(deviceId, out var current) || current.DisplayName == name) return;
+            updated = current with { DisplayName = name };
+            _peers[deviceId] = updated;
+            try { SaveLocked(); }
+            catch { _peers[deviceId] = current; throw; }
+        }
+        PeerChanged?.Invoke(updated);
+    }
+
     public void AddOrUpdate(TrustedPeer peer)
     {
         ArgumentNullException.ThrowIfNull(peer);
@@ -136,7 +151,13 @@ public sealed class TrustStore
             {
                 return false;
             }
-            SaveLocked();
+            try { SaveLocked(); }
+            catch
+            {
+                // Keep the entry visible so the user can retry a failed removal.
+                _peers[deviceId] = removed;
+                throw;
+            }
         }
         PeerRevoked?.Invoke(removed);
         return true;

@@ -28,6 +28,8 @@ public sealed partial class LanCameraNode : IAsyncDisposable
     private readonly Dictionary<string, IDisposable> _localLeases = [];
     private readonly HashSet<InputRef> _wanted = [];
     private readonly ConcurrentDictionary<string, IReadOnlyList<AdvertisedInput>> _peerInputs = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, int> _peerCamerasOff = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, string> _peerRoles = new(StringComparer.Ordinal);
     private ControlListener? _listener;
     private MediaSocket? _media;
     private Task? _housekeeping;
@@ -46,18 +48,26 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         Protector = protector ?? new DpapiSecretProtector("LanCamera.Node.v1");
         Directory.CreateDirectory(dataDirectory);
         ProfilePath = Path.Combine(dataDirectory, "profile.json");
+        SendingStopped = Profile.SendingStopped;
         Identity = DeviceIdentity.LoadOrCreate(Path.Combine(dataDirectory, "identity"), Profile.Name, Protector);
         Trust = TrustStore.Load(Path.Combine(dataDirectory, "trust.dat"), Protector);
         Trust.PeerRevoked += OnPeerRevoked;
+        if (Profile.ReceivePeers is null)
+        {
+            // Written at once: a PC registered from now on must not be taken for an older one at the next start.
+            Profile = Profile with { ReceivePeers = [.. Trust.Peers.Select(p => p.DeviceId)] };
+            try { Profile.Save(ProfilePath); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { RuntimeLog.Warn($"settings not saved: {RuntimeLog.Describe(ex)}"); }
+        }
         Subscriptions = new SubscriptionRegistry(Identity.DeviceId);
         Sources = new LocalSourceManager(Profile.TestProfile, // test generators are never sendable outside test profiles
-            Profile.AllowedCameraKeys, OriginBase(Identity.DeviceId)) { TestSourcesAllowed = Profile.TestSourcesAllowed };
+            Profile.AllowedCameraKeys, OriginBase(Identity.DeviceId), Profile.DisabledCameraKeys) { TestSourcesAllowed = Profile.TestSourcesAllowed };
         Scenes = new SceneStore(Path.Combine(dataDirectory, "scenes.json"));
         Scenes.Load();
         if (Profile.Role != NodeRole.Sender)
         {
             Switcher = new Switcher(Switcher.EmptyScene with { Transition = Transition.DefaultFade }, Scenes, i => Composition?.IsReady(i) ?? false)
-                { Instant = !Profile.ConfirmBeforeProgram };
+                { Instant = IsDisplay || !Profile.ConfirmBeforeProgram }; // nobody could confirm on a display
             Composition = new CompositionEngine(Switcher, new CompositionOptions { OutputChannel = Profile.OutputChannel });
             Switcher.StateChanged += snap =>
             {
@@ -95,7 +105,14 @@ public sealed partial class LanCameraNode : IAsyncDisposable
     public CompositionEngine? Composition { get; }
     public IPEndPoint? ControlEndPoint => _listener?.LocalEndPoint;
     public IPEndPoint? MediaEndPoint => _media?.LocalEndPoint;
-    public bool SendingStopped { get; private set; }
+    private volatile bool _sendingStopped;
+    public bool SendingStopped { get => _sendingStopped; private set => _sendingStopped = value; }
+    private int _browserViews;
+    public bool SendingBrowserVideo => !SendingStopped && Volatile.Read(ref _browserViews) > 0;
+    internal void AddBrowserView() => Interlocked.Increment(ref _browserViews);
+    internal void RemoveBrowserView() => Interlocked.Decrement(ref _browserViews);
+    /// <summary>Passes phones of the SharePoint page on to the browser control of this app; null where none are received.</summary>
+    public IceRelay? Relay { get; private set; }
 
     /// <summary>Raised when peers, inputs or publications change (UI refresh).</summary>
     public event Action? Changed;
@@ -129,6 +146,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
             _media = null;
             throw new PortUnavailableException("TCP", Profile.ControlPort, "端末間の制御通信", ex);
         }
+        if (Composition is not null && !IsDisplay) Relay = new IceRelay(_media);
         listener.Accepted += conn => { OnConnected(conn, initiatedBySelf: false); return Task.CompletedTask; };
         _listener = listener;
         RuntimeLog.Info($"listening control={_listener.LocalEndPoint} media={_media.LocalEndPoint}");
@@ -143,8 +161,8 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         // Ports first: a second instance (or another program) on a fixed port must fail before any camera is
         // opened or encoder started, with a message that names the port.
         BindPorts();
-        if (Profile.PhysicalCamerasEnabled) Sources.RefreshCameras();
-        foreach (var t in Profile.TestSources)
+        if (OpensCameras) Sources.RefreshCameras();
+        foreach (var t in IsDisplay ? [] : Profile.TestSources)
             Sources.AddTestSource(new TestSourceSpec(t.Index, t.Width, t.Height, t.Fps, (ushort)((Convert.ToUInt16(Identity.DeviceId[..4], 16) & 0xFF00) | t.Index), t.Label));
         Sources.SourcesChanged += OnSourcesChanged;
 
@@ -157,9 +175,9 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         foreach (var peer in Trust.Peers) EnsureLink(peer.DeviceId);
         ApplyWanted();
         // Warm the fallback encoder too, so congestion recovery need not wait for hardware startup.
-        if (Profile.Role != NodeRole.Receiver && Sources.Sources.Count > 0)
+        if (SendsCameras && Sources.Sources.Count > 0)
             _encoders.Warm(Environment.ProcessorCount <= 2 ? [QualityProfile.Thumb] : [QualityProfile.P1080, QualityProfile.P720, QualityProfile.Thumb],
-                Sources.Sources.Count(s => s.Present && Sources.Sendable(s.Key)?.Allowed == true));
+                Sources.Sources.Count(s => s.Usable && Sources.Sendable(s.Key)?.Allowed == true));
         StartDiscovery();
         await StartBrokerAsync().ConfigureAwait(false);
         _housekeeping = Task.Run(() => HousekeepingLoop(_cts.Token));
@@ -171,10 +189,12 @@ public sealed partial class LanCameraNode : IAsyncDisposable
 
     public void ClosePairing() => _listener?.Pairing.Close();
 
-    public async Task<TrustedPeer> PairWithAsync(string host, int port, string pin, CancellationToken ct)
+    public Task<TrustedPeer> PairWithAsync(string host, int port, string pin, CancellationToken ct) => PairAsync(host, port, pin, new ControlConnectorOptions(), ct);
+
+    private async Task<TrustedPeer> PairAsync(string host, int port, string pin, ControlConnectorOptions options, CancellationToken ct)
     {
         var ep = Resolve(host, port);
-        var peer = await ControlConnector.PairAsync(ep, Identity, Trust, pin, PeerPermissions.ViewStreams | PeerPermissions.Ptz, ct).ConfigureAwait(false);
+        var peer = await ControlConnector.PairAsync(ep, Identity, Trust, pin, PeerPermissions.ViewStreams | PeerPermissions.Ptz, options, ct).ConfigureAwait(false);
         AddManualPeer(peer.DeviceId, host, port);
         return peer;
     }
@@ -206,10 +226,23 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(change);
         lock (_gate)
         {
-            Profile = change(Profile).Validate();
-            Profile.Save(ProfilePath);
+            var updated = change(Profile).Validate();
+            updated.Save(ProfilePath);
+            Profile = updated;
         }
         Changed?.Invoke();
+    }
+
+    /// <summary>The name shown here and on the connected devices, now and after the next start. False: not a usable name.</summary>
+    public bool Rename(string name)
+    {
+        var clean = SafeText(name?.Trim());
+        if (clean == "-") return false;
+        if (clean == Profile.Name) return true;
+        Identity.DisplayName = clean;
+        UpdateProfile(p => p with { Name = clean });
+        foreach (var s in _sessions.Values) _ = SendHelloAsync(s);
+        return true;
     }
 
     public bool RevokePeer(string deviceId)
@@ -218,7 +251,10 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         lock (_gate)
         {
             Profile = Profile with { ManualPeers = Profile.ManualPeers.Where(p => p.DeviceId != deviceId).ToList(),
-                PtzPeers = Profile.PtzPeers.Where(id => id != deviceId).ToList() };
+                PtzPeers = Profile.PtzPeers.Where(id => id != deviceId).ToList(),
+                ReceivePeers = Profile.ReceivePeers?.Where(id => id != deviceId).ToList(),
+                ProgramPeers = Profile.ProgramPeers.Where(id => id != deviceId).ToList(),
+                DisplaySource = Profile.DisplaySource == deviceId ? null : Profile.DisplaySource };
             Profile.Save(ProfilePath);
         }
         _peerInputs.TryRemove(deviceId, out _);
@@ -254,7 +290,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
             list.Add(new PeerView(t.DeviceId, t.DisplayName, s is not null && !s.Connection.IsClosed,
                 s?.Connection.RemoteEndPoint.ToString() ?? link?.EndpointsText ?? "", s?.PathKind.ToString() ?? "",
                 s?.Connection.LastRtt?.TotalMilliseconds, _peerInputs.GetValueOrDefault(t.DeviceId) ?? [], link?.LastError,
-                link?.CandidateCount ?? 0, link?.Reason));
+                link?.CandidateCount ?? 0, link?.Reason, _peerCamerasOff.TryGetValue(t.DeviceId, out var off) ? off : null, _peerRoles.GetValueOrDefault(t.DeviceId), IsReceiving(t.DeviceId)));
         }
         return list;
     }
@@ -321,8 +357,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
     private void OnDisconnected(PeerSession session, string reason)
     {
         var peerId = session.Connection.RemoteDeviceId;
-        if (!_sessions.TryGetValue(peerId, out var current) || !ReferenceEquals(current, session)) return; // replaced by a newer session
-        _sessions.TryRemove(peerId, out _);
+        if (!_sessions.TryRemove(new KeyValuePair<string, PeerSession>(peerId, session))) return; // replaced by a newer session
         RuntimeLog.Info($"disconnected {peerId[..8]} reason={reason}");
         EndPeer(peerId, reason);
         if (_links.TryGetValue(peerId, out var link)) link.SessionEnded(reason);
@@ -344,6 +379,9 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         lock (_gate) inputs = _remote.Values.Where(r => r.Input.DeviceId == peerId).ToList();
         foreach (var r in inputs) r.Detach(reason);
         _peerInputs.TryRemove(peerId, out _);
+        _peerCamerasOff.TryRemove(peerId, out _);
+        _peerRoles.TryRemove(peerId, out _);
+        _programOffers.TryRemove(peerId, out _);
         Changed?.Invoke();
     }
 
@@ -351,7 +389,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
     {
         try
         {
-            var hello = new HelloBody(1, Profile.Name, Profile.Role.ToString(), s.LocalLink.ToString(), MediaEndPoint!.Port, AdvertisedInputs(), Profile.PtzPeers.Contains(s.Connection.RemoteDeviceId), ControlEndPoint?.Port ?? 0);
+            var hello = new HelloBody(1, Profile.Name, Profile.Role.ToString(), s.LocalLink.ToString(), MediaEndPoint!.Port, AdvertisedInputs(), Profile.PtzPeers.Contains(s.Connection.RemoteDeviceId), ControlEndPoint?.Port ?? 0, CamerasOff(), OffersProgramTo(s.Connection.RemoteDeviceId));
             await s.Connection.SendAsync(ControlMessage.Create(MessageTypes.Hello, hello), _cts.Token).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException or TransportProtocolException)
@@ -363,11 +401,26 @@ public sealed partial class LanCameraNode : IAsyncDisposable
     /// <summary>Only sources that pass the send policy are ever advertised. Received inputs never are.</summary>
     internal List<AdvertisedInput> AdvertisedInputs()
     {
-        if (Profile.Role == NodeRole.Receiver || SendingStopped) return [];
+        if (!SendsCameras || SendingStopped) return [];
         return Sources.Sources
-            .Where(s => s.Present && SendPolicy.Evaluate(s.Descriptor, Sources.TestGeneratorsAllowed).Allowed)
+            .Where(s => s.Usable && SendPolicy.Evaluate(s.Descriptor, Sources.TestGeneratorsAllowed).Allowed)
             .Select(s => new AdvertisedInput(s.Key, s.DisplayName, s.Descriptor.Origin.ToString(), s.Status.ToString(), 0, 0))
             .ToList();
+    }
+
+    /// <summary>Own cameras that could be sent but are not, so the other side can tell 配信オフ from a missing camera.</summary>
+    private int CamerasOff()
+    {
+        if (!SendsCameras) return 0;
+        return Sources.Sources.Count(s => s.Usable &&
+            SendPolicy.Evaluate(s.Descriptor with { ExplicitlyAllowed = true }, Sources.TestGeneratorsAllowed).Allowed &&
+            (SendingStopped || !s.Descriptor.ExplicitlyAllowed));
+    }
+
+    private void SetPeerInputs(string peerId, IReadOnlyList<AdvertisedInput>? inputs, int? camerasOff)
+    {
+        _peerInputs[peerId] = inputs ?? [];
+        if (camerasOff is >= 0) _peerCamerasOff[peerId] = camerasOff.Value; else _peerCamerasOff.TryRemove(peerId, out _);
     }
 
     private void OnSourcesChanged()
@@ -385,9 +438,10 @@ public sealed partial class LanCameraNode : IAsyncDisposable
 
     private async Task BroadcastInputsAsync()
     {
-        var body = new InputsBody(AdvertisedInputs());
+        var (inputs, off) = (AdvertisedInputs(), CamerasOff());
         foreach (var s in _sessions.Values)
         {
+            var body = new InputsBody(inputs, off, OffersProgramTo(s.Connection.RemoteDeviceId));
             try { await s.Connection.SendAsync(ControlMessage.Create(MessageTypes.Inputs, body), _cts.Token).ConfigureAwait(false); }
             catch (Exception ex) when (ex is IOException or ObjectDisposedException or OperationCanceledException or TransportProtocolException) { }
         }
@@ -397,6 +451,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
     {
         try
         {
+            if (!ReferenceEquals(Session(s.Connection.RemoteDeviceId), s)) return;
             switch (m.Type)
             {
                 case MessageTypes.Hello:
@@ -407,7 +462,10 @@ public sealed partial class LanCameraNode : IAsyncDisposable
                         if (h.ControlPort is > 0 and <= 65535) LearnEndpoint(s.Connection.RemoteDeviceId, new IPEndPoint(s.Connection.RemoteEndPoint.Address, h.ControlPort));
                         // The hello carries the sender's local link type; with ours it gives the path kind (e.g. wired+Wi-Fi).
                         if (Enum.TryParse<LocalLinkType>(h.Link, out var remoteLink) && Enum.IsDefined(remoteLink)) s.PathKind = PathSelector.Classify(s.LocalLink, remoteLink);
-                        _peerInputs[s.Connection.RemoteDeviceId] = h.Inputs ?? [];
+                        if (SafeText(h.Name) is var told and not "-") Trust.UpdateDisplayName(s.Connection.RemoteDeviceId, told);
+                        if (h.Role is not null) _peerRoles[s.Connection.RemoteDeviceId] = h.Role;
+                        SetPeerInputs(s.Connection.RemoteDeviceId, h.Inputs, h.CamerasOff);
+                        OnProgramOffer(s.Connection.RemoteDeviceId, h.Program == true);
                         Changed?.Invoke();
                         ResubscribePeer(s.Connection.RemoteDeviceId);
                         OnPeerInputs(s.Connection.RemoteDeviceId);
@@ -416,7 +474,8 @@ public sealed partial class LanCameraNode : IAsyncDisposable
                 case MessageTypes.Inputs:
                     {
                         var b = m.GetBody<InputsBody>();
-                        _peerInputs[s.Connection.RemoteDeviceId] = b?.Inputs ?? [];
+                        SetPeerInputs(s.Connection.RemoteDeviceId, b?.Inputs, b?.CamerasOff);
+                        OnProgramOffer(s.Connection.RemoteDeviceId, b?.Program == true);
                         Changed?.Invoke();
                         ResubscribePeer(s.Connection.RemoteDeviceId);
                         OnPeerInputs(s.Connection.RemoteDeviceId);
@@ -487,19 +546,23 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         if (!IsValidKey(b.Key)) return new SubscribeResultBody(false, "bad-key", 0, 0, null, null, 0, 0, 0);
         var peerId = s.Connection.RemoteDeviceId;
         static SubscribeResultBody Fail(string reason) => new(false, reason, 0, 0, null, null, 0, 0, 0);
-        if (Profile.Role == NodeRole.Receiver) return Fail("not-a-sender");
+        if (b.Key == ProgramKey)
+        {
+            if (!HasProgram || _peerRoles.GetValueOrDefault(peerId) != nameof(NodeRole.Display) || !IsProgramPeer(peerId)) return Fail("not-permitted");
+        }
+        else if (!SendsCameras) return Fail("not-a-sender");
         if (SendingStopped) return Fail("sending-stopped");
         if (!QualityNames.IsKnown(b.Quality)) return Fail("unknown-quality");
         if (b.ReceiverMediaPort is <= 0 or > 65535) return Fail("bad-port");
         var permitted = Trust.TryGet(peerId, out var tp) && tp!.Permissions.HasFlag(PeerPermissions.ViewStreams);
-        var res = Subscriptions.Subscribe(peerId, b.Key, b.Quality, Sources.Sendable, permitted, DateTimeOffset.UtcNow);
+        var res = Subscriptions.Subscribe(peerId, b.Key, b.Quality, SendableOf, permitted, DateTimeOffset.UtcNow);
         if (!res.Ok)
         {
             RuntimeLog.Info($"subscribe rejected peer={peerId[..8]} key={b.Key} reason={res.Reason}");
             return Fail(res.Reason);
         }
         var sub = res.Subscription!;
-        var source = Sources.Find(b.Key)!;
+        var source = SourceOf(b.Key)!;
         var key = MediaKey.Generate((int)(sub.Generation & 0x7FFFFFFF));
         var receiverEp = new IPEndPoint(s.Connection.RemoteEndPoint.Address, b.ReceiverMediaPort);
         var sender = new MediaSender(_media!, receiverEp, key, new MediaSenderOptions());
@@ -507,12 +570,21 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         Publication? old;
         lock (_gate)
         {
+            // A stop, replacement or revocation can arrive during sender creation.
+            if (SendingStopped || !ReferenceEquals(Session(peerId), s) || !Trust.Contains(peerId)
+                || !Subscriptions.IsCurrent(peerId, b.Key, sub.Generation)
+                || (b.Key == ProgramKey && !IsProgramPeer(peerId)) || source is null || SendableOf(b.Key)?.Allowed != true)
+            {
+                Subscriptions.Unsubscribe(peerId, b.Key, sub.Generation);
+                sender.Dispose();
+                return Fail("no-longer-available");
+            }
             _publications.TryGetValue((peerId, b.Key), out old);
             _publications[(peerId, b.Key)] = pub;
+            pub.Switched += (p, released) => ReleasePublisher(p, released);
+            AttachToPublisher(pub, source);
         }
         if (old is not null) StopPublication(old);
-        pub.Switched += (p, released) => ReleasePublisher(p, released);
-        AttachToPublisher(pub, source);
         sender.KeyframeRequested += () =>
         {
             StreamPublisher? a, b;
@@ -537,7 +609,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
             if (!_publishers.TryGetValue(k, out var publisher))
             {
                 var key = pub.Key;
-                publisher = new StreamPublisher(source, q, () => Sources.Sendable(key) ?? SendDecision.Deny("absent"), _encoders, congestedStart);
+                publisher = new StreamPublisher(source, q, () => SendableOf(key) ?? SendDecision.Deny("absent"), _encoders, congestedStart, program: key == ProgramKey);
                 _publishers[k] = publisher;
             }
             publisher.AddSink(pub.SinkFor(publisher));
@@ -598,11 +670,12 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         lock (_gate) _publications.TryGetValue((peerId, b.Key), out pub);
         if (pub is null || pub.Generation != b.Generation || !Subscriptions.IsCurrent(peerId, b.Key, b.Generation)) return false;
         var q = QualityProfile.ByName(b.Quality);
-        var source = Sources.Find(b.Key);
+        var source = SourceOf(b.Key);
         if (source is null) return false;
         StreamPublisher? stale = null;
         lock (_gate)
         {
+            if (SendingStopped || _publications.GetValueOrDefault((peerId, b.Key)) != pub) return false;
             lock (pub.Sync)
             {
                 if (q == pub.Quality) return true;
@@ -703,7 +776,9 @@ public sealed partial class LanCameraNode : IAsyncDisposable
     {
         SendingStopped = true;
         foreach (var s in Sources.Sources) EndInput(s.Key, "sending-stopped");
+        EndInput(ProgramKey, "sending-stopped");
         _ = BroadcastInputsAsync();
+        SaveSendingStopped();
         RuntimeLog.Info("all sending stopped by user");
         Changed?.Invoke();
     }
@@ -712,7 +787,29 @@ public sealed partial class LanCameraNode : IAsyncDisposable
     {
         SendingStopped = false;
         _ = BroadcastInputsAsync();
+        SaveSendingStopped();
         Changed?.Invoke();
+    }
+
+    /// <summary>Stopping takes effect even if the next launch cannot inherit that choice.</summary>
+    public bool SendingStateSaveFailed { get; private set; }
+
+    private void SaveSendingStopped()
+    {
+        try
+        {
+            lock (_gate)
+            {
+                Profile = Profile with { SendingStopped = SendingStopped };
+                Profile.Save(ProfilePath);
+                SendingStateSaveFailed = false;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            SendingStateSaveFailed = true;
+            RuntimeLog.Warn($"sending state not saved: {RuntimeLog.Describe(ex)}");
+        }
     }
 
     public void SetCameraAllowed(string key, bool allowed)
@@ -723,6 +820,14 @@ public sealed partial class LanCameraNode : IAsyncDisposable
             Profile = Profile with { AllowedCameraKeys = [.. Sources.AllowedKeys] };
             Profile.Save(ProfilePath);
         }
+    }
+
+    /// <summary>有効 of a camera of this PC. Off: it leaves the output, is sent to nobody and is not opened. 配信 is remembered.</summary>
+    public void SetCameraEnabled(string key, bool enabled)
+    {
+        UpdateProfile(p => p with { DisabledCameraKeys = enabled ? [.. p.DisabledCameraKeys.Where(k => k != key)] : [.. p.DisabledCameraKeys.Append(key).Distinct()] });
+        if (!enabled) Switcher?.TakeOut(i => i == LocalInput(key));
+        Sources.SetEnabled(key, enabled); // ends the sending and releases the camera
     }
 
     public IReadOnlyList<PublicationView> Publications()
@@ -806,6 +911,8 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         HashSet<InputRef> wanted;
         lock (_gate) wanted = [.. _wanted.Union(_sceneInputs)];
         wanted.UnionWith(ViewedInputs());
+        // Whatever refers to them (a recalled scene too): a disabled camera is not opened, a PC with 映像を受信 off is not asked.
+        wanted.RemoveWhere(i => i.DeviceId == Identity.DeviceId ? Sources.Find(i.CameraKey) is { Enabled: false } : !IsBrowser(i) && !MayAsk(i));
         // Local inputs: one capture shared with sending (提案3).
         foreach (var w in wanted.Where(w => w.DeviceId == Identity.DeviceId))
         {
@@ -967,6 +1074,9 @@ public sealed partial class LanCameraNode : IAsyncDisposable
             requests.Add(new QualityRequest(r.Input, program.Contains(r.Input) ? InputUse.Program : preview.Contains(r.Input) ? InputUse.Preview : InputUse.Thumbnail));
         var max = ReceiveCeiling;
         var plan = QualityPlanner.Plan(requests, Profile.ReceiveBudgetKbps, max).ToDictionary();
+        var configured = QualityProfile.ByName(Profile.DefaultQuality);
+        var unloaded = max == configured ? plan : QualityPlanner.Plan(requests, Profile.ReceiveBudgetKbps, configured).ToDictionary();
+        var reasons = plan.Where(kv => kv.Value.BitrateKbps < unloaded[kv.Key].BitrateKbps).ToDictionary(kv => kv.Key, _ => "このPCの負荷");
         // A congested peer path gets its own, smaller budget; each input takes the lower of the two plans.
         List<(string Peer, int Cap)> caps;
         lock (_gate) caps = [.. _paths.Where(kv => kv.Value.CapKbps is not null).Select(kv => (kv.Key, kv.Value.CapKbps!.Value))];
@@ -974,10 +1084,14 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         {
             var peerPlan = QualityPlanner.Plan([.. requests.Where(q => q.Input.DeviceId == peer)], cap, max);
             foreach (var (input, q) in peerPlan)
-                if (plan.TryGetValue(input, out var g) && q.BitrateKbps < g.BitrateKbps) plan[input] = q;
+                if (plan.TryGetValue(input, out var g) && q.BitrateKbps < g.BitrateKbps) (plan[input], reasons[input]) = (q, "回線の混雑");
         }
         foreach (var r in remote)
-            if (plan.TryGetValue(r.Input, out var q)) r.SetDesiredQuality(q, urgent, congested?.Contains(r.Input.DeviceId) == true);
+            if (plan.TryGetValue(r.Input, out var q))
+            {
+                r.Limit = reasons.GetValueOrDefault(r.Input);
+                r.SetDesiredQuality(q, urgent, congested?.Contains(r.Input.DeviceId) == true);
+            }
     }
 
     public IReadOnlyList<RemoteInputView> RemoteInputs()
@@ -991,7 +1105,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
     internal MediaSocket MediaSocket => _media!;
     internal CancellationToken Stopping => _cts.Token;
     internal string NameOf(InputRef i) => _peerInputs.GetValueOrDefault(i.DeviceId)?.FirstOrDefault(a => a.Key == i.CameraKey)?.Name ?? i.CameraKey;
-    internal bool PeerAdvertises(InputRef i) => _peerInputs.GetValueOrDefault(i.DeviceId)?.Any(a => a.Key == i.CameraKey) ?? false;
+    internal bool PeerAdvertises(InputRef i) => i.CameraKey == ProgramKey ? IsDisplay && _programOffers.GetValueOrDefault(i.DeviceId) : _peerInputs.GetValueOrDefault(i.DeviceId)?.Any(a => a.Key == i.CameraKey) ?? false;
 
     private int _resumePending;
     public void NotifyResume() => Interlocked.Exchange(ref _resumePending, 1);
@@ -1007,10 +1121,10 @@ public sealed partial class LanCameraNode : IAsyncDisposable
             catch (OperationCanceledException) { break; }
             // Camera hot-plug is also detected natively; periodic re-enumeration catches new devices.
             var resumed = Interlocked.Exchange(ref _resumePending, 0) != 0;
-            if (Profile.PhysicalCamerasEnabled && (resumed || Stopwatch.GetElapsedTime(lastEnum) > TimeSpan.FromSeconds(5)))
+            if (OpensCameras && (resumed || Stopwatch.GetElapsedTime(lastEnum) > TimeSpan.FromSeconds(5)))
             {
                 lastEnum = Stopwatch.GetTimestamp();
-                if (IsViewed) ApplySoon(); // a camera that could not be opened (busy, starting) is tried again
+                if (IsAnyViewed) ApplySoon(); // a camera that could not be opened (busy, starting) is tried again
                 try { Sources.RefreshCameras(); } catch (Exception ex) when (ex is not OutOfMemoryException) { RuntimeLog.Error("enumerate", ex); }
             }
             try
@@ -1160,6 +1274,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         }
         foreach (var p in pubs) StopPublication(p);
         Composition?.Dispose();
+        _program?.Dispose();
         List<BrowserInput> browsers;
         lock (_gate)
         {
@@ -1173,6 +1288,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
             _localLeases.Clear();
         }
         if (_listener is not null) await _listener.DisposeAsync().ConfigureAwait(false);
+        Relay?.Dispose();
         _media?.Dispose();
         _encoders.Dispose();
         Sources.Dispose();

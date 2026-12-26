@@ -511,7 +511,7 @@ HRESULT lcm_compositor::EnsurePlaceholder(int slot) {
     SlotGpu& s = slots[slot];
     if (s.ph_srv) return S_OK;
     std::vector<uint8_t> bgra;
-    DrawPlaceholderBgra(slot, kPlaceholderW, kPlaceholderH, bgra); // falls back to plain grey on GDI failure
+    DrawPlaceholderBgra(kPlaceholderW, kPlaceholderH, bgra); // falls back to plain grey on GDI failure
     D3D11_TEXTURE2D_DESC td{};
     td.Width = kPlaceholderW;
     td.Height = kPlaceholderH;

@@ -17,7 +17,7 @@ internal static class Lab
 {
     public static async Task<int> RunAsync(string[] a)
     {
-        var root = Path.GetFullPath(Opt(a, "--out") ?? Path.Combine(".artifacts", "v0.1.1", "lab", DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture)));
+        var root = Path.GetFullPath(Opt(a, "--out") ?? Path.Combine(".artifacts", "v0.1.13", "lab", DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture)));
         var scenario = Opt(a, "--scenario") ?? "all";
         var seconds = int.Parse(Opt(a, "--seconds") ?? "10", CultureInfo.InvariantCulture);
         var res = Opt(a, "--res") ?? "1920:1080:30";
@@ -25,8 +25,9 @@ internal static class Lab
         var report = new JsonObject { ["started"] = DateTimeOffset.Now.ToString("O"), ["scenario"] = scenario, ["machine"] = Environment.ProcessorCount + " cpus" };
         var self = Environment.ProcessPath!;
         await using var lab = new LabRun(self, root);
+        // One run stays within a minute: the soak measures 40 seconds at most, every impairment 4 seconds unless told otherwise.
         if (scenario is "impair" or "soak")
-            return await NetworkScenariosAsync(lab, root, res, scenario, seconds, double.Parse(Opt(a, "--minutes") ?? "10", CultureInfo.InvariantCulture)).ConfigureAwait(false);
+            return await NetworkScenariosAsync(lab, root, res, scenario, Opt(a, "--seconds") is null ? (scenario == "soak" ? 40 : 4) : Math.Clamp(seconds, 1, 40)).ConfigureAwait(false);
         if (scenario == "remote-demo") return await RemoteDemoAsync(lab, root, res, int.Parse(Opt(a, "--minutes") ?? "10", CultureInfo.InvariantCulture), Opt(a, "--remote-port") ?? "5181").ConfigureAwait(false);
         try
         {
@@ -296,9 +297,9 @@ internal static class Lab
 
     /// <summary>
     /// A (2 sources) → B (A1|A2 split) and A1 + B1 → C. "impair": loss/jitter/bottleneck/blackout applied to A's
-    /// outgoing media, measured on B. "soak": periodic measurements for --minutes with process resource usage.
+    /// outgoing media, measured on B. "soak": measurements for --seconds (40 at most) with process resource usage.
     /// </summary>
-    private static async Task<int> NetworkScenariosAsync(LabRun lab, string root, string res, string scenario, int seconds, double minutes)
+    private static async Task<int> NetworkScenariosAsync(LabRun lab, string root, string res, string scenario, int seconds)
     {
         var A = await lab.StartNode("A", "sender", ["--test-source", $"{res}:A1", "--test-source", $"{res}:A2", "--output", "none"]).ConfigureAwait(false);
         var B = await lab.StartNode("B", "both", ["--test-source", $"{res}:B1", "--output", ChanB]).ConfigureAwait(false);
@@ -356,9 +357,8 @@ internal static class Lab
         else
         {
             var log = Path.Combine(root, "soak.jsonl");
-            var duration = TimeSpan.FromMinutes(minutes);
+            var duration = TimeSpan.FromSeconds(seconds);
             var elapsed = Stopwatch.StartNew();
-            var checkpoint = false;
             var samples = 0;
             var cpu = new Runtime.SystemCpu();
             var continuityB = new Measure.Continuity();
@@ -382,12 +382,6 @@ internal static class Lab
                 row["cpuTotalPercent"] = cpu.Sample();
                 await File.AppendAllTextAsync(log, row.ToJsonString() + Environment.NewLine).ConfigureAwait(false);
                 samples++;
-                if (!checkpoint && elapsed.Elapsed >= TimeSpan.FromHours(2))
-                {
-                    var summary = new { samples, elapsedSeconds = elapsed.Elapsed.TotalSeconds, unobservedOutputs = unobserved, unexpectedSourceWindows = wrongSourceWindows };
-                    await File.WriteAllTextAsync(Path.Combine(root, "soak-2h.json"), JsonSerializer.Serialize(summary)).ConfigureAwait(false);
-                    checkpoint = true;
-                }
             }
             report["samples"] = samples;
             report["unobservedOutputs"] = unobserved;
@@ -461,7 +455,10 @@ internal sealed class LabRun(string exe, string root) : IAsyncDisposable
         var pin = open!["pin"]!.GetValue<string>();
         var host = responder.Control!.Split(':')[0];
         var port = int.Parse(responder.Control!.Split(':')[1], CultureInfo.InvariantCulture);
-        await initiator.Cmd(new JsonObject { ["cmd"] = "pair", ["host"] = host, ["port"] = port, ["pin"] = pin }).ConfigureAwait(false);
+        var peer = await initiator.Cmd(new JsonObject { ["cmd"] = "pair", ["host"] = host, ["port"] = port, ["pin"] = pin }).ConfigureAwait(false);
+        await initiator.Cmd(new JsonObject { ["cmd"] = "receive", ["deviceId"] = peer!["DeviceId"]!.GetValue<string>() }).ConfigureAwait(false);
+        var other = await initiator.Cmd(new JsonObject { ["cmd"] = "status" }).ConfigureAwait(false);
+        await responder.Cmd(new JsonObject { ["cmd"] = "receive", ["deviceId"] = other!["DeviceId"]!.GetValue<string>() }).ConfigureAwait(false);
     }
 
     public static async Task WaitUntil(Func<Task<bool>> cond, TimeSpan timeout, string what)

@@ -33,7 +33,7 @@ internal static class Program
                 "node" => await NodeAsync(args[1..]).ConfigureAwait(false),
                 "inspect" => Inspect(args[1..]),
                 "lab" => await Lab.RunAsync(args[1..]).ConfigureAwait(false),
-                "version" => Print("LanCamera v0.1.1"),
+                "version" => Print("LanCamera v0.1.13"),
                 _ => Usage(),
             };
         }

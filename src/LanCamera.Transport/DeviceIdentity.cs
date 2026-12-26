@@ -26,7 +26,8 @@ public sealed class DeviceIdentity : IDisposable
     /// <summary>32 lowercase hex characters: first 16 bytes of SHA-256(SubjectPublicKeyInfo).</summary>
     public string DeviceId { get; }
 
-    public string DisplayName { get; }
+    /// <summary>Told to the other side when registering.</summary>
+    public string DisplayName { get; set; }
 
     /// <summary>Certificate with private key, usable by SChannel for TLS.</summary>
     public X509Certificate2 Certificate { get; }

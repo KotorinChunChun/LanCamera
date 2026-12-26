@@ -26,7 +26,19 @@ public sealed class RemoteBridge : IRemoteControlTarget, IDisposable
 
     public string BrowserInputRef(string browserId) => LanCameraNode.BrowserInputRef(browserId).ToString();
 
-    public IBrowserCamera? OpenBrowserCamera(string browserId, string label, Action requestKeyframe) => _node.OpenBrowserCamera(browserId, label, requestKeyframe);
+    public IBrowserCamera? OpenBrowserCamera(string browserId, string label, Action requestKeyframe, bool mayGoOnAir) => _node.OpenBrowserCamera(browserId, label, requestKeyframe, mayGoOnAir);
+
+    public bool? ProgramQr => _node.JoinLink is null ? null : _node.Profile.ShowProgramQr;
+
+    public void ShowProgramQr(bool show) => _node.SetProgramQr(show);
+
+    public string? NewSceneName => _node.NewSceneName();
+
+    public bool MoveInput(string input, string? before)
+    {
+        InputRef next = default!;
+        return InputRef.TryParse(input, out var moved) && (before is null || InputRef.TryParse(before, out next)) && _node.MoveInput(moved, before is null ? null : next);
+    }
 
     public void ForgetBrowser(string browserId) => _node.RemoveBrowser(browserId);
 
@@ -36,11 +48,11 @@ public sealed class RemoteBridge : IRemoteControlTarget, IDisposable
     {
         var snap = Switcher.Snapshot();
         var used = snap.Preview.Inputs.ToHashSet();
-        var onAir = snap.Program.Inputs.ToHashSet();
+        var onAir = snap.Shown.Inputs.ToHashSet();
         return [.. _node.Inputs().Select(i => new RemoteInputInfo(i.Input.ToString(),
             // "この端末" would mean the phone on its own screen.
-            i.Kind == InputKind.Own ? i.Name.Replace("（この端末）", $"（{NodeName}）", StringComparison.Ordinal) : i.Name, i.State, _node.Composition?.IsReady(i.Input) ?? false,
-            used.Contains(i.Input), onAir.Contains(i.Input), Switcher.LookOf(i.Input).Source))];
+            i.Kind == InputKind.Own ? i.ShortName : i.Name, i.State, _node.Composition?.IsReady(i.Input) ?? false,
+            used.Contains(i.Input), onAir.Contains(i.Input), Switcher.LookOf(i.Input).Source, PcNotReceiving: i.State == InputText.NotReceiving))];
     }
 
     public IReadOnlyList<RemoteSceneInfo> Scenes() => [.. _node.Scenes.Scenes.Select(s => new RemoteSceneInfo(s.Id, s.Name))];

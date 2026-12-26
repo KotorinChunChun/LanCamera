@@ -1,7 +1,7 @@
 <Window x:Class="LanCamera.App.MainWindow"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="メイン - LanCamera - v0.1.1" Width="1280" Height="820" MinWidth="900" MinHeight="600"
+        Title="メイン - LanCamera - v0.1.13" Width="1280" Height="820" MinWidth="900" MinHeight="600"
         Background="{StaticResource Bg}" UseLayoutRounding="True">
   <Grid>
     <Grid.RowDefinitions>
@@ -16,7 +16,7 @@
     <DockPanel Grid.Row="0" Background="{StaticResource Panel}" LastChildFill="True">
       <TextBlock x:Name="NodeTitle" DockPanel.Dock="Left" FontSize="18" Margin="12,8" VerticalAlignment="Center" />
       <Button x:Name="SettingsButton" DockPanel.Dock="Right" Content="設定" Click="OnSettings" />
-      <Button x:Name="StopButton" DockPanel.Dock="Right" Content="配信を停止" Click="OnStopSending" />
+      <Button x:Name="StopButton" ToolTip="PC・ブラウザーへの映像配信を切り替えます。会議アプリへの出力は続きます。" DockPanel.Dock="Right" Content="配信を停止" Click="OnStopSending" />
       <TextBlock x:Name="CaptureState" DockPanel.Dock="Right" Margin="10,0" VerticalAlignment="Center" MaxWidth="560" TextTrimming="CharacterEllipsis" />
       <TextBlock x:Name="PeerSummary" Foreground="{StaticResource SubText}" Margin="8,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
     </DockPanel>
@@ -30,49 +30,91 @@
       <Border x:Name="PreviewPane" Grid.Column="0" BorderBrush="{StaticResource Preview}" BorderThickness="3" Margin="2" Background="Black">
         <Grid>
           <Image x:Name="PreviewImage" Stretch="Uniform" RenderOptions.BitmapScalingMode="Linear" />
-          <TextBlock Text="プレビュー" Background="{StaticResource Preview}" Padding="8,2" HorizontalAlignment="Left" VerticalAlignment="Top" />
-          <TextBlock x:Name="PreviewName" Background="#A0000000" Padding="8,2" HorizontalAlignment="Right" VerticalAlignment="Top" />
+          <DockPanel VerticalAlignment="Top">
+            <TextBlock Text="プレビュー" Background="{StaticResource Preview}" Padding="8,2" />
+            <TextBlock x:Name="PreviewName" Background="#A0000000" Padding="8,2" HorizontalAlignment="Right" TextTrimming="CharacterEllipsis" />
+          </DockPanel>
         </Grid>
       </Border>
-      <Border Grid.Column="1" BorderBrush="{StaticResource Program}" BorderThickness="3" Margin="2" Background="Black">
+      <Border Grid.Column="1" MouseLeftButtonDown="OnProgramPressed" BorderBrush="{StaticResource Program}" BorderThickness="3" Margin="2" Background="Black">
         <Grid>
           <Image x:Name="ProgramImage" Stretch="Uniform" RenderOptions.BitmapScalingMode="Linear" />
-          <TextBlock Text="本番" Background="{StaticResource Program}" Padding="8,2" HorizontalAlignment="Left" VerticalAlignment="Top" />
-          <TextBlock x:Name="ProgramName" Background="#A0000000" Padding="8,2" HorizontalAlignment="Right" VerticalAlignment="Top" />
-          <TextBlock x:Name="ProgramStats" Background="#A0000000" Padding="8,2" HorizontalAlignment="Right" VerticalAlignment="Bottom" Foreground="{StaticResource SubText}" />
+          <DockPanel VerticalAlignment="Top">
+            <TextBlock x:Name="ProgramLabel" Text="本番" Background="{StaticResource Program}" Padding="8,2" />
+            <Button x:Name="FullScreenButton" DockPanel.Dock="Right" Content="全画面" Click="OnFullScreen" ToolTip="F11" Padding="10,2" Margin="0" VerticalAlignment="Top" />
+            <TextBlock x:Name="ProgramName" Background="#A0000000" Padding="8,2" HorizontalAlignment="Right" TextTrimming="CharacterEllipsis" />
+          </DockPanel>
+          <StackPanel VerticalAlignment="Bottom">
+            <TextBlock x:Name="ProgramNote" Background="#A0000000" Padding="8,2" HorizontalAlignment="Right" Foreground="{StaticResource Warn}" TextTrimming="CharacterEllipsis" Visibility="Collapsed" />
+            <TextBlock x:Name="ProgramStats" Background="#A0000000" Padding="8,2" HorizontalAlignment="Right" Foreground="{StaticResource SubText}" TextTrimming="CharacterEllipsis" />
+          </StackPanel>
         </Grid>
       </Border>
     </Grid>
 
     <!-- switching -->
     <DockPanel x:Name="SwitchBar" Grid.Row="2" Background="{StaticResource Panel}" LastChildFill="False">
-      <StackPanel x:Name="LayoutButtons" DockPanel.Dock="Left" Orientation="Horizontal" Margin="4,2" />
-      <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Margin="4,2">
+      <!-- docked first: 本番に反映 is never the part that is cut off -->
+      <StackPanel x:Name="SwitchButtons" DockPanel.Dock="Right" Orientation="Horizontal" Margin="4,2">
+        <Button x:Name="QrButton" Content="QRを表示" Click="OnQr" ToolTip="本番の映像の右下に、接続用のQRコードを出す" Visibility="Collapsed" />
         <Button x:Name="SaveSceneButton" Content="シーンを保存" Click="OnSaveScene" />
         <Button x:Name="FadeButton" Click="OnFadeDuration" ToolTip="クロスフェード時間" />
         <Button x:Name="CutButton" Content="カット" Click="OnCut" ToolTip="即時切替" />
         <Button x:Name="TakeButton" Content="本番に反映" Click="OnTake" Background="{StaticResource Program}" FontWeight="Bold" ToolTip="Ctrl+Enter" />
       </StackPanel>
+      <StackPanel x:Name="LayoutButtons" DockPanel.Dock="Left" Orientation="Horizontal" Margin="4,2" />
     </DockPanel>
 
     <!-- scenes and messages -->
     <DockPanel x:Name="SceneBar" Grid.Row="3" LastChildFill="True" Margin="4,0">
       <WrapPanel x:Name="SceneButtons" DockPanel.Dock="Left" />
+      <Button x:Name="ScenesButton" DockPanel.Dock="Left" Content="シーンの管理" Click="OnScenes" Visibility="Collapsed" />
       <TextBlock x:Name="Message" Margin="10,4" VerticalAlignment="Center" Foreground="{StaticResource Warn}" TextTrimming="CharacterEllipsis" />
     </DockPanel>
 
     <!-- cameras -->
-    <ScrollViewer x:Name="TileScroll" Grid.Row="4" VerticalScrollBarVisibility="Auto" Margin="4,0,4,4" SizeChanged="OnTileAreaChanged">
+    <ScrollViewer x:Name="TileScroll" Grid.Row="4" VerticalScrollBarVisibility="Auto" Margin="4,0,4,4" SizeChanged="OnTileAreaChanged" PreviewMouseWheel="OnTileWheel">
+      <ScrollViewer.Resources>
+        <Style TargetType="ScrollBar">
+          <Style.Triggers>
+            <Trigger Property="Orientation" Value="Horizontal">
+              <Setter Property="Height" Value="10" />
+              <Setter Property="MinHeight" Value="0" />
+              <Setter Property="Template">
+                <Setter.Value>
+                  <ControlTemplate TargetType="ScrollBar">
+                    <Border Background="{StaticResource Bg}">
+                      <Track x:Name="PART_Track">
+                        <Track.DecreaseRepeatButton><RepeatButton Command="ScrollBar.PageLeftCommand" Opacity="0" Focusable="False" /></Track.DecreaseRepeatButton>
+                        <Track.IncreaseRepeatButton><RepeatButton Command="ScrollBar.PageRightCommand" Opacity="0" Focusable="False" /></Track.IncreaseRepeatButton>
+                        <Track.Thumb>
+                          <Thumb>
+                            <Thumb.Template>
+                              <ControlTemplate TargetType="Thumb"><Border Background="{StaticResource SubText}" CornerRadius="4" Margin="0,1" /></ControlTemplate>
+                            </Thumb.Template>
+                          </Thumb>
+                        </Track.Thumb>
+                      </Track>
+                    </Border>
+                  </ControlTemplate>
+                </Setter.Value>
+              </Setter>
+            </Trigger>
+          </Style.Triggers>
+        </Style>
+      </ScrollViewer.Resources>
       <WrapPanel x:Name="InputTiles" />
     </ScrollViewer>
 
     <!-- overlay (settings / dialogs) -->
     <Grid x:Name="Overlay" Grid.RowSpan="5" Background="#C0000000" Visibility="Collapsed">
-      <Border Background="{StaticResource Panel}" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="8" Margin="60,40" Padding="16">
+      <Border Background="{StaticResource Panel}" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="8" Margin="24" Padding="16">
         <DockPanel>
           <DockPanel DockPanel.Dock="Top" Margin="0,0,0,8">
             <Button DockPanel.Dock="Right" Content="閉じる" Click="OnCloseOverlay" />
-            <TextBlock x:Name="OverlayTitle" FontSize="20" VerticalAlignment="Center" />
+            <Button x:Name="OverlayBack" Content="戻る" Click="OnOverlayBack" Margin="0,0,12,0" Visibility="Collapsed" />
+            <TextBlock x:Name="OverlayTitle" FontSize="20" VerticalAlignment="Center" Margin="0,0,16,0" />
+            <StackPanel x:Name="OverlayTabs" Orientation="Horizontal" />
           </DockPanel>
           <ScrollViewer VerticalScrollBarVisibility="Auto">
             <StackPanel x:Name="OverlayBody" />

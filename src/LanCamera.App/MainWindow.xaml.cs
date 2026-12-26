@@ -30,20 +30,19 @@ public partial class MainWindow : Window
     private IDisposable? _viewing;
     private bool _previewAttached;
     private readonly HotkeyMap _hotkeys;
-    private static readonly (LayoutKind Kind, string Label)[] LayoutOptions =
-    [
-        (LayoutKind.Single, "単一"), (LayoutKind.SplitLeftRight, "左右"), (LayoutKind.SplitTopBottom, "上下"),
-        (LayoutKind.Grid2x2, "2×2"), (LayoutKind.PictureInPicture, "小窓"), (LayoutKind.MainPlusSub, "メイン＋サブ")
-    ];
     private int _fadeMs = 500;
     private bool _allowClose;
     private string _scenesSignature = "";
+    internal SharePointPage? SharePoint { get; }
+    private string? _joinDrawn;
+    private readonly JoinCode _join;
     private Action? _overlayRefresh;
 
-    public MainWindow(NodeHost host, string dataDirectory)
+    internal MainWindow(NodeHost host, string dataDirectory, SharePointPage? sharePoint = null)
     {
         InitializeComponent();
         _host = host;
+        SharePoint = sharePoint;
         _node = host.Node;
         Title = App.Title("メイン");
         _placementPath = Path.Combine(dataDirectory, "window.json");
@@ -51,18 +50,27 @@ public partial class MainWindow : Window
         _preview = new MonitorSink(PreviewImage, Dispatcher);
         _program = new MonitorSink(ProgramImage, Dispatcher);
         TilePictures = new TileVideo(_node);
-        _addButton = AddTile.Create(OnAdd);
+        _join = new JoinCode(host);
+        _addButton = AddTile.Create(ShowAdd);
+        if (_node.IsDisplay)
+        {
+            SwitchBar.Visibility = SceneBar.Visibility = TileScroll.Visibility = StopButton.Visibility = PreviewPane.Visibility = Visibility.Collapsed;
+            PreviewColumn.Width = new GridLength(0);
+            ProgramLabel.Text = "受信機の本番";
+        }
         InputTiles.Children.Add(_addButton);
+        _ = new TileDrag(InputTiles, Move);
         IsVisibleChanged += (_, _) => UpdateViewing();
         StateChanged += (_, _) => UpdateViewing();
+        SizeChanged += (_, e) => FitSwitchBar(e.NewSize.Width < 1000);
         _hotkeys = HotkeyMap.CreateDefault(_node.Scenes.Scenes.Select(s => s.Id).ToList());
-        AddLayoutButton("自動", null);
-        foreach (var (kind, label) in LayoutOptions) AddLayoutButton(label, kind);
+        foreach (var (kind, label) in Layouts.Choices) AddLayoutButton(label, kind);
         FadeButton.Content = FadeLabel();
         _timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
         _timer.Tick += (_, _) => RefreshStatus();
         _timer.Start();
         SourceInitialized += (_, _) => ApplyPlacement();
+        Loaded += (_, _) => { if (_node.IsDisplay && _node.Profile.FullScreen) ShowFullScreen(); };
         Closing += OnClosingWindow;
         PreviewKeyDown += OnKey;
         _node.Changed += () => Dispatcher.BeginInvoke(RefreshStatus);
@@ -76,6 +84,13 @@ public partial class MainWindow : Window
         LayoutButtons.Children.Add(b);
     }
 
+    /// <summary>Narrow window: less room inside the buttons, so that all of them stay whole at the smallest size.</summary>
+    private void FitSwitchBar(bool narrow)
+    {
+        foreach (Button b in LayoutButtons.Children) b.Padding = new Thickness(narrow ? 5 : 11, 7, narrow ? 5 : 11, 7);
+        foreach (Button b in SwitchButtons.Children) b.Padding = new Thickness(narrow ? 8 : 14, 7, narrow ? 8 : 14, 7);
+    }
+
     private static string NewId() => Guid.NewGuid().ToString("N");
 
     /// <summary>All cameras are captured and shown while the window can be seen; closed to the tray, only what is
@@ -83,6 +98,8 @@ public partial class MainWindow : Window
     private void UpdateViewing()
     {
         var seen = IsVisible && WindowState != WindowState.Minimized;
+        if (!IsVisible && _page is not null) CloseOverlay(); // closed to the tray: nobody sees the PIN
+        if (!seen) { ShowJoinCode(); CloseFullScreen(); }
         if (seen == _viewing is not null) return;
         if (seen)
         {
@@ -97,6 +114,59 @@ public partial class MainWindow : Window
         }
         TilePictures.Active = seen;
         AttachPreview(seen && _node.Switcher is { Instant: false });
+    }
+
+    // ---------------------------------------------------------------- full screen
+
+    private FullScreenWindow? _full;
+
+    private void OnFullScreen(object sender, RoutedEventArgs e) => ToggleFullScreen();
+
+    private void OnProgramPressed(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ClickCount != 2) return;
+        e.Handled = true;
+        ToggleFullScreen();
+    }
+
+    /// <summary>Asked for here: a display starts this way from now on, or no longer.</summary>
+    private void ToggleFullScreen()
+    {
+        if (_full is null) ShowFullScreen(); else CloseFullScreen();
+        RememberFullScreen(_full is not null);
+    }
+
+    private void RememberFullScreen(bool on)
+    {
+        if (_node.IsDisplay && _node.Profile.FullScreen != on) _node.UpdateProfile(p => p with { FullScreen = on });
+    }
+
+    private void ShowFullScreen()
+    {
+        if (_full is not null || Monitors.Visibility != Visibility.Visible || _node.Composition is not { } c) return;
+        _full = new FullScreenWindow(this, c);
+        _full.PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key is not (Key.Escape or Key.F11)) { OnKey(this, e); return; }
+            e.Handled = true;
+            _full?.Close();
+        };
+        _full.Closed += (_, _) =>
+        {
+            _full = null;
+            if (!_leavingFullScreen) { RememberFullScreen(false); Activate(); }
+        };
+        _full.Show();
+    }
+
+    private bool _leavingFullScreen;
+
+    /// <summary>The window goes to the tray or the app ends: that does not change how a display starts.</summary>
+    private void CloseFullScreen()
+    {
+        _leavingFullScreen = true;
+        _full?.Close();
+        _leavingFullScreen = false;
     }
 
     private void AttachPreview(bool on)
@@ -120,30 +190,43 @@ public partial class MainWindow : Window
         Top = p.Top / dpi.DpiScaleY;
         Width = p.Width / dpi.DpiScaleX;
         Height = p.Height / dpi.DpiScaleY;
+        _placed = true;
         if (p.Maximized) Loaded += (_, _) => WindowState = WindowState.Maximized;
     }
 
+    private bool _placed;
+
     public void SavePlacement()
     {
+        if (!_placed) return; // started in the tray and never shown
         var dpi = VisualTreeHelper.GetDpi(this);
         var r = WindowState == WindowState.Normal ? new Rect(Left, Top, Width, Height) : RestoreBounds;
         if (r.IsEmpty) return;
-        WindowPlacementStore.Save(_placementPath, new WindowPlacementData(r.Left * dpi.DpiScaleX, r.Top * dpi.DpiScaleY, r.Width * dpi.DpiScaleX, r.Height * dpi.DpiScaleY, WindowState == WindowState.Maximized, null));
+        try
+        {
+            WindowPlacementStore.Save(_placementPath, new WindowPlacementData(r.Left * dpi.DpiScaleX, r.Top * dpi.DpiScaleY, r.Width * dpi.DpiScaleX, r.Height * dpi.DpiScaleY, WindowState == WindowState.Maximized, null));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            RuntimeLog.Warn($"window placement not saved: {ex.GetType().Name}");
+        }
     }
 
     internal DirectConnection Direct { get; } = new();
     public void AllowClose()
     {
         _allowClose = true;
+        CloseFullScreen();
         _timer.Stop();
         TilePictures.Dispose();
+        _join.Close();
         Direct.Dispose();
     }
 
     private void OnClosingWindow(object? sender, System.ComponentModel.CancelEventArgs e)
     {
+        if (_allowClose) return; // App.End already saved it
         SavePlacement();
-        if (_allowClose) return;
         // Closing the window keeps the app in the tray; "終了" in the tray quits.
         e.Cancel = true;
         Hide();
@@ -175,37 +258,74 @@ public partial class MainWindow : Window
 
     private void RefreshStatus()
     {
+        if (_allowClose) return; // a change told while everything is closed
         var snap = _node.Switcher?.Snapshot();
         NodeTitle.Text = $"{_node.Profile.Name}（{RoleText(_node.Profile.Role)}）";
+        if (_node.Display() is { } display) { RefreshDisplay(display); return; }
         var peers = _node.Peers();
-        PeerSummary.Text = string.Join("　", peers.Select(p => $"{(p.Connected ? "●" : "○")} {p.Name}"));
+        PeerSummary.Text = string.Join("　", peers.Select(p => $"{(p.Connected ? "●" : "○")} {p.Name}{(OffersNothing(p) ? "（配信オフ）" : "")}"));
         var names = peers.ToDictionary(p => p.DeviceId, p => p.Name);
         var receivers = _node.Subscriptions.Snapshot().ToLookup(s => s.CameraKey, s => names.GetValueOrDefault(s.SubscriberDeviceId, "不明な端末"));
         var capturing = _node.Sources.Sources.Count(s => s.Users > 0);
         var sentTo = receivers.SelectMany(r => r).Distinct().Order(StringComparer.CurrentCulture).ToList();
-        CaptureState.Text = (capturing > 0 ? $"● 撮影中 {capturing}台　" : "") +
-            (_node.SendingStopped ? "配信停止中" : sentTo.Count > 0 ? $"配信中：{string.Join("、", sentTo)} へ" : "");
-        CaptureState.Foreground = (Brush)FindResource(capturing > 0 ? "Program" : "SubText");
+        if (_node.SendingBrowserVideo) sentTo.Add("ブラウザー");
+        // Red means that somebody receives it. Capturing for the own window is not.
+        CaptureState.Text = (capturing > 0 ? $"撮影中 {capturing}台　" : "") +
+            (_node.SendingStopped ? "配信停止中" : sentTo.Count > 0 ? $"● 配信中：{string.Join("、", sentTo)} へ" : "");
+        if (_node.SendingStateSaveFailed) CaptureState.Text += "　保存失敗・再起動時は要確認";
+        CaptureState.Foreground = (Brush)FindResource(_node.SendingStopped || _node.SendingStateSaveFailed ? "Warn" : sentTo.Count > 0 ? "Program" : "SubText");
         StopButton.Content = _node.SendingStopped ? "配信を再開" : "配信を停止";
-        StopButton.Visibility = _node.SendingStopped || sentTo.Count > 0 || _node.Sources.Sources.Any(s => s.Present && s.Descriptor.ExplicitlyAllowed) ? Visibility.Visible : Visibility.Collapsed;
+        StopButton.Visibility = _node.SendingStopped || sentTo.Count > 0 || _host.Remote is not null || _node.Sources.Sources.Any(s => s.Usable && s.Descriptor.ExplicitlyAllowed) ? Visibility.Visible : Visibility.Collapsed;
         if (Message.Text.Length > 0 && DateTime.UtcNow - _messageAt > TimeSpan.FromSeconds(6)) Message.Text = "";
         var inputs = _node.Inputs();
         if (snap is not null)
         {
             SyncFade(snap);
             PreviewName.Text = DisplayName(snap.Preview, inputs);
-            ProgramName.Text = snap.TransitionTarget is null ? DisplayName(snap.Program, inputs) : $"{DisplayName(snap.Program, inputs)} → {DisplayName(snap.TransitionTarget, inputs)}";
+            ProgramName.Text = snap.ShownTarget is null ? DisplayName(snap.Shown, inputs) : $"{DisplayName(snap.Shown, inputs)} → {DisplayName(snap.ShownTarget, inputs)}";
+            // Also what 本番 still waits for: after a start it stays empty until the first picture.
+            var missing = (snap.Instant ? snap.Program.Inputs.Concat(snap.Preview.Inputs).Distinct() : snap.Program.Inputs).Where(i => _node.Composition?.IsReady(i) == false)
+                .Select(i => inputs.FirstOrDefault(x => x.Input == i)).Where(i => i is not null && i.State is not ("受信中" or "取得中"))
+                .Select(i => $"{i!.Name}：{i.State}").ToList();
+            ProgramNote.Text = string.Join("　", missing);
+            ProgramNote.Visibility = missing.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
             var st = _node.Composition?.Stats();
             if (st is not null && st.OutputOwnerBusy)
                 ProgramStats.Text = "別の LanCamera が同じ出力に書き込み中のため、この端末からは出力していません";
             else if (st is not null)
                 ProgramStats.Text = st.ProgramUpdates == 0 ? $"出力 {st.OutputWidth}×{st.OutputHeight}" : $"出力 {st.OutputWidth}×{st.OutputHeight}　遅延 {st.LatencyP50:0}ms（p95 {st.LatencyP95:0}）{(st.ConsumerActive ? "　会議アプリ使用中" : "")}";
+            var lowered = _node.RemoteInputs().Where(r => r.Limit is not null && r.QualityText is not null && snap.Program.Inputs.Contains(r.Input)).ToList();
+            if (st is { OutputOwnerBusy: false } && lowered.Count > 0)
+                ProgramStats.Text += "　" + string.Join("　", lowered.Select(r => $"{NameOf(r.Input, inputs)}：画質 {r.QualityText}"));
             foreach (Button b in LayoutButtons.Children)
                 b.BorderBrush = (Brush)FindResource((snap.AutoLayout ? b.Tag is null : b.Tag is LayoutKind k && k == snap.Preview.Layout) ? "Accent" : "Line");
         }
         RefreshScenes();
         RefreshTiles(snap, inputs, receivers);
+        ShowJoinCode();
         ShowNeeded(snap);
+        _overlayRefresh?.Invoke();
+    }
+
+    /// <summary>A code for the LAN registers whoever reads it: it is accepted only while it can be seen here.</summary>
+    private void ShowJoinCode()
+    {
+        var link = _join.Current(IsVisible && WindowState != WindowState.Minimized && Overlay.Visibility != Visibility.Visible);
+        if (_joinDrawn == link) return;
+        _joinDrawn = link;
+        AddTile.ShowQr(_addButton, link, _node.Profile.ShownJoinQr == JoinQr.Lan ? "LAN" : "SharePoint");
+        ArrangeTiles();
+    }
+
+    /// <summary>A display PC: the picture of the receiver, where it comes from, and what is output.</summary>
+    private void RefreshDisplay(DisplayView display)
+    {
+        PeerSummary.Text = display.Receiver is { } name ? $"接続先：{name}" : "";
+        ProgramNote.Text = display.Problem ?? "";
+        ProgramNote.Visibility = display.Problem is null ? Visibility.Collapsed : Visibility.Visible;
+        var st = _node.Composition?.Stats();
+        ProgramStats.Text = st is null ? "" : st.OutputOwnerBusy ? "別の LanCamera が同じ出力に書き込み中のため、この端末からは出力していません"
+            : $"出力 {st.OutputWidth}×{st.OutputHeight}{(display.Live && !double.IsNaN(st.LatencyP50) ? $"　遅延 {st.LatencyP50:0}ms（p95 {st.LatencyP95:0}）" : "")}{(display.Quality is { } q ? $"　画質 {q}" : "")}{(st.ConsumerActive ? "　会議アプリ使用中" : "")}";
         _overlayRefresh?.Invoke();
     }
 
@@ -220,6 +340,8 @@ public partial class MainWindow : Window
         PreviewColumn.Width = confirm ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
         MonitorRow.Height = used ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
         TileRow.Height = used ? GridLength.Auto : new GridLength(1, GridUnitType.Star);
+        QrButton.Visibility = Show(_node.JoinLink is not null);
+        QrButton.BorderBrush = (Brush)FindResource(_node.Profile.ShowProgramQr ? "Accent" : "Line");
         SceneBar.Visibility = Show(SceneButtons.Children.Count > 0 || Message.Text.Length > 0);
         AttachPreview(_viewing is not null && confirm);
         if (_tilesLarge != !used)
@@ -229,11 +351,11 @@ public partial class MainWindow : Window
         }
     }
 
-    private static string DisplayName(Scene scene, IReadOnlyList<InputListItem> inputs)
+    private string DisplayName(Scene scene, IReadOnlyList<InputListItem> inputs)
     {
-        // Placed by hand: name the cameras. A saved scene keeps its own name.
-        if (scene.Id != Switcher.PlacedId && !scene.Id.StartsWith("camera:", StringComparison.Ordinal)) return scene.Name;
-        return scene.Layers.Count == 0 ? "なし" : string.Join("＋", scene.Inputs.Select(i => NameOf(i, inputs).Split('（')[0]));
+        // Placed by hand, or no longer saved: name the cameras. A saved scene has its own name.
+        if (_node.Scenes.Find(scene.Id) is { } saved) return saved.Name;
+        return scene.Layers.Count == 0 ? "なし" : string.Join("＋", scene.Inputs.Select(i => inputs.FirstOrDefault(x => x.Input == i)?.ShortName ?? "カメラ"));
     }
 
     private static string NameOf(InputRef input, IReadOnlyList<InputListItem> inputs) => inputs.FirstOrDefault(i => i.Input == input)?.Name ?? "カメラ";
@@ -246,7 +368,10 @@ public partial class MainWindow : Window
         FadeButton.Content = FadeLabel();
     }
 
-    private static string RoleText(NodeRole r) => r switch { NodeRole.Sender => "送信", NodeRole.Receiver => "受信", _ => "送受信" };
+    /// <summary>Connected, has cameras, and sends none of them: the most common reason of 「映らない」.</summary>
+    internal static bool OffersNothing(PeerView p) => p is { Connected: true, Inputs.Count: 0, CamerasOff: > 0 };
+
+    private static string RoleText(NodeRole r) => r switch { NodeRole.Sender => "送信", NodeRole.Receiver => "受信", NodeRole.Display => "表示", _ => "送受信" };
 
     // ---------------------------------------------------------------- camera tiles
 
@@ -255,7 +380,7 @@ public partial class MainWindow : Window
     private void RefreshTiles(SwitcherSnapshot? snap, IReadOnlyList<InputListItem> inputs, ILookup<string, string> receivers)
     {
         var order = snap?.Preview.Inputs.ToList() ?? [];
-        var onAir = snap?.Program.Inputs.ToHashSet() ?? [];
+        var onAir = snap?.Shown.Inputs.ToHashSet() ?? [];
         var changed = false;
         foreach (var gone in _tiles.Keys.Except(inputs.Select(i => i.Input)).ToList())
         {
@@ -268,7 +393,8 @@ public partial class MainWindow : Window
             var i = inputs[n];
             if (!_tiles.TryGetValue(i.Input, out var tile))
             {
-                _tiles[i.Input] = tile = new CameraTile(i.Input, Dispatcher, SetUsed, SetSending, OpenAdjust);
+                // The place in the list, not the number of use: it stays while cameras are taken in and out.
+                _tiles[i.Input] = tile = new CameraTile(i.Input, Dispatcher, SetUsed, SetSending, OpenAdjust, Select, Receive);
                 changed = true;
             }
             var at = InputTiles.Children.IndexOf(tile);
@@ -279,7 +405,7 @@ public partial class MainWindow : Window
             }
             bool? sending = i.Kind == InputKind.Own && _node.Profile.Role != NodeRole.Receiver && _node.Sources.Find(i.Input.CameraKey) is { } source &&
                 SendPolicy.Evaluate(source.Descriptor with { ExplicitlyAllowed = true }, _node.Sources.TestGeneratorsAllowed).Allowed ? source.Descriptor.ExplicitlyAllowed : null;
-            tile.Update(new TileState(i, order.IndexOf(i.Input) + 1, onAir.Contains(i.Input), snap is not null, sending, [.. receivers[i.Input.CameraKey].Where(_ => i.Kind == InputKind.Own)]));
+            tile.Update(new TileState(i, order.IndexOf(i.Input) + 1, onAir.Contains(i.Input), snap is not null, sending, _node.SendingStopped, [.. receivers[i.Input.CameraKey].Where(_ => i.Kind == InputKind.Own)], i.State == InputText.NotReceiving, order.Count == 1 && order[0] == i.Input, n + 1));
         }
         if (!changed) return;
         TilePictures.SetTiles(_tiles.Values);
@@ -288,10 +414,20 @@ public partial class MainWindow : Window
 
     private void OnTileAreaChanged(object sender, SizeChangedEventArgs e) => ArrangeTiles();
 
-    /// <summary>Large: the biggest width at which all tiles fit. Otherwise one strip below 本番, two rows at most.</summary>
+    /// <summary>The strip scrolls sideways: the ordinary wheel moves it.</summary>
+    private void OnTileWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (_tilesLarge) return;
+        TileScroll.ScrollToHorizontalOffset(TileScroll.HorizontalOffset - e.Delta);
+        e.Handled = true;
+    }
+
+    /// <summary>Large: the biggest width at which all tiles fit. Otherwise one strip below 本番, which gets all other room.</summary>
     private void ArrangeTiles()
     {
-        const double gap = 6, small = 208;
+        const double gap = 6, small = 228;
+        TileScroll.HorizontalScrollBarVisibility = _tilesLarge ? ScrollBarVisibility.Disabled : ScrollBarVisibility.Auto;
+        TileScroll.VerticalScrollBarVisibility = _tilesLarge ? ScrollBarVisibility.Auto : ScrollBarVisibility.Disabled;
         var width = TileScroll.ActualWidth;
         if (width < 100) return;
         var tile = small;
@@ -306,17 +442,21 @@ public partial class MainWindow : Window
                 tile = Math.Max(tile, Math.Min(w, 900));
             }
         }
-        else if (count * (small + gap) > width && (count - 1) * (small + gap) + 100 > width)
-        {
-            tile = Math.Max(170, Math.Floor((width - 110) / Math.Max(1, _tiles.Count)) - gap); // slightly smaller before a second row
-        }
         foreach (var t in _tiles.Values) t.SetWidth(tile);
         _addButton.Height = CameraTile.HeightOf(tile) + 2;
-        _addButton.Width = _tilesLarge && _tiles.Count == 0 ? 220 : 90;
-        TileScroll.MaxHeight = _tilesLarge ? double.PositiveInfinity : 2 * (CameraTile.HeightOf(tile) + gap) + 4;
+        _addButton.Width = _tilesLarge && _tiles.Count == 0 ? 220 : _joinDrawn is null ? 90 : 160;
     }
 
     private void SetUsed(InputRef input, bool use) => Run(new UseInputCommand(NewId(), CommandSource.Desktop, input, use));
+
+    private void Move(InputRef input, InputRef? before)
+    {
+        _node.MoveInput(input, before);
+        RefreshStatus();
+    }
+
+    /// <summary>Only this camera, as on the browser page.</summary>
+    private void Select(InputRef input) => Run(new SelectCameraCommand(NewId(), CommandSource.Desktop, input));
 
     private void SetSending(InputRef input, bool send)
     {
@@ -324,9 +464,16 @@ public partial class MainWindow : Window
         RefreshStatus();
     }
 
+    /// <summary>「受信する」 on a tile: for all cameras of that PC.</summary>
+    private void Receive(InputRef input)
+    {
+        _node.SetReceiving(input.DeviceId, true);
+        RefreshStatus();
+    }
+
     private void OpenAdjust(InputRef input, string name)
     {
-        if (_node.Switcher is { } sw) new AdjustWindow(_node, sw, input, name) { Owner = this }.Show();
+        if (_node.Switcher is { } sw) new AdjustWindow(_host, sw, input, name) { Owner = this }.Show();
     }
 
     private void Run(SwitcherCommand command)
@@ -349,13 +496,24 @@ public partial class MainWindow : Window
             var b = new Button { Content = index <= 9 ? $"{s.Name}（Ctrl+{index}）" : s.Name };
             var id = s.Id;
             b.Click += (_, _) => Recall(id);
-            var del = new MenuItem { Header = "削除" };
-            del.Click += (_, _) => _node.Scenes.Remove(id);
-            b.ContextMenu = new ContextMenu { Items = { del } };
+            b.MouseRightButtonUp += (_, _) => ShowScenes();
             SceneButtons.Children.Add(b);
             index++;
         }
+        ScenesButton.Visibility = scenes.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
         _hotkeysDirty = true;
+    }
+
+    private void OnScenes(object sender, RoutedEventArgs e) => ShowScenes();
+
+    private void ShowScenes()
+    {
+        OpenOverlay("シーンの管理");
+        new SceneList(_node, OverlayBody, id =>
+        {
+            if (_node.Switcher is { } sw && _node.Scenes.Find(id) is { } scene)
+                Run(new SavePreviewCommand(NewId(), CommandSource.Desktop, id, scene.Name) { ExpectedStateVersion = sw.Snapshot().StateVersion });
+        }).Build(out _overlayRefresh);
     }
 
     private bool _hotkeysDirty;
@@ -400,18 +558,23 @@ public partial class MainWindow : Window
         FadeButton.Content = FadeLabel();
     }
 
+    private void OnQr(object sender, RoutedEventArgs e)
+    {
+        _node.SetProgramQr(!_node.Profile.ShowProgramQr);
+        RefreshStatus();
+    }
+
     private void OnSaveScene(object sender, RoutedEventArgs e)
     {
         if (_node.Switcher is not { } sw) return;
-        var snap = sw.Snapshot();
-        var label = LayoutOptions.First(o => o.Kind == snap.Preview.Layout).Label;
-        var name = DisplayName(snap.Preview, _node.Inputs());
-        Run(new SavePreviewCommand(NewId(), CommandSource.Desktop, null, snap.Preview.Layout == LayoutKind.Single ? name : $"{label}　{name}") { ExpectedStateVersion = snap.StateVersion });
+        var version = sw.Snapshot().StateVersion;
+        if (_node.NewSceneName() is { } name) Run(new SavePreviewCommand(NewId(), CommandSource.Desktop, null, name) { ExpectedStateVersion = version });
     }
 
     private void OnKey(object sender, KeyEventArgs e)
     {
-        if (e.OriginalSource is TextBox) return;
+        if (e.Key == Key.F11 && !e.IsRepeat) { e.Handled = true; ToggleFullScreen(); return; }
+        if (e.OriginalSource is TextBox || _node.IsDisplay) return;
         if (_hotkeysDirty)
         {
             var fresh = HotkeyMap.CreateDefault(_node.Scenes.Scenes.Select(s => s.Id).ToList());
@@ -425,6 +588,12 @@ public partial class MainWindow : Window
         if (Keyboard.Modifiers.HasFlag(ModifierKeys.Shift)) mods |= KeyModifiers.Shift;
         var key = e.Key == Key.System ? e.SystemKey : e.Key;
         var vk = KeyInterop.VirtualKeyFromKey(key);
+        if (mods == KeyModifiers.None && Overlay.Visibility != Visibility.Visible && NumberKeys.Place(vk) is { } place)
+        {
+            e.Handled = true;
+            if (!e.IsRepeat && _node.Inputs().ElementAtOrDefault(place - 1) is { } camera && camera.State != InputText.NotReceiving) Select(camera.Input);
+            return;
+        }
         var action = _hotkeys.Resolve(new KeyGesture(mods, vk), e.IsRepeat);
         if (action is null) return;
         e.Handled = true;
@@ -441,44 +610,70 @@ public partial class MainWindow : Window
 
     // ---------------------------------------------------------------- settings overlay
 
-    private void OnCloseOverlay(object sender, RoutedEventArgs e)
+    private PairingPage? _page;
+    private Action? _back;
+
+    private void OnCloseOverlay(object sender, RoutedEventArgs e) => CloseOverlay();
+
+    private void CloseOverlay()
     {
+        LeavePage();
         Overlay.Visibility = Visibility.Collapsed;
+        OverlayBody.Children.Clear();
         _overlayRefresh = null;
     }
 
-    /// <summary>「＋」: another PC with the app, or a browser of a phone or PC.</summary>
-    private void OnAdd() => ShowAdd(browserAtOnce: false);
-
-    internal void ShowAdd(bool browserAtOnce)
+    /// <summary>Waiting for a PC and reading a QR code end with their screen.</summary>
+    private void LeavePage()
     {
-        OpenOverlay("追加");
-        var pc = new PcPairingPanel(_node);
-        OverlayBody.Children.Add(Section("PC アプリを追加"));
-        OverlayBody.Children.Add(pc);
-        BrowserPairingPanel? browser = null;
-        if (_node.Switcher is not null)
-        {
-            browser = new BrowserPairingPanel(_host);
-            OverlayBody.Children.Add(Section("ブラウザーを追加（スマホ・PC）"));
-            OverlayBody.Children.Add(browser);
-            if (browserAtOnce) _ = browser.ShowAsync();
-        }
-        _overlayRefresh = () => { pc.Refresh(); browser?.Refresh(); };
+        _page?.Leave();
+        _page = null;
+        _back = null;
+        OverlayBack.Visibility = Visibility.Collapsed;
+    }
+
+    private void OnOverlayBack(object sender, RoutedEventArgs e)
+    {
+        if (_page?.GoBack() != true) _back?.Invoke();
+    }
+
+    /// <summary>「＋」: another PC with the app, or a browser of a phone or PC.</summary>
+    internal void ShowAdd() => ShowPage(new AddMenu(() => ShowConnect(ShowAdd), () => ShowWait(ShowAdd), !_host.ReceivesPhones ? null : () => ShowBrowser(ShowAdd)), null);
+
+    internal void ShowConnect(Action back, string? address = null, Func<IReadOnlyList<DiscoveredDevice>>? found = null) => ShowPage(new ConnectPage(_node, found, address), back);
+
+    internal void ShowWait(Action back) => ShowPage(new WaitPage(_node), back);
+
+    internal void ShowBrowser(Action back) => ShowPage(new BrowserPage(_host), back);
+
+    private void ShowPage(PairingPage page, Action? back)
+    {
+        OpenOverlay(page.Title);
+        _page = page;
+        _back = back;
+        page.TitleChanged += () => OverlayTitle.Text = page.Title;
+        OverlayBack.Visibility = back is null ? Visibility.Collapsed : Visibility.Visible;
+        OverlayBody.Children.Add(page);
+        _overlayRefresh = page.Refresh;
     }
 
     private void OpenOverlay(string title)
     {
+        LeavePage();
         OverlayTitle.Text = title;
         OverlayBody.Children.Clear();
+        OverlayTabs.Children.Clear();
         _overlayRefresh = null;
         Overlay.Visibility = Visibility.Visible;
     }
 
-    private void OnSettings(object sender, RoutedEventArgs e)
+    private void OnSettings(object sender, RoutedEventArgs e) => ShowSettings();
+
+    internal void ShowSettings(string? tab = null)
     {
         OpenOverlay("設定");
-        new SettingsBuilder(this, _host, OverlayBody).Build(out _overlayRefresh);
+        new SettingsBuilder(this, _host, OverlayBody, OverlayTabs).Build(out _overlayRefresh);
+        if (tab is not null) OverlayTabs.Children.OfType<Button>().First(b => (string)b.Content == tab).RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
     }
 
     /// <summary>
@@ -496,10 +691,10 @@ public partial class MainWindow : Window
         await Shot("start", 3);
         // Only a dedicated synthetic UI verification run changes the output automatically.
         if (_node.Profile.TestProfile && !_node.Profile.PhysicalCamerasEnabled &&
-            _node.Profile.TestSources.Count >= 2 && _node.Switcher is not null)
+            _node.Profile.TestSources.Count >= 2 && _host.ReceivesPhones)
         {
             var inputs = _node.Profile.TestSources.Take(2).Select(s => _node.LocalInput($"test-{s.Index}")).ToArray();
-            foreach (var input in _node.Switcher.Snapshot().Preview.Inputs.ToList()) SetUsed(input, false);
+            foreach (var input in _node.Switcher!.Snapshot().Preview.Inputs.ToList()) SetUsed(input, false);
             await Shot("unused");
             foreach (var input in inputs) SetUsed(input, true);
             OnSaveScene(this, new RoutedEventArgs());
@@ -511,12 +706,42 @@ public partial class MainWindow : Window
             await Shot("taken");
             _node.SetConfirmBeforeProgram(false);
             Run(new SetLayoutCommand(NewId(), CommandSource.Desktop, null));
-            ShowAdd(browserAtOnce: true);
-            await Shot("add", 3);
+            var key = $"test-{_node.Profile.TestSources[0].Index}";
+            SetSending(_node.LocalInput(key), true);
+            await Shot("sending-on");
+            OnStopSending(this, new RoutedEventArgs());
+            await Shot("sending-stopped");
+            OnStopSending(this, new RoutedEventArgs());
+            Select(inputs[1]);
+            await Shot("selected");
+            // Test profiles never search the network: two made-up PCs show how the list looks.
+            static DiscoveredDevice Made(string name) => new("sample-" + name, name, new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 47600), false, DateTimeOffset.UtcNow);
+            ShowAdd();
+            await Shot("add");
+            ShowConnect(ShowAdd, null, () => [Made("会議室PC"), Made("受付PC")]);
+            await Shot("add-connect");
+            ((ConnectPage)_page!).ChooseFirst();
+            await Shot("add-connect-pin");
+            ShowConnect(ShowAdd, "192.0.2.10");
+            await Shot("add-connect-address");
+            ShowConnect(ShowAdd);
+            ((ConnectPage)_page!).ScanFirst();
+            await Shot("add-connect-scan");
+            ShowWait(ShowAdd);
+            await Shot("add-wait");
+            var now = DateTimeOffset.UtcNow;
+            ShowPage(new WaitPage(_node, () => [("482915", now.AddSeconds(582)), ("307164", now.AddSeconds(282))]), ShowAdd);
+            await Shot("add-wait-two");
+            ShowBrowser(ShowAdd);
+            await Shot("add-browser", 3);
             OnCloseOverlay(this, new RoutedEventArgs());
         }
         OnSettings(this, new RoutedEventArgs());
-        await Shot("settings");
+        foreach (var tab in OverlayTabs.Children.OfType<Button>().ToList())
+        {
+            tab.RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
+            await Shot("settings-" + tab.Content);
+        }
         OnCloseOverlay(this, new RoutedEventArgs());
         File.WriteAllText(Path.Combine(dir, "placement.txt"), $"Left={Left} Top={Top} Width={Width} Height={Height} State={WindowState}");
     }
@@ -536,7 +761,7 @@ public partial class MainWindow : Window
         enc.Save(fs);
     }
 
-    internal TextBlock Section(string title) => new() { Text = title, FontSize = 18, Margin = new Thickness(0, 14, 0, 4), Foreground = (Brush)FindResource("Accent") };
+    internal static TextBlock Section(string title) => Ui.Heading(title);
 }
 
 /// <summary>Copies monitor frames to a WriteableBitmap, coalescing so the UI thread never queues frames.</summary>

@@ -79,6 +79,16 @@ public static class Layouts
     public const int MaxLayers = 16;
     public const int AutoCapacity = 4;
 
+    /// <summary>What can be chosen, by the names shown in the window and on the controller page; null = automatic.</summary>
+    public static IReadOnlyList<(LayoutKind? Kind, string Label)> Choices { get; } =
+    [
+        (null, "自動"), (LayoutKind.Single, "単一"), (LayoutKind.SplitLeftRight, "左右"), (LayoutKind.SplitTopBottom, "上下"),
+        (LayoutKind.Grid2x2, "2×2"), (LayoutKind.PictureInPicture, "小窓"), (LayoutKind.MainPlusSub, "メイン＋サブ"),
+    ];
+
+    /// <summary>How a choice is called between the PC and the page.</summary>
+    public static string IdOf(LayoutKind? kind) => kind?.ToString() ?? "auto";
+
     /// <summary>Automatic layout for a number of used inputs (v0.1.0 design 2).</summary>
     public static LayoutKind Auto(int count) => count switch
     {

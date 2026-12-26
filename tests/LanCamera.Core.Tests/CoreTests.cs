@@ -770,3 +770,13 @@ public class PathEstimatorTests
         Assert.True(seconds <= 90, $"took {seconds} s");
     }
 }
+
+public sealed class NumberKeyTests
+{
+    [Fact]
+    public void Both_rows_of_digits_name_a_place_and_nothing_else_does()
+    {
+        for (var key = 0; key < 256; key++)
+            Assert.Equal(key is >= 0x31 and <= 0x39 ? key - 0x30 : key is >= 0x61 and <= 0x69 ? key - 0x60 : null, NumberKeys.Place(key));
+    }
+}

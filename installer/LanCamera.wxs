@@ -18,7 +18,7 @@
      xmlns:fw="http://wixtoolset.org/schemas/v4/wxs/firewall"
      xmlns:netfx="http://wixtoolset.org/schemas/v4/wxs/netfx">
 
-  <?define ProductVersion = "0.1.1" ?>
+  <?define ProductVersion = "0.1.13" ?>
   <?define VcamClsid = "{24B627AD-423E-4969-9527-7B82393C219F}" ?> <!-- LCM_VCAM_SOURCE_CLSID_STRING -->
 
   <Package Name="LanCamera"
@@ -31,6 +31,8 @@
            Compressed="yes"
            InstallerVersion="500">
 
+    <Icon Id="LanCamera.ico" SourceFile="!(bindpath.icons)\LanCamera.ico" />
+    <Property Id="ARPPRODUCTICON" Value="LanCamera.ico" />
     <SummaryInformation Description="LanCamera $(var.ProductVersion) インストーラー" Manufacturer="KotorinChunChun" Codepage="932" />
 
     <MajorUpgrade AllowSameVersionUpgrades="yes" Schedule="afterInstallInitialize"
@@ -89,6 +91,7 @@
                     Name="LanCamera"
                     Description="LanCamera: LAN 内のカメラ映像を仮想カメラとして会議アプリへ出力します"
                     WorkingDirectory="INSTALLFOLDER"
+                    Icon="LanCamera.ico" IconIndex="0"
                     Advertise="no" />
           <fw:FirewallException Id="LanCameraFwTcp"
                                 Name="LanCamera (TCP 受信)"

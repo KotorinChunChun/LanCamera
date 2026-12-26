@@ -26,6 +26,8 @@ public sealed record TakeCommand(string RequestId, CommandSource Source, Transit
 public sealed record UseInputCommand(string RequestId, CommandSource Source, InputRef Input, bool Use, bool Auto = false) : SwitcherCommand(RequestId, Source);
 /// <summary>Arranges the used inputs; null = automatic (1 single, 2 left/right, 3-4 grid).</summary>
 public sealed record SetLayoutCommand(string RequestId, CommandSource Source, LayoutKind? Layout) : SwitcherCommand(RequestId, Source);
+/// <summary>The used inputs change places so that they follow <paramref name="Order"/>; places, sizes and frames stay.</summary>
+public sealed record ReorderInputsCommand(string RequestId, CommandSource Source, IReadOnlyList<InputRef> Order) : SwitcherCommand(RequestId, Source);
 /// <summary>Changes the crop and/or colour of one input, whether or not it is placed now; other inputs are untouched.</summary>
 public sealed record AdjustInputCommand(string RequestId, CommandSource Source, InputRef Input, RectF? Crop, ColorAdjust? Adjust) : SwitcherCommand(RequestId, Source);
 public sealed record SavePreviewCommand(string RequestId, CommandSource Source, string? SceneId, string? Name) : SwitcherCommand(RequestId, Source);
@@ -65,6 +67,13 @@ public sealed record SwitcherSnapshot(
 
     /// <summary>Instant mode: the program has not caught up with the preview yet (waiting for video).</summary>
     public bool Pending { get; init; }
+
+    internal Scene? Arranged { get; init; }
+    internal Scene? ArrangedTarget { get; init; }
+
+    /// <summary>What the output shows of <see cref="Program"/>: without the cameras that have been away for long.</summary>
+    public Scene Shown => Arranged ?? Program;
+    public Scene? ShownTarget => ArrangedTarget ?? TransitionTarget;
 }
 
 /// <summary>Crop and colour remembered for one input.</summary>
@@ -91,6 +100,8 @@ public sealed class Switcher
     private const int MaxLooks = 256;
     public static readonly TimeSpan PartialAfter = TimeSpan.FromSeconds(3);
     public static readonly TimeSpan MotionTime = TimeSpan.FromMilliseconds(250);
+    /// <summary>A camera without video for this long gives its room to the others. Its place is kept for when it is back.</summary>
+    public static readonly TimeSpan AwayAfter = TimeSpan.FromSeconds(10);
 
     private readonly object _gate = new();
     private readonly SceneStore? _store;
@@ -114,6 +125,8 @@ public sealed class Switcher
     private long _followSince;
     private List<InputRef> _aside = [];
     private HashSet<InputRef> _absent = []; // inputs already missing when a partial take started
+    private readonly Dictionary<InputRef, long> _missingSince = [];
+    private readonly HashSet<InputRef> _away = [];
     private IReadOnlyList<SceneLayer>? _motionFrom;
     private long _motionStart;
 
@@ -194,6 +207,38 @@ public sealed class Switcher
         if (snap is not null) StateChanged?.Invoke(snap);
     }
 
+    /// <summary>Takes inputs out of 本番 and the preview at once, also where a take is confirmed by hand: their video
+    /// ends now. Crop and colour stay remembered.</summary>
+    public void TakeOut(Func<InputRef, bool> ended)
+    {
+        ArgumentNullException.ThrowIfNull(ended);
+        SwitcherSnapshot snap;
+        lock (_gate)
+        {
+            var used = _preview.Inputs.ToList();
+            var placed = used.Any(ended);
+            var shown = _program.Inputs.Any(ended);
+            var coming = _target?.Inputs.Any(ended) == true;
+            if (!placed && !shown && !coming) return;
+            if (shown)
+            {
+                _motionFrom = null;
+                _program = _program.WithLayers([.. _program.Layers.Where(l => !ended(l.Input))]);
+                _programVersion++;
+            }
+            if (coming)
+            {
+                _target = null;
+                _active = null;
+            }
+            if (placed) PlaceLocked([.. used.Where(i => !ended(i))], _autoLayout ? null : _preview.Layout);
+            else if (_instant) FollowLocked();
+            _stateVersion++;
+            snap = SnapshotLocked();
+        }
+        StateChanged?.Invoke(snap);
+    }
+
     public static Scene EmptyScene { get; } = new("empty", "なし", LayoutKind.Single, [], Transition.Cut);
 
     // A read can be the first clock observation after the end of a fade.
@@ -207,7 +252,7 @@ public sealed class Switcher
         bool changed;
         lock (_gate)
         {
-            changed = AdvanceLocked();
+            changed = AdvanceLocked() | WatchLocked();
             snap = SnapshotLocked();
         }
         if (changed) StateChanged?.Invoke(snap);
@@ -272,6 +317,8 @@ public sealed class Switcher
                     _aside = [.. all.Skip(room)];
                     return Done("並びを変更しました");
                 }
+            case ReorderInputsCommand reorder:
+                return ReorderLocked(reorder.Order);
             case AdjustInputCommand adjust:
                 {
                     var look = LookLocked(adjust.Input);
@@ -367,11 +414,29 @@ public sealed class Switcher
     /// <summary>Id of a preview made by placing inputs (not a saved scene).</summary>
     public const string PlacedId = "preview";
 
+    private CommandResult ReorderLocked(IReadOnlyList<InputRef> order)
+    {
+        int Place(InputRef i) { var at = order.ToList().IndexOf(i); return at < 0 ? int.MaxValue : at; }
+        var aside = _aside.OrderBy(Place).ToList();
+        var before = _preview.Inputs.ToList();
+        var after = before.OrderBy(Place).ToList();
+        if (!before.SequenceEqual(after))
+        {
+            SetPreviewLocked(_preview.WithLayers([.. _preview.Layers.Select(l =>
+            {
+                var look = LookLocked(after[before.IndexOf(l.Input)]);
+                return l with { Input = look.Input, Source = look.Source, Adjust = look.Adjust };
+            })]) with { Id = PlacedId, Name = "使用中のカメラ" });
+        }
+        _aside = aside;
+        return Done("");
+    }
+
     private CommandResult UseLocked(UseInputCommand use)
     {
         var used = _preview.Inputs.ToList();
         if (use.Use == used.Contains(use.Input)) return Done("");
-        var message = use.Use ? "使用にしました" : "使用を外しました";
+        var message = use.Use ? "追加しました" : "除外しました";
         if (!use.Use)
         {
             used.Remove(use.Input);
@@ -383,7 +448,7 @@ public sealed class Switcher
             {
                 if (use.Auto) return new(CommandStatus.Invalid, _stateVersion, "空きがないため一覧だけに表示します", []);
                 used.RemoveRange(0, used.Count - capacity + 1);
-                message = $"この並びは{capacity}台までのため、先に使用したカメラを外しました";
+                message = $"この並びは{capacity}台までのため、先に追加したカメラを除外しました";
             }
             used.Add(use.Input);
         }
@@ -474,6 +539,37 @@ public sealed class Switcher
         return true;
     }
 
+    /// <summary>Notes which cameras of the output have been away for long. Returns true when the output changes.</summary>
+    private bool WatchLocked()
+    {
+        var watched = _program.Inputs.Concat(_preview.Inputs).Concat(_target?.Inputs ?? []).ToHashSet();
+        foreach (var i in _missingSince.Keys.Where(i => !watched.Contains(i)).ToList()) _missingSince.Remove(i);
+        var changed = _away.RemoveWhere(i => !watched.Contains(i)) > 0;
+        foreach (var i in watched)
+        {
+            if (_isReady(i))
+            {
+                _missingSince.Remove(i);
+                changed |= _away.Remove(i);
+            }
+            else if (!_missingSince.TryGetValue(i, out var since)) _missingSince[i] = _time.GetTimestamp();
+            else if (_time.GetElapsedTime(since) >= AwayAfter) changed |= _away.Add(i);
+        }
+        if (changed) _stateVersion++;
+        return changed;
+    }
+
+    /// <summary>The same arrangement for the cameras that are there; null when nothing is left out. With none of them
+    /// there, and where the places were chosen freely, everything stays.</summary>
+    private Scene? ArrangeLocked(Scene? scene)
+    {
+        if (scene is null || _away.Count == 0 || scene.Layout == LayoutKind.Free) return null;
+        var here = scene.Layers.Where(l => !_away.Contains(l.Input)).ToList();
+        if (here.Count == 0 || here.Count == scene.Layers.Count) return null;
+        var kind = here.Count == 1 || scene.Layout == LayoutKind.Grid2x2 ? Layouts.Auto(here.Count) : scene.Layout;
+        return scene with { Layout = kind, Layers = Layouts.Build(kind, [.. here.Select(l => l.Input)], here) };
+    }
+
     private SwitcherSnapshot SnapshotLocked()
     {
         var mix = 0f;
@@ -481,7 +577,7 @@ public sealed class Switcher
             mix = (float)Math.Clamp(_time.GetElapsedTime(_transitionStart).TotalMilliseconds / _active.DurationMs, 0, 1);
         var program = _motionFrom is null ? _program : _program.WithLayers(ProgramLayersLocked());
         return new(_stateVersion, _preview, _previewVersion, program, _programVersion, _target, mix, _active)
-            { Instant = _instant, AutoLayout = _autoLayout, Pending = _follow };
+            { Instant = _instant, AutoLayout = _autoLayout, Pending = _follow, Arranged = ArrangeLocked(program), ArrangedTarget = ArrangeLocked(_target) };
     }
 
     private void Remember(string requestId, CommandResult result)

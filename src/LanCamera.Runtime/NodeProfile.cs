@@ -10,6 +10,15 @@ public enum NodeRole
     Sender,
     Receiver,
     Both,
+    /// <summary>Shows and outputs the program of one receiver; no camera, no sending (v0.1.9).</summary>
+    Display,
+}
+
+/// <summary>The QR code below 「＋」.</summary>
+public enum JoinQr
+{
+    SharePoint,
+    Lan,
 }
 
 public sealed record BrokerSettings
@@ -43,10 +52,33 @@ public sealed record NodeProfile
     public bool RemoteControlEnabled { get; init; }
     public List<string> PtzPeers { get; init; } = [];
     public NodeRole? RoleOnRestart { get; init; }
+    /// <summary>Display role: the picture fills the screen, also after the next start.</summary>
+    public bool FullScreen { get; init; }
     /// <summary>Test profile only: serve the phone page over plain HTTP on 127.0.0.1 (for the in-app browser check).</summary>
     public bool RemoteInsecureLoopbackHttp { get; init; }
+    /// <summary>Waits for phones at the SharePoint page (v0.1.8).</summary>
+    public bool SharePointEnabled { get; init; }
+    public string? SharePointUrl { get; init; }
+    /// <summary>Number of this receiver on that page. Made once and kept: a printed QR code stays valid.</summary>
+    public string? SharePointId { get; init; }
+    /// <summary>The QR code of the page stands at the bottom right of the program until it is switched off.</summary>
+    public bool ShowProgramQr { get; init; }
     public bool PhysicalCamerasEnabled { get; init; } = true;
     public List<string> AllowedCameraKeys { get; init; } = [];
+    /// <summary>Cameras of this PC that are never opened (有効 off). A camera that is not listed is enabled.</summary>
+    public List<string> DisabledCameraKeys { get; init; } = [];
+    /// <summary>PCs whose video is received (映像を受信). Null in settings older than v0.1.7: every PC registered by then.</summary>
+    public List<string>? ReceivePeers { get; init; }
+    /// <summary>Displays that may show the program of this receiver.</summary>
+    public List<string> ProgramPeers { get; init; } = [];
+    /// <summary>Display role: the receiver whose program is shown.</summary>
+    public string? DisplaySource { get; init; }
+    /// <summary>Chosen in the settings; null: see <see cref="ShownJoinQr"/>.</summary>
+    public JoinQr? JoinQr { get; init; }
+    /// <summary>The order of the cameras in the lists of the window and of the pages; the others follow behind.</summary>
+    public List<string> InputOrder { get; init; } = [];
+    /// <summary>配信を停止 was pressed: nothing is sent, also after a restart, until 配信を再開.</summary>
+    public bool SendingStopped { get; init; }
     public List<TestSourceSettings> TestSources { get; init; } = [];
     public bool TestSourcesAllowed { get; init; } = true;
     /// <summary>Virtual camera channel for program output (only one node per PC should use "LanCamera").</summary>
@@ -56,6 +88,10 @@ public sealed record NodeProfile
     public int ReceiveBudgetKbps { get; init; } = 20000;
     public List<PeerEndpoint> ManualPeers { get; init; } = [];
     public BrokerSettings Broker { get; init; } = new();
+
+    /// <summary>Not chosen: SharePoint when its page is used, otherwise the LAN page.</summary>
+    [JsonIgnore]
+    public JoinQr ShownJoinQr => !SharePointEnabled ? Runtime.JoinQr.Lan : JoinQr ?? Runtime.JoinQr.SharePoint;
 
     [JsonIgnore]
     public IPAddress BindAddress => TestProfile ? IPAddress.Loopback : IPAddress.Any;
@@ -118,6 +154,8 @@ public sealed record NodeProfile
             if (!(host is "127.0.0.1" or "::1" or "[::1]" or "localhost"))
                 throw new InvalidOperationException("test profile broker must be loopback");
         }
+        if (SharePointUrl is { } page && !(Uri.TryCreate(page, UriKind.Absolute, out var at) && at.IsLoopback))
+            throw new InvalidOperationException("test profile page must be loopback");
         foreach (var p in ManualPeers)
         {
             if (!(IPAddress.TryParse(p.Host, out var a) && IPAddress.IsLoopback(a)))

@@ -2,6 +2,7 @@
 #include "test_framework.h"
 #include "lancamera_media.h"
 #include "vcam_shm.h"
+#include <cmath>
 #include <vector>
 
 LCM_TEST("frame.alloc_refcount_meta") {
@@ -37,6 +38,32 @@ LCM_TEST("frame.bgra_roundtrip") {
     LCM_CHECK_HR(lcm_frame_to_bgra(f, out.data(), w * 4, w, h));
     lcm_frame_release(f);
     for (int c = 0; c < 3; ++c) LCM_CHECK_MSG(std::abs(out[(h / 2 * w + w / 2) * 4 + c] - bgra[c]) <= 4, "channel %d: %d vs %d", c, out[(h / 2 * w + w / 2) * 4 + c], bgra[c]);
+}
+
+LCM_TEST("frame.region_to_bgra_shows_only_that_part") {
+    const int w = 640, h = 360; // left half orange, right half blue; a white block in the lower right corner
+    std::vector<uint8_t> bgra(w * h * 4);
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            uint8_t* p = &bgra[(y * w + x) * 4];
+            const bool left = x < w / 2, white = x >= 480 && y >= 270;
+            p[0] = white ? 255 : left ? 40 : 200; p[1] = white ? 255 : left ? 160 : 60; p[2] = white ? 255 : left ? 220 : 30; p[3] = 255;
+        }
+    lcm_frame* f = nullptr;
+    LCM_CHECK_HR(lcm_frame_from_bgra(bgra.data(), w * 4, w, h, &f));
+    std::vector<uint8_t> out(160 * 90 * 4), whole(160 * 90 * 4);
+    auto red = [&](int x, int y) { return static_cast<int>(out[(y * 160 + x) * 4 + 2]); };
+    const lcm_rect_f quarter{0.5f, 0.5f, 0.5f, 0.5f};
+    LCM_CHECK_HR(lcm_frame_region_to_bgra(f, &quarter, out.data(), 160 * 4, 160, 90));
+    LCM_CHECK_MSG(red(2, 2) < 50 && red(157, 2) < 50 && red(2, 87) < 50, "blue: %d %d %d", red(2, 2), red(157, 2), red(2, 87));
+    LCM_CHECK_MSG(red(157, 87) > 240 && red(83, 48) > 240 && red(76, 87) < 60, "white from the middle: %d %d %d", red(157, 87), red(83, 48), red(76, 87));
+    const lcm_rect_f all{0, 0, 1, 1};
+    LCM_CHECK_HR(lcm_frame_region_to_bgra(f, &all, out.data(), 160 * 4, 160, 90));
+    LCM_CHECK_HR(lcm_frame_to_bgra(f, whole.data(), 160 * 4, 160, 90));
+    LCM_CHECK(out == whole);
+    const lcm_rect_f bad[] = {{-0.1f, 0, 0.5f, 0.5f}, {0.6f, 0, 0.5f, 1}, {0, 0, 0, 1}, {0, std::nanf(""), 1, 1}};
+    for (const auto& r : bad) LCM_CHECK(FAILED(lcm_frame_region_to_bgra(f, &r, out.data(), 160 * 4, 160, 90)));
+    lcm_frame_release(f);
 }
 
 LCM_TEST("frame.jpeg_roundtrip_is_marked_received") {

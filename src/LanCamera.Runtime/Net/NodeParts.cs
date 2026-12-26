@@ -574,6 +574,9 @@ internal sealed class RemoteInput : IDisposable
 
     private long _qualityVersion;
 
+    /// <summary>Why less than the wanted picture size is asked for; null: nothing lowers it.</summary>
+    public string? Limit { get; set; }
+
     public void SetDesiredQuality(QualityProfile q, bool urgent, bool drain = false)
     {
         if (_desired == q && !urgent) return;
@@ -642,7 +645,7 @@ internal sealed class RemoteInput : IDisposable
             receiver.FrameReceived += f =>
             {
                 var now = MediaLibrary.Now100ns();
-                trend.Record(f.Capture100ns, now);
+                trend.Record(f.Sent100ns, now);
                 Feed.Push(f.Data, clock.ToLocal(f.Capture100ns, now, session.Connection.RemoteClockOffset100ns), f.Sequence, f.Keyframe);
             };
             Generation = body.Generation;
@@ -763,7 +766,7 @@ internal sealed class RemoteInput : IDisposable
         var lat = Feed.CaptureToDecodeMs;
         return new RemoteInputView(Input, _node.NameOf(Input), _active?.Name ?? "-", receiver is not null, Feed.FrameCount,
             st?.PacketsLost ?? 0, st?.PacketsRecovered ?? 0, st?.FramesDropped ?? 0, lat.P50, lat.P95, _state,
-            st?.FramesDelivered ?? 0, st?.PacketsReceived ?? 0, Feed.DecodeFailures, Feed.QueueOverflows, Feed.WaitingKeyframe, st?.KeyframeRequestsSent ?? 0);
+            st?.FramesDelivered ?? 0, st?.PacketsReceived ?? 0, Feed.DecodeFailures, Feed.QueueOverflows, Feed.WaitingKeyframe, st?.KeyframeRequestsSent ?? 0, Limit);
     }
 
     /// <summary>Fresh subscription: new generation and keys, and (via the feed epoch) a new decoder. The last image

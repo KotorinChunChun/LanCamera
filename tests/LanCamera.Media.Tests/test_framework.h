@@ -1,6 +1,6 @@
 // Minimal test framework for LanCamera native tests. Copyright (c) 2026 KotorinChunChun. MIT License.
 // Usage:  LCM_TEST(name) { LCM_CHECK(cond); LCM_CHECK_HR(hr); }
-// Run:    LanCamera.Media.Tests.exe [substring-filter] [--list]
+// Run:    LanCamera.Media.Tests.exe [substring-filter] [--list] [--group 1|2|3|4]
 // Tests tagged with "[camera]" in their name need a physical camera and are skipped
 // unless --camera is passed. Tests tagged "[slow]" run only with --slow.
 #pragma once

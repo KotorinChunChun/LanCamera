@@ -80,6 +80,7 @@ public sealed class BrokerPathTests
             foreach (var node in new[] { b, c })
             {
                 node.Trust.AddOrUpdate(Peer(a));
+                node.SetReceiving(a.Identity.DeviceId, true);
                 a.Trust.AddOrUpdate(Peer(node));
             }
             foreach (var node in new[] { a, b, c })

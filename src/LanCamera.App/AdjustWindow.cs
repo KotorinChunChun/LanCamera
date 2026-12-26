@@ -2,6 +2,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
 using LanCamera.Core;
+using LanCamera.Runtime;
 using LanCamera.Runtime.Net;
 
 namespace LanCamera.App;
@@ -26,9 +27,15 @@ internal sealed class AdjustWindow : Window
     private readonly System.Windows.Threading.DispatcherTimer _follow;
     private readonly TextBlock _message;
     private bool _loading;
+    private readonly NodeHost _host;
+    private readonly WrapPanel _lenses = new() { Margin = new Thickness(0, 5, 0, 4) };
+    private readonly StackPanel _lensPart = new() { Visibility = Visibility.Collapsed };
+    private IReadOnlyList<LanCamera.Remote.RemoteLens> _shownLenses = [];
+    private string? _askedLens;
 
-    public AdjustWindow(LanCameraNode node, Switcher switcher, InputRef input, string name)
+    public AdjustWindow(NodeHost host, Switcher switcher, InputRef input, string name)
     {
+        _host = host;
         _switcher = switcher;
         _input = input;
         Title = App.Title("カメラ調整");
@@ -56,6 +63,79 @@ internal sealed class AdjustWindow : Window
         AddRow(grid, 5, "拡大", _zoom);
         AddRow(grid, 6, "左右位置", _horizontal);
         AddRow(grid, 7, "上下位置", _vertical);
+        // A phone has lenses to choose from; moving by motor is for cameras connected to a PC.
+        var physical = new StackPanel();
+        if (LanCameraNode.IsBrowser(input))
+        {
+            _lensPart.Children.Add(new TextBlock { Text = "レンズ（本番に即時反映）", Foreground = Brushes.Orange });
+            _lensPart.Children.Add(_lenses);
+            physical.Children.Add(_lensPart);
+        }
+        else
+        {
+            physical.Children.Add(new TextBlock { Text = "物理カメラ操作（本番と全配信先に即時反映）", Foreground = Brushes.Orange });
+            physical.Children.Add(MotionButtons(host.Node));
+        }
+        Content = new StackPanel
+        {
+            Margin = new Thickness(16),
+            Children =
+            {
+                new TextBlock { Text = name, FontSize = 18 },
+                new TextBlock { Text = "色調と切り出し", Foreground = (Brush)Application.Current.Resources["SubText"] },
+                grid,
+                physical,
+                _message,
+                new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Children = { reset, close } },
+            },
+        };
+        Load();
+        ShowLenses();
+        // A phone or another window may change the same camera.
+        _follow = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
+        _follow.Tick += (_, _) => { if (_switcher.LookOf(_input) != _shown) Load(); ShowLenses(); };
+        _follow.Start();
+        Closed += (_, _) => _follow.Stop();
+    }
+
+    private void ShowLenses()
+    {
+        if (!LanCameraNode.IsBrowser(_input)) return;
+        var now = _host.Remote?.LensesOf(_input.ToString());
+        var lenses = now?.Lenses ?? [];
+        _lensPart.Visibility = lenses.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
+        if (!lenses.SequenceEqual(_shownLenses))
+        {
+            _shownLenses = lenses;
+            _lenses.Children.Clear();
+            foreach (var lens in lenses)
+            {
+                var choose = new Button { Content = new TextBlock { Text = lens.Name }, Tag = lens.Id, Margin = new Thickness(0, 0, 4, 4) };
+                System.Windows.Automation.AutomationProperties.SetName(choose, lens.Name);
+                choose.Click += (_, _) =>
+                {
+                    _askedLens = lens.Id;
+                    _message.Text = _host.Remote?.ChooseLens(_input.ToString(), lens.Id) == true ? "" : "スマホと接続していません";
+                    ShowLenses();
+                };
+                _lenses.Children.Add(choose);
+            }
+        }
+        foreach (var b in _lenses.Children.OfType<Button>())
+        {
+            var on = (string)b.Tag == now?.Lens;
+            b.Background = (Brush)Application.Current.Resources[on ? "Accent" : "Panel2"];
+            System.Windows.Automation.AutomationProperties.SetItemStatus(b, on ? "使用中" : "");
+        }
+        if (_askedLens is not null && now?.LensFailed == _askedLens)
+        {
+            _askedLens = null;
+            _message.Text = "レンズを切り替えられませんでした";
+        }
+    }
+
+    private WrapPanel MotionButtons(LanCameraNode node)
+    {
         var controls = new WrapPanel { Margin = new Thickness(0, 5, 0, 4) };
         foreach (var (text, axis, step) in new[] { ("左", "pan", -1), ("右", "pan", 1), ("上", "tilt", 1), ("下", "tilt", -1), ("広角", "zoom", -1), ("望遠", "zoom", 1) })
         {
@@ -69,26 +149,7 @@ internal sealed class AdjustWindow : Window
             };
             controls.Children.Add(move);
         }
-        Content = new StackPanel
-        {
-            Margin = new Thickness(16),
-            Children =
-            {
-                new TextBlock { Text = name, FontSize = 18 },
-                new TextBlock { Text = "色調と切り出し", Foreground = (Brush)Application.Current.Resources["SubText"] },
-                grid,
-                new TextBlock { Text = "物理カメラ操作（本番と全配信先に即時反映）", Foreground = Brushes.Orange },
-                controls,
-                _message,
-                new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Children = { reset, close } },
-            },
-        };
-        Load();
-        // A phone or another window may change the same camera.
-        _follow = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
-        _follow.Tick += (_, _) => { if (_switcher.LookOf(_input) != _shown) Load(); };
-        _follow.Start();
-        Closed += (_, _) => _follow.Stop();
+        return controls;
     }
 
     private static Slider NewSlider(double min, double max) =>

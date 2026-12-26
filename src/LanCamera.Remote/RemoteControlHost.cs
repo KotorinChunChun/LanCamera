@@ -69,13 +69,18 @@ public sealed partial class RemoteControlHost : IAsyncDisposable
     public IReadOnlyList<RegisteredBrowser> Devices => _browsers.List();
 
     /// <summary>Opens a new one-time code (replaces any previous one). Show it on the PC only.</summary>
-    public PairingCode OpenPairing(TimeSpan validFor)
+    public PairingCode OpenPairing(TimeSpan validFor, bool scanOnly = false)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        var code = _pairing.Open(validFor);
+        var code = _pairing.Open(validFor, scanOnly);
         _log?.LogInformation("remote: pairing opened until {Expires:O}", code.ExpiresAt);
         return code;
     }
+
+    /// <summary>False once the code was used, ran out or was replaced.</summary>
+    public bool IsPairingOpen(PairingCode code) => _pairing.IsOpen((code ?? throw new ArgumentNullException(nameof(code))).Code);
+
+    public void ClosePairing(PairingCode code) => _pairing.Close((code ?? throw new ArgumentNullException(nameof(code))).Code);
 
     /// <summary>Revokes a browser immediately: its cookie stops working and its event streams are closed.</summary>
     public bool Revoke(string browserId)
@@ -91,10 +96,26 @@ public sealed partial class RemoteControlHost : IAsyncDisposable
     public bool SetRoles(string browserId, BrowserRoles roles)
     {
         if (string.IsNullOrEmpty(browserId) || !_browsers.SetRoles(browserId, roles)) return false;
-        if (!roles.HasFlag(BrowserRoles.Camera)) _target.ForgetBrowser(browserId);
+        if (!roles.HasFlag(BrowserRoles.Camera)) foreach (var id in _browsers.SamePerson(browserId)) _target.ForgetBrowser(id);
         _log?.LogInformation("remote: roles device={Device} roles={Roles}", Short(browserId), roles);
         OnTargetChanged(); // the page reloads its state
         return true;
+    }
+
+    /// <summary>
+    /// Connects a device of the SharePoint page. A person seen for the first time may only send a camera; the person
+    /// at this PC may also control it. Null when the list of browsers is full.
+    /// </summary>
+    public RemoteTunnel? OpenTunnel(PageVisitor visitor, Func<string, bool> connected, Action<int, byte[]> send, Action<int> closed, Action<int> ended)
+    {
+        ArgumentNullException.ThrowIfNull(visitor);
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (Url is not { } url) throw new InvalidOperationException("Not started.");
+        var label = SanitizeLabel($"{(visitor.PersonName is { Length: > 20 } n ? n[..20] : visitor.PersonName)} {visitor.DeviceName}");
+        if (_browsers.RegisterVisitor(visitor.PersonId, visitor.DeviceId, label, _options.DeviceLifetime, visitor.Own ? BrowserRoles.Both : BrowserRoles.Camera, connected) is not { } r) return null;
+        _log?.LogInformation("remote: page visitor device={Device}", Short(r.Entry.Id));
+        OnTargetChanged();
+        return new RemoteTunnel(url, CertificateFingerprint, _cookieName + "=" + r.Token, r.Entry, send, closed, ended);
     }
 
     public async Task StartAsync(CancellationToken ct = default)
@@ -267,7 +288,7 @@ public sealed partial class RemoteControlHost : IAsyncDisposable
             case "/ws/camera":
                 await CameraAsync(ctx).ConfigureAwait(false);
                 return;
-            case "/api/select" or "/api/use" or "/api/crop" or "/api/recall" or "/api/take" or "/api/cut" or "/api/logout":
+            case "/api/select" or "/api/use" or "/api/crop" or "/api/lens" or "/api/recall" or "/api/take" or "/api/cut" or "/api/qr" or "/api/layout" or "/api/move" or "/api/save" or "/api/logout":
                 if (!HttpMethods.IsPost(method)) { MethodNotAllowed(ctx, "POST"); return; }
                 await CommandAsync(ctx, path[5..]).ConfigureAwait(false);
                 return;
@@ -369,7 +390,7 @@ public sealed partial class RemoteControlHost : IAsyncDisposable
         var snap = _target.Switcher.Snapshot();
         var roles = _browsers.RolesOf(e).Roles;
         var control = roles.HasFlag(BrowserRoles.Control);
-        var inputs = control ? _target.Inputs() : [];
+        var inputs = control ? WithLenses(_target.Inputs()) : [];
         var names = inputs.ToDictionary(i => i.InputRef, i => i.Name, StringComparer.Ordinal);
         SceneDto Describe(Scene s) => new(
             s.Id,
@@ -381,9 +402,9 @@ public sealed partial class RemoteControlHost : IAsyncDisposable
             snap.StateVersion,
             Interlocked.Read(ref _listVersion),
             Describe(snap.Preview),
-            Describe(snap.Program),
+            Describe(snap.Shown),
             snap.ActiveTransition is not null,
-            snap.TransitionTarget is null ? null : Describe(snap.TransitionTarget),
+            snap.ShownTarget is null ? null : Describe(snap.ShownTarget),
             inputs,
             control ? _target.Scenes() : [],
             CsrfFor(e),
@@ -392,7 +413,12 @@ public sealed partial class RemoteControlHost : IAsyncDisposable
             control,
             control && _target.Video is not null,
             snap.Instant,
-            _target.BrowserInputRef(e.Id));
+            _target.BrowserInputRef(e.Id),
+            control ? _target.ProgramQr : null,
+            snap.AutoLayout ? Layouts.IdOf(null) : Layouts.IdOf(snap.Preview.Layout),
+            LayoutChoices,
+            control && _target.NewSceneName is not null,
+            _target.BrowserInputRef(e.Id) is { Length: > 0 } self && snap.Shown.Inputs.Any(i => i.ToString() == self));
         await WriteJsonAsync(ctx, StatusCodes.Status200OK, dto).ConfigureAwait(false);
     }
 
@@ -561,6 +587,31 @@ public sealed partial class RemoteControlHost : IAsyncDisposable
             await Reject(ctx, StatusCodes.Status400BadRequest, "Invalid", "requestId が正しくありません").ConfigureAwait(false);
             return;
         }
+        if (op == "lens")
+        {
+            var asked = AskLens(body.Input, body.Lens);
+            _log?.LogInformation("remote: {Op} device={Device} result={Result}", op, Short(e.Id), asked ? "Done" : "Invalid");
+            if (asked) await WriteJsonAsync(ctx, StatusCodes.Status200OK, new ResultDto("Done", _target.Switcher.Snapshot().StateVersion, "", [])).ConfigureAwait(false);
+            else await Reject(ctx, StatusCodes.Status400BadRequest, "Invalid", "レンズが見つかりません").ConfigureAwait(false);
+            return;
+        }
+        if (op == "qr")
+        {
+            var done = body.Show is not null && _target.ProgramQr is not null;
+            if (done) _target.ShowProgramQr(body.Show!.Value);
+            _log?.LogInformation("remote: {Op} device={Device} result={Result}", op, Short(e.Id), done ? "Done" : "Invalid");
+            if (done) await WriteJsonAsync(ctx, StatusCodes.Status200OK, new ResultDto("Done", _target.Switcher.Snapshot().StateVersion, "", [])).ConfigureAwait(false);
+            else await Reject(ctx, StatusCodes.Status400BadRequest, "Invalid", "QRコードを表示できません").ConfigureAwait(false);
+            return;
+        }
+        if (op == "move")
+        {
+            var moved = body.Input is not null && _target.MoveInput(body.Input, body.Before);
+            _log?.LogInformation("remote: {Op} device={Device} result={Result}", op, Short(e.Id), moved ? "Done" : "Invalid");
+            if (moved) await WriteJsonAsync(ctx, StatusCodes.Status200OK, new ResultDto("Done", _target.Switcher.Snapshot().StateVersion, "", [])).ConfigureAwait(false);
+            else await Reject(ctx, StatusCodes.Status400BadRequest, "Invalid", "入力が見つかりません").ConfigureAwait(false);
+            return;
+        }
         // Namespaced per browser so another browser cannot replay or shadow this one's request ids.
         var requestId = "remote:" + e.Id + ":" + requestGuid.ToString("N");
         SwitcherCommand? command;
@@ -579,6 +630,12 @@ public sealed partial class RemoteControlHost : IAsyncDisposable
                     : null;
                 invalid = "入力が見つかりません";
                 break;
+            case "layout":
+                command = LayoutChoices.Any(c => c.Id == body.Layout)
+                    ? new SetLayoutCommand(requestId, CommandSource.Remote, Layouts.Choices.First(c => Layouts.IdOf(c.Kind) == body.Layout).Kind)
+                    : null;
+                invalid = "不明な並びです";
+                break;
             case "crop":
                 command = InputRef.TryParse(body.Input, out var cropped) && ValidCrop(body.Crop) && _target.Inputs().Any(i => i.InputRef == body.Input)
                     ? new AdjustInputCommand(requestId, CommandSource.Remote, cropped, body.Crop, null)
@@ -590,6 +647,10 @@ public sealed partial class RemoteControlHost : IAsyncDisposable
                     ? new RecallSceneCommand(requestId, CommandSource.Remote, sid)
                     : null;
                 invalid = "シーンが見つかりません";
+                break;
+            case "save":
+                command = _target.NewSceneName is { } sceneName ? new SavePreviewCommand(requestId, CommandSource.Remote, null, sceneName) : null;
+                invalid = "保存する配置がありません";
                 break;
             case "take" or "cut":
                 command = body.ExpectedStateVersion is { } v
@@ -610,7 +671,7 @@ public sealed partial class RemoteControlHost : IAsyncDisposable
 
         // Absolute operations need no version: a crop names its input, and in instant mode there is no preview that
         // could differ from what the page showed. With 本番前に確認する the page must have seen the current preview.
-        var versionFree = op == "crop" || (op is "select" or "use" or "recall" && _target.Switcher.Instant);
+        var versionFree = op == "crop" || (op is "select" or "use" or "recall" or "layout" or "save" && _target.Switcher.Instant);
         if (body.ExpectedStateVersion is null && !versionFree)
         {
             await Reject(ctx, StatusCodes.Status400BadRequest, "Invalid", "画面の版が必要です").ConfigureAwait(false);
@@ -675,7 +736,11 @@ public sealed partial class RemoteControlHost : IAsyncDisposable
 
     // ---- DTOs ----
 
-    internal sealed record RequestDto(string? RequestId, string? DeviceId, string? Input, string? SceneId, long? ExpectedStateVersion, string? Code, string? Label, bool? Use = null, RectF? Crop = null);
+    internal sealed record RequestDto(string? RequestId, string? DeviceId, string? Input, string? SceneId, long? ExpectedStateVersion, string? Code, string? Label, bool? Use = null, RectF? Crop = null, string? Lens = null, bool? Show = null, string? Layout = null, string? Before = null);
+
+    internal sealed record LayoutDto(string Id, string Name);
+
+    private static readonly IReadOnlyList<LayoutDto> LayoutChoices = [.. Layouts.Choices.Select(c => new LayoutDto(Layouts.IdOf(c.Kind), c.Label))];
 
     internal sealed record InputNameDto(string InputRef, string Name);
 
@@ -700,5 +765,10 @@ public sealed partial class RemoteControlHost : IAsyncDisposable
         bool CanControl,
         bool HasVideo,
         bool Instant,
-        string SelfInput);
+        string SelfInput,
+        bool? ProgramQr,
+        string Layout,
+        IReadOnlyList<LayoutDto> Layouts,
+        bool CanSaveScene,
+        bool SelfOnAir);
 }

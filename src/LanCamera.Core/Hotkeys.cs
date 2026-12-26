@@ -47,6 +47,17 @@ public sealed record HotkeyAction(HotkeyActionKind Kind, string? SceneId = null)
 
 public sealed record HotkeyBinding(KeyGesture Gesture, HotkeyAction Action);
 
+/// <summary>1 to 9, on either part of the keyboard: the camera at that place of the list.</summary>
+public static class NumberKeys
+{
+    public static int? Place(int virtualKey) => virtualKey switch
+    {
+        >= 0x31 and <= 0x39 => virtualKey - 0x30,
+        >= 0x61 and <= 0x69 => virtualKey - 0x60,
+        _ => null,
+    };
+}
+
 /// <summary>
 /// Hotkey table. Recall and Take are independent bindings (design 2: 提案5). A gesture maps to at most one
 /// action; conflicts are reported instead of silently overwritten. Repeats while a key is held, and

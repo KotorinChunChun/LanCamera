@@ -100,6 +100,13 @@ public sealed class MediaSocket : IDisposable
 
     public IPEndPoint LocalEndPoint { get; }
 
+    internal delegate bool ForeignHandler(ReadOnlySpan<byte> datagram, SocketAddress from);
+
+    /// <summary>Datagrams that are not of this protocol are shown to it first (<see cref="IceRelay"/>); the first byte tells them apart.</summary>
+    internal volatile ForeignHandler? Foreign;
+
+    internal void SendForeign(byte[] datagram, SocketAddress remote) => SendNow(datagram, remote);
+
     /// <summary>Test-only impairment of everything sent from this socket. Null = none.</summary>
     public ImpairmentOptions? SendImpairment
     {
@@ -271,6 +278,12 @@ public sealed class MediaSocket : IDisposable
             catch (ObjectDisposedException)
             {
                 return;
+            }
+            // STUN (0, 1) and DTLS (20 to 63) of the connections that are passed on. Own datagrams begin with 0x11 to 0x13.
+            if (length > 0 && buffer[0] is <= 1 or >= 20 and <= 63 && Foreign is { } foreign && (!_loopbackOnly || IsLoopback(from)))
+            {
+                try { if (foreign(buffer.AsSpan(0, length), from)) continue; }
+                catch (Exception ex) { _logger.LogError(ex, "Foreign datagram handler failed"); }
             }
             if (length > MediaWire.MaxDatagram)
             {

@@ -169,3 +169,12 @@ LCM_API lcm_result LCM_CALL lcm_frame_to_bgra(const lcm_frame* frame, uint8_t* d
     Nv12ToBgraScaled(AsFrame(frame), dst, dst_stride, dst_width, dst_height);
     return S_OK;
 }
+
+LCM_API lcm_result LCM_CALL lcm_frame_region_to_bgra(const lcm_frame* frame, const lcm_rect_f* region, uint8_t* dst, int32_t dst_stride, int32_t dst_width, int32_t dst_height) {
+    if (!frame || !region || !dst) return E_POINTER;
+    if (dst_width <= 0 || dst_height <= 0 || dst_width > 8192 || dst_height > 8192 || dst_stride < dst_width * 4) return E_INVALIDARG;
+    // Written so that NaN fails too.
+    if (!(region->x >= 0 && region->y >= 0 && region->w > 0 && region->h > 0 && region->x + region->w <= 1.001f && region->y + region->h <= 1.001f)) return E_INVALIDARG;
+    Nv12ToBgraScaled(AsFrame(frame), dst, dst_stride, dst_width, dst_height, region);
+    return S_OK;
+}

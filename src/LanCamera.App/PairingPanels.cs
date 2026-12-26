@@ -6,8 +6,6 @@ using System.Windows.Media.Imaging;
 using LanCamera.Core;
 using LanCamera.Remote;
 using LanCamera.Runtime;
-using LanCamera.Runtime.Net;
-using LanCamera.Transport;
 
 namespace LanCamera.App;
 
@@ -15,6 +13,7 @@ internal static class Ui
 {
     public static Brush Res(string key) => (Brush)Application.Current.Resources[key];
     public static TextBlock Line(string text, bool sub = false) => new() { Text = text, TextWrapping = TextWrapping.Wrap, Foreground = Res(sub ? "SubText" : "Text"), Margin = new Thickness(0, 2, 0, 2) };
+    public static TextBlock Heading(string text) => new() { Text = text, FontSize = 18, Margin = new Thickness(0, 14, 0, 4), Foreground = Res("Accent") };
     public static TextBlock Label(string text) => new() { Text = text, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 2, 0), Foreground = Res("SubText") };
     public static T Named<T>(this T element, string name) where T : DependencyObject
     {
@@ -29,82 +28,67 @@ internal static class Ui
         return box;
     }
     public static int SecondsLeft(DateTimeOffset end) => Math.Max(0, (int)Math.Ceiling((end - DateTimeOffset.UtcNow).TotalSeconds));
+
+    /// <summary>Black on white with the four-module margin that readers need, whatever the theme.</summary>
+    public static BitmapSource Draw(QrCode qr)
+    {
+        const int quiet = 4;
+        var size = qr.Size + quiet * 2;
+        var pixels = new byte[size * size];
+        Array.Fill(pixels, (byte)255);
+        for (var y = 0; y < qr.Size; y++)
+            for (var x = 0; x < qr.Size; x++)
+                if (qr[x, y]) pixels[(y + quiet) * size + x + quiet] = 0;
+        var bmp = BitmapSource.Create(size, size, 96, 96, PixelFormats.Gray8, null, pixels, size);
+        bmp.Freeze();
+        return bmp;
+    }
 }
 
-/// <summary>Registers another PC with the app: shows a PIN here, or enters the PIN shown there. Used by 「＋」 and the settings.</summary>
-internal sealed class PcPairingPanel : StackPanel
+/// <summary>
+/// 「解除」 and the like: the first press asks 「もう一度押すと解除」 on the button itself, the second one within four
+/// seconds does it. A double click is one press.
+/// </summary>
+internal static class TwoStep
 {
-    private readonly LanCameraNode _node;
-    private readonly TextBlock _pin = new() { FontSize = 28, Margin = new Thickness(8, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
-    private readonly TextBlock _result = new() { Margin = new Thickness(8, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
-    private readonly TextBlock _address;
-    private PairingWindow? _window;
+    private static Action? _disarm;
 
-    public PcPairingPanel(LanCameraNode node)
+    /// <summary>Lists are not rebuilt while a button waits for its second press.</summary>
+    public static bool Armed => _disarm is not null;
+
+    public static Button Create(string text, string target, Action act)
     {
-        _node = node;
-        HostBox = new TextBox { Width = 200, Text = node.Profile.TestProfile ? "127.0.0.1" : "" }.Named("相手のアドレス");
-        var open = new Button { Content = "この PC の PIN を表示（2分）", HorizontalAlignment = HorizontalAlignment.Left };
-        open.Click += (_, _) => { _window = _node.OpenPairing(TimeSpan.FromMinutes(2)); Refresh(); };
-        _address = Ui.Line("", sub: true);
-        Children.Add(new WrapPanel { Children = { open, _pin } });
-        Children.Add(_address);
-
-        var port = new TextBox { Width = 90, Text = "47600" }.Named("ポート");
-        var pin = new TextBox { Width = 120, MaxLength = 12 }.Named("PIN");
-        var pair = new Button { Content = "登録する" };
-        pair.Click += async (_, _) =>
+        var button = new Button { Content = text }.Named($"{text} {target}");
+        var armedAt = 0L;
+        button.Click += (_, _) =>
         {
-            if (!int.TryParse(port.Text, out var number) || number is < 1 or > 65535) { Show("ポート番号を確認してください", false); return; }
-            if (HostBox.Text.Trim().Length == 0) { Show("相手のアドレスを入力してください", false); return; }
-            pair.IsEnabled = false;
-            Show("接続中…", true);
-            try
+            if (armedAt != 0)
             {
-                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
-                var p = await _node.PairWithAsync(HostBox.Text.Trim(), number, pin.Text.Trim(), cts.Token);
-                Show($"{p.DisplayName} を登録しました", true);
-                pin.Text = "";
+                if (Environment.TickCount64 - armedAt < System.Windows.Forms.SystemInformation.DoubleClickTime) return;
+                _disarm?.Invoke();
+                act();
+                return;
             }
-            catch (PairingFailedException ex)
+            _disarm?.Invoke(); // another one was waiting
+            armedAt = Environment.TickCount64;
+            button.Content = $"もう一度押すと{text}";
+            button.BorderBrush = Ui.Res("Warn");
+            button.Named($"もう一度押すと{text} {target}");
+            var timer = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(4) };
+            void Disarm()
             {
-                Show(ex.Reason switch { "wrong-pin" => $"PIN が違います（残り {ex.RemainingAttempts} 回）", "channel-binding" => "通信が中継されている可能性があるため中止しました", _ => "相手側で受付が終了しています" }, false);
+                timer.Stop();
+                armedAt = 0;
+                button.Content = text;
+                button.BorderBrush = Ui.Res("Line");
+                button.Named($"{text} {target}");
+                _disarm = null;
             }
-            catch (Exception ex) when (ex is TransportAuthenticationException or TransportProtocolException or System.Net.Sockets.SocketException or System.IO.IOException or OperationCanceledException or TimeoutException)
-            {
-                Show("接続できませんでした: " + ex.Message, false);
-            }
-            finally
-            {
-                pair.IsEnabled = true;
-            }
+            _disarm = Disarm;
+            timer.Tick += (_, _) => Disarm();
+            timer.Start();
         };
-        Children.Add(new WrapPanel { Children = { Ui.Label("相手のアドレス"), HostBox, Ui.Label("ポート"), port, Ui.Label("PIN"), pin, pair, _result } });
-        Refresh();
-    }
-
-    public TextBox HostBox { get; }
-
-    private void Show(string text, bool ok)
-    {
-        _result.Text = text;
-        _result.Foreground = Ui.Res(ok ? "Preview" : "Warn");
-    }
-
-    public void Refresh()
-    {
-        if (_window is { IsOpen: true } w)
-        {
-            _pin.Text = $"PIN {w.Pin}　残り {Ui.SecondsLeft(w.ExpiresAt)} 秒";
-            var port = _node.ControlEndPoint?.Port;
-            _address.Text = "この PC のアドレス: " + string.Join("　", NodeHost.LanAddresses(_node.Profile).Select(a => a.ToString()).DefaultIfEmpty("なし")) + (port is null or 47600 ? "" : $"　ポート {port}");
-        }
-        else
-        {
-            _pin.Text = _window is null ? "" : _window.ClosedReason == "paired" ? "登録されました" : "受付を終了しました";
-            _address.Text = "";
-        }
-        _address.Visibility = _address.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+        return button;
     }
 }
 
@@ -190,22 +174,7 @@ internal sealed class BrowserPairingPanel : StackPanel
         _selected = address;
         _address.Text = address.ToString();
         foreach (Button b in _addresses.Children) b.BorderBrush = Ui.Res((string)b.Content == address.Host ? "Accent" : "Line");
-        if (_pairing is { } p) _qr.Source = Draw(QrCode.Encode(NodeHost.RegistrationLink(address, p.Code)));
-    }
-
-    /// <summary>Black on white with the four-module margin that readers need, whatever the theme.</summary>
-    private static BitmapSource Draw(QrCode qr)
-    {
-        const int quiet = 4;
-        var size = qr.Size + quiet * 2;
-        var pixels = new byte[size * size];
-        Array.Fill(pixels, (byte)255);
-        for (var y = 0; y < qr.Size; y++)
-            for (var x = 0; x < qr.Size; x++)
-                if (qr[x, y]) pixels[(y + quiet) * size + x + quiet] = 0;
-        var bmp = BitmapSource.Create(size, size, 96, 96, PixelFormats.Gray8, null, pixels, size);
-        bmp.Freeze();
-        return bmp;
+        if (_pairing is { } p) _qr.Source = Ui.Draw(QrCode.Encode(NodeHost.RegistrationLink(address, p.Code)));
     }
 
     public void Refresh()

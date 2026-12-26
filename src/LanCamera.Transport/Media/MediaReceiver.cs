@@ -37,7 +37,11 @@ public sealed class MediaReceiverOptions
 }
 
 /// <summary>A reassembled access unit. <see cref="ArrivalTicks"/> is the <see cref="Stopwatch"/> timestamp of completion.</summary>
-public sealed record ReceivedFrame(byte[] Data, long Capture100ns, long Sequence, bool Keyframe, long ArrivalTicks);
+public sealed record ReceivedFrame(byte[] Data, long Capture100ns, long Sequence, bool Keyframe, long ArrivalTicks)
+{
+    /// <summary>When the other side handed the frame to the network, on its clock; the capture time when it does not say.</summary>
+    public long Sent100ns { get; init; } = Capture100ns;
+}
 
 public readonly record struct MediaReceiverStats(
     long PacketsReceived,
@@ -387,7 +391,8 @@ public sealed class MediaReceiver : IDisposable, IMediaEndpoint
                 _nextFrame = frameId;
             }
             frame = new FrameAssembly(frameId, fragCount, (int)frameLength, keyframe,
-                BinaryPrimitives.ReadInt64BigEndian(header[32..]), BinaryPrimitives.ReadInt64BigEndian(header[40..]), index - fragIndex, now);
+                BinaryPrimitives.ReadInt64BigEndian(header[32..]), BinaryPrimitives.ReadInt64BigEndian(header[40..]), index - fragIndex, now)
+                { SentAge = BinaryPrimitives.ReadUInt16BigEndian(header[2..]) };
             _frames.Add(frameId, frame);
             _bufferedBytes += frameLength;
             if (_waitingForKeyframe && !keyframe && _options.AutoKeyframeRequest && !HasPendingKeyframeLocked(now))
@@ -521,7 +526,8 @@ public sealed class MediaReceiver : IDisposable, IMediaEndpoint
         _bufferedBytes -= frame.Data.Length;
         _nextFrame = frame.Id + 1;
         _delivered++;
-        _deliveries.Enqueue(new ReceivedFrame(frame.Data, frame.Capture100ns, frame.Sequence, frame.Keyframe, frame.CompletedAt != 0 ? frame.CompletedAt : now));
+        _deliveries.Enqueue(new ReceivedFrame(frame.Data, frame.Capture100ns, frame.Sequence, frame.Keyframe, frame.CompletedAt != 0 ? frame.CompletedAt : now)
+            { Sent100ns = frame.Capture100ns + Math.Max(0, frame.SentAge - 1) * 10_000L });
         ForgetMissingBeforeLocked(frame.FirstIndex + frame.FragmentCount);
     }
 
@@ -933,6 +939,8 @@ public sealed class MediaReceiver : IDisposable, IMediaEndpoint
         public long FirstIndex { get; } = firstIndex;
 
         public long FirstArrival { get; } = firstArrival;
+
+        public int SentAge { get; init; }
 
         public long LastArrival { get; set; } = firstArrival;
         public long MaxGap;

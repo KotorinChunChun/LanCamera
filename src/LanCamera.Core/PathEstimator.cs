@@ -108,7 +108,8 @@ public sealed class CaptureClock
     }
 }
 
-/// <summary>Excess transit time relative to this stream's best observation. Clocks need no common epoch.</summary>
+/// <summary>Excess transit time relative to this stream's best observation. Clocks need no common epoch. Counted from the
+/// moment of sending: work before that (a new encoder starting, an old picture in a mix) is no queue on the path.</summary>
 public sealed class TransitTrend
 {
     private readonly object _gate = new();
@@ -116,11 +117,11 @@ public sealed class TransitTrend
     private double _lastArrival;
     private int _slow, _seen;
 
-    public void Record(long capture100ns, long arrival100ns)
+    public void Record(long sent100ns, long arrival100ns)
     {
-        if (capture100ns <= 0) return;
+        if (sent100ns <= 0) return;
         var arrival = arrival100ns / 10000d;
-        var transit = arrival - capture100ns / 10000d;
+        var transit = arrival - sent100ns / 10000d;
         lock (_gate)
         {
             // Forget a stale clock offset after suspension and allow slow clock drift.

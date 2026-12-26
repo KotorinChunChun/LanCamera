@@ -1,4 +1,4 @@
-﻿#requires -Version 7
+#requires -Version 7
 <#
 .SYNOPSIS
   LanCamera の MSI をインストールせずに検査する (Windows Installer の DB を読み取り専用で開く)。
@@ -11,8 +11,8 @@
   1 件でも NG なら終了コード 1。
   -Stage を省略すると MSI と同じフォルダーの stage を使う。
 .EXAMPLE
-  pwsh tools/Test-Installer.ps1 .artifacts/v0.1.1/release/LanCamera-0.1.1-x64.msi
-  pwsh tools/Test-Installer.ps1 .artifacts/installer-test/out/LanCamera-0.1.1-x64.msi -Stage .artifacts/stage
+  pwsh tools/Test-Installer.ps1 .artifacts/v0.1.13/release/LanCamera-0.1.13-x64.msi
+  pwsh tools/Test-Installer.ps1 .artifacts/installer-test/out/LanCamera-0.1.13-x64.msi -Stage .artifacts/stage
   pwsh tools/Test-Installer.ps1 <msi> -Thumbprint 0123...   # 署名者の拇印も確認
 #>
 [CmdletBinding()]
@@ -25,7 +25,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 $expectedUpgradeCode = '{5FBF8417-51A0-4CC8-A4DF-1A58C86A1D6F}'
-$expectedVersion = '0.1.1'
+$expectedVersion = '0.1.13'
 $clsid = '{24B627AD-423E-4969-9527-7B82393C219F}' # LCM_VCAM_SOURCE_CLSID_STRING
 $NET_FW_PROFILE2_PRIVATE = 2
 $NET_FW_IP_PROTOCOL_TCP = 6
@@ -117,6 +117,12 @@ try {
     if ($fileMap.ContainsKey('bouncycastle.cryptography.dll')) {
         Check 'BouncyCastle のライセンスを同梱' ($fileMap.ContainsKey('bouncycastle-license.md'))
     }
+    if ($fileMap.ContainsKey('zxing.dll')) {
+        Check 'ZXing.Net のライセンスを同梱' ($fileMap.ContainsKey('zxing.net-license.txt'))
+    }
+    if ($fileMap.ContainsKey('microsoft.web.webview2.core.dll')) {
+        Check 'WebView2 のライセンスを同梱' ($fileMap.ContainsKey('webview2-license.txt'))
+    }
     Check '*.pdb を含まない' (-not ($files | Where-Object { (Get-LongName $_.FileName) -like '*.pdb' }))
     Write-Host ("     ファイル数 {0}" -f $files.Count)
 
@@ -136,9 +142,14 @@ try {
     Check 'SelfReg (DllRegisterServer) を使わない' ($selfReg.Count -eq 0)
 
     # --- Shortcut -------------------------------------------------------------------------
-    $sc = Get-Rows 'SELECT `Shortcut`,`Directory_`,`Name`,`Target` FROM `Shortcut`' @('Shortcut', 'Directory', 'Name', 'Target')
+    $sc = Get-Rows 'SELECT `Shortcut`,`Directory_`,`Name`,`Target`,`Icon_`,`IconIndex` FROM `Shortcut`' @('Shortcut', 'Directory', 'Name', 'Target', 'Icon', 'IconIndex')
     $menu = @($sc | Where-Object { $_.Directory -eq 'ProgramMenuFolder' -and (Get-LongName $_.Name) -eq 'LanCamera' })
     Check 'スタート メニューのショートカット LanCamera → LanCamera.exe' ($menu.Count -eq 1 -and $exe -and $menu[0].Target -eq "[#$($exe.File)]") ($menu | ForEach-Object Target)
+
+    $icons = (Get-Rows 'SELECT `Name` FROM `Icon`' @('Name'))
+    Check '共通アイコンをMSIに格納' ([bool]($icons | Where-Object Name -eq 'LanCamera.ico'))
+    Check 'スタートのアイコン' ($menu.Count -eq 1 -and $menu[0].Icon -eq 'LanCamera.ico' -and $menu[0].IconIndex -eq '0')
+    Check 'インストール済みアプリのアイコン' ($props['ARPPRODUCTICON'] -eq 'LanCamera.ico')
 
     # --- Upgrade --------------------------------------------------------------------------
     $up = Get-Rows 'SELECT `UpgradeCode`,`VersionMin`,`VersionMax`,`Attributes`,`ActionProperty` FROM `Upgrade`' @('UpgradeCode', 'Min', 'Max', 'Attributes', 'ActionProperty')
@@ -146,7 +157,14 @@ try {
     Check 'Upgrade: 同じ版の修正ビルドも更新できる' ([bool]($up | Where-Object { $_.UpgradeCode -eq $expectedUpgradeCode -and $_.ActionProperty -eq 'WIX_UPGRADE_DETECTED' -and $_.Max -eq $expectedVersion -and (([int]$_.Attributes) -band 512) }))
     Check 'Upgrade: 新版の検出のみ (WIX_DOWNGRADE_DETECTED, OnlyDetect)' ([bool]($up | Where-Object { $_.UpgradeCode -eq $expectedUpgradeCode -and $_.ActionProperty -eq 'WIX_DOWNGRADE_DETECTED' -and (([int]$_.Attributes) -band 2) }))
     $seq = Get-Rows 'SELECT `Action`,`Condition`,`Sequence` FROM `InstallExecuteSequence`' @('Action', 'Condition', 'Sequence')
-    Check 'RemoveExistingProducts が順序付けされている' ([bool]($seq | Where-Object Action -eq 'RemoveExistingProducts'))
+    $steps = @{}
+    foreach ($step in $seq) { $steps[$step.Action] = [int]$step.Sequence }
+    Check '旧版の削除は更新処理の開始後、新ファイルの配置前' ($steps.InstallInitialize -gt 0 -and $steps.InstallInitialize -lt $steps.RemoveExistingProducts -and $steps.RemoveExistingProducts -lt $steps.InstallFiles)
+    Check '削除時にスタート・登録・ファイルを処理' ($steps.RemoveShortcuts -gt 0 -and $steps.RemoveRegistryValues -gt 0 -and $steps.RemoveFiles -gt 0)
+    Check 'ユーザーの設定と秘密情報を同梱しない' (-not ($fileMap.Keys | Where-Object { $_ -match '(^|\\)(profile\.json|output\.json|trust\.dat|remote-browsers\.bin|identity|logs)(\\|$)|\.(log|pfx|key|pem)$' }))
+    Check '全ファイルが製品フォルダー配下' ($files.Count -eq $fileMap.Count)
+    Check '永続化するインストール部品なし' (-not ($components.Values | Where-Object { [int]$_.Attributes -band 16 }))
+    Check '操作マニュアル同梱' ($fileMap.ContainsKey('guide.html'))
 
     $lc = Get-Rows 'SELECT `Condition`,`Description` FROM `LaunchCondition`' @('Condition', 'Description')
     $down = @($lc | Where-Object Condition -eq 'NOT WIX_DOWNGRADE_DETECTED')
@@ -163,6 +181,32 @@ try {
     }
     $required = [ordered]@{}   # framework name -> list of "file(version)"
     if (Test-Path -LiteralPath $Stage -PathType Container) {
+        foreach ($exeName in 'LanCamera.exe','lancam.exe','broker/LanCamera.Broker.exe') {
+            $version = (Get-Item -LiteralPath (Join-Path $Stage $exeName)).VersionInfo.FileVersion
+            Check "$exeName の版とMSIの一致" ($version -eq "$expectedVersion.0") $version
+        }
+        # Compare rendered icons, including the small size used by the taskbar.
+        function Get-IconPixels([string]$path, [int]$size) {
+            $icon = [Drawing.Icon]::ExtractIcon($path, 0, $size)
+            if (!$icon) { throw "アイコンなし $path" }
+            $image = $icon.ToBitmap()
+            $stream = [IO.MemoryStream]::new()
+            try {
+                $image.Save($stream, [Drawing.Imaging.ImageFormat]::Png)
+                return [Convert]::ToBase64String($stream.ToArray())
+            } finally {
+                $stream.Dispose()
+                $image.Dispose()
+                $icon.Dispose()
+            }
+        }
+        foreach ($size in 16,32,48,256) {
+            $expected = Get-IconPixels (Join-Path $PSScriptRoot '../src/Icons/LanCamera.ico') $size
+            foreach ($binary in 'LanCamera.exe','lancam.exe','broker/LanCamera.Broker.exe') {
+                $actual = Get-IconPixels (Join-Path $Stage $binary) $size
+                Check "$binary 共通アイコン ${size}px" ($actual -ceq $expected)
+            }
+        }
         $rcFiles = @(Get-ChildItem -LiteralPath $Stage -Recurse -File -Filter '*.runtimeconfig.json')
         Check "ステージの runtimeconfig.json あり" ($rcFiles.Count -gt 0) "$($rcFiles.Count) 件: $Stage"
         foreach ($rc in $rcFiles) {
@@ -233,6 +277,7 @@ try {
 $sig = Get-AuthenticodeSignature -LiteralPath $MsiPath
 if ($Thumbprint) {
     $t = ($Thumbprint -replace '\s', '').ToUpperInvariant()
+    Check 'MSI の署名がこのPCで有効' ($sig.Status -eq 'Valid') "Status=$($sig.Status)"
     Check 'MSI の署名者拇印が一致' ($sig.SignerCertificate -and $sig.SignerCertificate.Thumbprint -eq $t) "Status=$($sig.Status)"
 } else {
     Write-Host ("[--] 署名: {0} {1}" -f $sig.Status, ($sig.SignerCertificate ? $sig.SignerCertificate.Subject : '(未署名)'))

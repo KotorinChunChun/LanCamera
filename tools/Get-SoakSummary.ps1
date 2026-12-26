@@ -5,7 +5,6 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $log = Join-Path $Directory 'soak.jsonl'
 $report = Join-Path $Directory 'soak-report.json'
-$checkpoint = Join-Path $Directory 'soak-2h.json'
 $final = if (Test-Path -LiteralPath $report) { Get-Content -LiteralPath $report -Raw | ConvertFrom-Json }
 $rows = @(Get-Content -LiteralPath $log | ConvertFrom-Json)
 if (!$rows.Count) { throw '完了した測定区間がありません' }
@@ -56,7 +55,6 @@ foreach ($node in 'A','B','C') {
     lastWindowStart = $rows[-1].t
     finalReport = [bool]$final
     durationReached = [bool]($final -and $final.durationReached)
-    checkpoint2h = Test-Path -LiteralPath $checkpoint
     unexpectedSourceWindows = @($rows | Where-Object { !$_.expectedSources }).Count
     cpuTotalMeanPercent = if ($cpu.Count) { [math]::Round(($cpu | Measure-Object cpuTotalPercent -Average).Average, 2) } else { $null }
     B = Get-OutputMeasurement 'B'

@@ -10,7 +10,7 @@ namespace LanCamera.App;
 [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1001", Justification = "WPF Application lifetime; disposed in Quit().")]
 public partial class App : Application
 {
-    public const string Version = "v0.1.1";
+    public const string Version = "v0.1.13";
     private Mutex? _single;
     private EventWaitHandle? _showRequest;
     private RegisteredWaitHandle? _showWait;
@@ -18,10 +18,12 @@ public partial class App : Application
     private NodeHost? _host;
     private TrayIcon? _tray;
     private MainWindow? _main;
+    private SharePointPage? _page;
     private System.Windows.Forms.Control? _dispatcher;
     private ManagementEndpoint? _management;
     private StartupErrorWindow? _error;
     private bool _starting;
+    private bool _showAfterStart;
     private bool _quitting;
 
     public static string Title(string window) => $"{window} - LanCamera - {Version}";
@@ -46,7 +48,7 @@ public partial class App : Application
         {
             // Already running, maybe hidden in the tray: ask that instance to show its window. This process was
             // started by the user, so it may pass on the right to take the foreground.
-            if (!silent)
+            if (!silent && !args.Contains(Autostart.BackgroundArgument))
             {
                 _ = AllowSetForegroundWindow(AnyProcess);
                 _showRequest.Set();
@@ -54,13 +56,16 @@ public partial class App : Application
             Shutdown(0);
             return;
         }
+        var background = !silent && args.Contains(Autostart.BackgroundArgument);
         void Open()
         {
-            if (_starting || _quitting) return;
+            if (_quitting) return;
+            if (_starting) { _showAfterStart = true; return; }
             if (_error is not null) { _error.Activate(); return; }
             if (_main is not null) { ShowMain(); return; }
             _starting = true;
-            _ = StartCameraAsync(data, test, Opt("--ui-snapshot"));
+            _ = StartCameraAsync(data, test, Opt("--ui-snapshot"), background);
+            background = false;
         }
 
         _showWait = ThreadPool.RegisterWaitForSingleObject(_showRequest, (_, _) => Dispatcher.BeginInvoke(Open), null, Timeout.Infinite, executeOnlyOnce: false);
@@ -78,11 +83,11 @@ public partial class App : Application
     {
         if (_starting || _quitting) return "起動または終了の処理中です。";
         if (_main?.OwnedWindows.OfType<AdjustWindow>().Any() == true) return "調整画面を閉じてください。";
-        if (_node?.Subscriptions.Snapshot().Any() == true) return "配信を停止してから終了してください。";
+        if (_node?.Subscriptions.Snapshot().Any() == true || _node?.SendingBrowserVideo == true || _node?.Composition?.Stats().ConsumerActive == true) return "配信と会議アプリでの使用を止めてから終了してください。";
         return null;
     }
 
-    private async Task StartCameraAsync(string data, bool test, string? snapshot)
+    private async Task StartCameraAsync(string data, bool test, string? snapshot, bool background)
     {
         // 無表示の管理起動ではここに入らず、撮影・通信・設定の復元は表示要求まで待つ。
         await System.Windows.Threading.Dispatcher.Yield();
@@ -106,10 +111,11 @@ public partial class App : Application
             await _node.StartAsync();
             _host = new NodeHost(_node);
             await _host.StartAsync();
-            _main = new MainWindow(_host, data);
+            if (_host.SharePoint is { } link) _page = new SharePointPage(_host, link, data);
+            _main = new MainWindow(_host, data, _page);
             _tray = new TrayIcon(_node, ShowMain, StopSending, Quit);
             Microsoft.Win32.SystemEvents.PowerModeChanged += PowerChanged;
-            _main.Show();
+            if (!background || _showAfterStart || _node.IsDisplay) _main.Show();
         }
         catch (Exception ex)
         {
@@ -120,6 +126,8 @@ public partial class App : Application
             _main?.AllowClose();
             _main?.Close();
             _main = null;
+            _page?.Dispose();
+            _page = null;
             // Release whatever StartAsync opened (cameras, encoders, sockets) before showing the error.
             try
             {
@@ -138,7 +146,11 @@ public partial class App : Application
             return;
         }
         finally { _starting = false; }
-        if (snapshot is not null) _ = _main.SnapshotAsync(Path.GetFullPath(snapshot));
+        if (snapshot is not null)
+        {
+            await _main.SnapshotAsync(Path.GetFullPath(snapshot));
+            Quit();
+        }
     }
 
     private void ShowMain()
@@ -172,7 +184,12 @@ public partial class App : Application
         if (e.Mode == Microsoft.Win32.PowerModes.Resume) _node?.NotifyResume();
     }
 
-    public async void Quit()
+    public void Quit() => End(restart: false);
+
+    /// <summary>Ends completely, then starts again with the same profile. The window is shown: somebody asked for it.</summary>
+    public void Restart() => End(restart: true);
+
+    private async void End(bool restart)
     {
         if (_quitting || _starting) return;
         _quitting = true;
@@ -182,18 +199,36 @@ public partial class App : Application
         _main?.SavePlacement();
         _main?.AllowClose();
         _main?.Close();
+        _page?.Dispose();
         if (_host is not null) await _host.DisposeAsync();
         if (_node is not null) await _node.DisposeAsync();
+        _single?.ReleaseMutex();
+        ReleaseInstance();
+        // Both names must be gone, or the new one takes this one for a running app.
+        if (restart && Environment.ProcessPath is { } exe)
+        {
+            var next = new System.Diagnostics.ProcessStartInfo(exe);
+            foreach (var a in Environment.GetCommandLineArgs().Skip(1).Where(a => a != Autostart.BackgroundArgument && a != "--startup")) next.ArgumentList.Add(a);
+            try { System.Diagnostics.Process.Start(next)?.Dispose(); }
+            catch (System.ComponentModel.Win32Exception ex) { RuntimeLog.Error("restart", ex); }
+        }
         Shutdown(0);
     }
 
-    protected override void OnExit(ExitEventArgs e)
+    private void ReleaseInstance()
     {
+        if (_single is null) return;
         _management?.Dispose();
         _dispatcher?.Dispose();
         _showWait?.Unregister(null);
         _showRequest?.Dispose();
         _single?.Dispose();
+        _single = null;
+    }
+
+    protected override void OnExit(ExitEventArgs e)
+    {
+        ReleaseInstance();
         base.OnExit(e);
     }
 }

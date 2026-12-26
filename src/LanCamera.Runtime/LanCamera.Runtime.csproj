@@ -5,6 +5,7 @@
   </PropertyGroup>
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
+    <PackageReference Include="ZXing.Net" />
     <ProjectReference Include="..\LanCamera.Core\LanCamera.Core.csproj" />
     <ProjectReference Include="..\LanCamera.Remote\LanCamera.Remote.csproj" />
     <ProjectReference Include="..\LanCamera.Transport\LanCamera.Transport.csproj" />

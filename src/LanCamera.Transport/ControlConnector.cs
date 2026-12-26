@@ -9,6 +9,9 @@ public sealed class ControlConnectorOptions
     /// <summary>Upper bound for TCP connect + TLS + hello (+ pairing exchange).</summary>
     public TimeSpan Timeout { get; init; } = TimeSpan.FromSeconds(10);
 
+    /// <summary>Pairing only: the certificate the peer must have (upper-case hex). Another device is told nothing.</summary>
+    public string? ExpectedFingerprint { get; init; }
+
     public ILogger? Logger { get; init; }
 }
 
@@ -109,6 +112,10 @@ public static class ControlConnector
             var (certificate, remoteId, fingerprint) = Tls.RemoteIdentity(ssl);
             var remoteDer = certificate.RawData;
             certificate.Dispose();
+            if (options.ExpectedFingerprint is { } expected && !string.Equals(fingerprint, expected, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new PairingFailedException("different-device", 0);
+            }
             var header = new byte[4];
             await ControlFraming.WriteAsync(ssl, ControlMessage.Internal(WireTypes.Hello, new PairingProtocol.HelloBody(1, "pair", identity.DisplayName)), timeout.Token).ConfigureAwait(false);
             var first = await ControlFraming.ReadAsync(ssl, header, timeout.Token).ConfigureAwait(false)
@@ -127,16 +134,25 @@ public static class ControlConnector
                 throw new TransportProtocolException("Malformed pairing challenge.");
             }
 
-            Org.BouncyCastle.Crypto.Agreement.Srp.Srp6Client srp;
-            byte[] confirmKey;
-            PairingProtocol.ResponseBody response;
+            PairingProtocol.Offer?[] offers = [new(challenge.Salt, challenge.B), .. (challenge.More ?? []).Take(PairingWindow.MaxPins - 1)];
+            if (offers.Any(o => o is not { Salt.Length: >= 16, B: not null }))
+            {
+                throw new TransportProtocolException("Malformed pairing challenge.");
+            }
+
+            var srp = new Org.BouncyCastle.Crypto.Agreement.Srp.Srp6Client[offers.Length];
+            var confirmKeys = new byte[offers.Length][];
+            var proofs = new PairingProtocol.Proof[offers.Length];
             var transcript = new PairingProtocol.Transcript(identity.DeviceId, remoteId, identity.FingerprintHex, fingerprint);
             try
             {
-                var (a, m1, k, srpClient) = PairingProtocol.RunClient(challenge.Salt, challenge.B, pin);
-                srp = srpClient;
-                confirmKey = PairingProtocol.DeriveConfirmKey(k, challenge.Salt);
-                response = new PairingProtocol.ResponseBody(a.ToByteArrayUnsigned(), m1.ToByteArrayUnsigned(), PairingProtocol.ComputeMac(confirmKey, "client", transcript));
+                for (var i = 0; i < offers.Length; i++)
+                {
+                    var (a, m1, k, srpClient) = PairingProtocol.RunClient(offers[i]!.Salt, offers[i]!.B, pin);
+                    srp[i] = srpClient;
+                    confirmKeys[i] = PairingProtocol.DeriveConfirmKey(k, offers[i]!.Salt);
+                    proofs[i] = new PairingProtocol.Proof(a.ToByteArrayUnsigned(), m1.ToByteArrayUnsigned(), PairingProtocol.ComputeMac(confirmKeys[i], "client", transcript));
+                }
             }
             catch (Org.BouncyCastle.Crypto.CryptoException ex)
             {
@@ -145,6 +161,7 @@ public static class ControlConnector
 
             try
             {
+                var response = new PairingProtocol.ResponseBody(proofs[0].A, proofs[0].M1, proofs[0].Mac, proofs.Length > 1 ? proofs[1..] : null);
                 await ControlFraming.WriteAsync(ssl, ControlMessage.Internal(WireTypes.PairResponse, response), timeout.Token).ConfigureAwait(false);
                 var resultMessage = await ControlFraming.ReadAsync(ssl, header, timeout.Token).ConfigureAwait(false)
                     ?? throw new TransportAuthenticationException("The peer closed the connection.");
@@ -157,24 +174,31 @@ public static class ControlConnector
                 {
                     throw new PairingFailedException(ControlConnection.Sanitize(result.Reason), result.Remaining);
                 }
+                if (result.Index < 0 || result.Index >= offers.Length)
+                {
+                    throw new TransportProtocolException("Malformed pairing result.");
+                }
                 bool serverOk;
                 try
                 {
-                    serverOk = result.M2 is not null && srp.VerifyServerEvidenceMessage(new Org.BouncyCastle.Math.BigInteger(1, result.M2));
+                    serverOk = result.M2 is not null && srp[result.Index].VerifyServerEvidenceMessage(new Org.BouncyCastle.Math.BigInteger(1, result.M2));
                 }
                 catch (Org.BouncyCastle.Crypto.CryptoException)
                 {
                     serverOk = false;
                 }
                 if (!serverOk || result.Mac is null
-                    || !System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(result.Mac, PairingProtocol.ComputeMac(confirmKey, "server", transcript)))
+                    || !System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(result.Mac, PairingProtocol.ComputeMac(confirmKeys[result.Index], "server", transcript)))
                 {
                     throw new TransportAuthenticationException("The peer failed key confirmation.");
                 }
             }
             finally
             {
-                System.Security.Cryptography.CryptographicOperations.ZeroMemory(confirmKey);
+                foreach (var key in confirmKeys)
+                {
+                    System.Security.Cryptography.CryptographicOperations.ZeroMemory(key);
+                }
             }
 
             var peer = new TrustedPeer(remoteId, PairingProtocol.CleanName(challenge.Name), fingerprint, grantToRemote, DateTimeOffset.UtcNow, remoteDer);

@@ -3,17 +3,22 @@
     <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
     <WindowsSdkPackageVersion>10.0.19041.57</WindowsSdkPackageVersion>
     <OutputType>WinExe</OutputType>
+    <ApplicationIcon>..\Icons\LanCamera.ico</ApplicationIcon>
     <UseWPF>true</UseWPF>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <UseWindowsForms>true</UseWindowsForms>
     <AssemblyName>LanCamera</AssemblyName>
   </PropertyGroup>
   <ItemGroup>
+    <EmbeddedResource Include="..\Icons\LanCamera*.ico" LogicalName="%(Filename)%(Extension)" />
     <Using Remove="System.Windows.Forms" />
     <Using Remove="System.Drawing" />
     <Using Include="System.IO" />
     <Using Include="System.Windows.Forms.Control" Alias="Control" />
   </ItemGroup>
   <ItemGroup>
+    <!-- Only the core interface is used: the page has its own window handle, see SharePointWindow -->
+    <PackageReference Include="Microsoft.Web.WebView2" />
     <ProjectReference Include="..\LanCamera.Runtime\LanCamera.Runtime.csproj" />
   </ItemGroup>
 </Project>

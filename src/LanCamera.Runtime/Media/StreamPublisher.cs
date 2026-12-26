@@ -38,6 +38,7 @@ public sealed class StreamPublisher : IDisposable
     private long _nextThumbnail;
 
     private readonly EncoderPool? _pool;
+    private readonly bool _program;
 
     private readonly long _created = Stopwatch.GetTimestamp();
     private readonly bool _congestedStart;
@@ -49,9 +50,10 @@ public sealed class StreamPublisher : IDisposable
     internal int BitrateCeiling => StartupCeiling(Quality, _congestedStart, Stopwatch.GetElapsedTime(_created));
 
     public StreamPublisher(LocalSource source, QualityProfile quality, Func<SendDecision> policyCheck, EncoderPool? pool = null,
-        bool congestedStart = false)
+        bool congestedStart = false, bool program = false)
     {
-        _pool = pool;
+        _program = program;
+        _pool = program ? null : pool; // pooled encoders refuse composited pictures, and must keep doing so
         _source = source;
         Quality = quality;
         _congestedStart = congestedStart;
@@ -213,7 +215,8 @@ public sealed class StreamPublisher : IDisposable
             LastError = "policy:" + decision.Reason;
             return;
         }
-        if (!frame.IsSendableOrigin)
+        // The one exception (v0.1.9): this node's own program, and then nothing else.
+        if (_program ? !frame.IsComposited : !frame.IsSendableOrigin)
         {
             FramesRefused++;
             LastError = "derived-frame-refused";
@@ -257,7 +260,7 @@ public sealed class StreamPublisher : IDisposable
         _encoder?.Dispose();
         var sw = Stopwatch.StartNew();
         var kbps = Volatile.Read(ref _bitrateKbps);
-        _encoder = _pool?.Take(w, h, Quality.Fps, kbps) ?? new H264Encoder(w, h, Quality.Fps, kbps, Quality.Fps * 2);
+        _encoder = _pool?.Take(w, h, Quality.Fps, kbps) ?? new H264Encoder(w, h, Quality.Fps, kbps, Quality.Fps * 2, program: _program);
         _encoder.PacketReady += Distribute;
         _appliedKbps = kbps;
         _keyframeRequested = true;
@@ -354,7 +357,19 @@ public sealed class RemoteInputFeed : IFrameFeed, IDisposable
     internal void PublishDecoded(VideoFrame frame)
     {
         if (!frame.IsDerived) throw new ArgumentException("only received pictures", nameof(frame));
-        if (!_disposed) _latest.Publish(frame);
+        if (!_disposed) Publish(frame);
+    }
+
+    /// <summary>The picture went from upright to lying or back (a phone was turned). Raised on the delivering thread.</summary>
+    internal event Action? Turned;
+    private int _upright = -1;
+
+    private void Publish(VideoFrame frame)
+    {
+        var upright = frame.Height > frame.Width ? 1 : 0;
+        var before = Interlocked.Exchange(ref _upright, upright);
+        _latest.Publish(frame);
+        if (before >= 0 && before != upright) Turned?.Invoke();
     }
 
     /// <summary>Called on the socket thread: copies and enqueues only.</summary>
@@ -425,7 +440,7 @@ public sealed class RemoteInputFeed : IFrameFeed, IDisposable
                     _decoder.FrameDecoded += f =>
                     {
                         if (Interlocked.Read(ref _epoch) != decoderEpoch) return; // stale frame after Reset
-                        _latest.Publish(f);
+                        Publish(f);
                         _latencyMs.Add((MediaLibrary.Now100ns() - f.Capture100ns) / 10_000.0);
                     };
                     _decoderEpoch = epoch;

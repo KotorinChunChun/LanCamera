@@ -16,8 +16,13 @@ public enum BrowserRoles
     Both = Camera | Control,
 }
 
-/// <summary>One selectable input as shown on the page. <paramref name="Crop"/> is the shown part (whole picture when null).</summary>
-public sealed record RemoteInputInfo(string InputRef, string Name, string State, bool Ready, bool Used = false, bool OnAir = false, RectF? Crop = null);
+/// <summary>One selectable input as shown on the page. <paramref name="Crop"/> is the shown part (whole picture when null).
+/// The host fills in the lenses of a sending browser: <paramref name="Lens"/> is the chosen one, <paramref name="LensFailed"/> the one that could not be opened.</summary>
+public sealed record RemoteInputInfo(string InputRef, string Name, string State, bool Ready, bool Used = false, bool OnAir = false, RectF? Crop = null,
+    IReadOnlyList<RemoteLens>? Lenses = null, string? Lens = null, string? LensFailed = null, bool PcNotReceiving = false);
+
+/// <summary>One camera of a sending browser; <paramref name="Id"/> is a number the page gives, not the browser's device id.</summary>
+public sealed record RemoteLens(string Id, string Name);
 
 /// <summary>One JPEG; <paramref name="Version"/> grows with every new picture of the same source.</summary>
 public sealed record RemotePicture(long Version, ReadOnlyMemory<byte> Jpeg);
@@ -25,13 +30,16 @@ public sealed record RemotePicture(long Version, ReadOnlyMemory<byte> Jpeg);
 /// <summary>Pictures for the controller page. Implementations share one encoded picture between all viewers.</summary>
 public interface IRemoteVideoSource
 {
-    /// <summary>Keeps all inputs captured/received for viewing until disposed.</summary>
-    IDisposable Watch();
+    /// <summary>Keeps the program pictures coming until disposed.</summary>
+    IDisposable WatchProgram();
+
+    /// <summary>Keeps one input captured/received for viewing until disposed; null: all of them.</summary>
+    IDisposable WatchInputs(string? inputRef);
 
     /// <summary>Program output, or null when there is nothing newer than <paramref name="after"/>.</summary>
     RemotePicture? Program(long after);
 
-    /// <summary>One input without crop: a small tile, or the large picture used while zooming.</summary>
+    /// <summary>One input: a small tile of the shown part, or the large whole picture used while zooming.</summary>
     RemotePicture? Input(string inputRef, bool large, long after);
 }
 
@@ -40,6 +48,9 @@ public interface IBrowserCamera : IDisposable
 {
     void PushH264(ReadOnlySpan<byte> accessUnit, bool keyframe);
     void PushJpeg(ReadOnlySpan<byte> jpeg);
+
+    /// <summary>The name of the camera that is sent now.</summary>
+    void Describe(string camera) { }
 }
 
 /// <summary>One saved scene as shown on the phone page.</summary>
@@ -69,8 +80,20 @@ public interface IRemoteControlTarget
     /// <summary>The input a browser's camera appears as (stable across reconnects).</summary>
     string BrowserInputRef(string browserId) => "";
 
-    /// <summary>Attaches a browser camera; <paramref name="requestKeyframe"/> may be called from any thread. Null when full.</summary>
-    IBrowserCamera? OpenBrowserCamera(string browserId, string label, Action requestKeyframe) => null;
+    /// <summary>Attaches a browser camera; <paramref name="requestKeyframe"/> may be called from any thread. Null when full.
+    /// <paramref name="mayGoOnAir"/>: it may be used without being chosen on the PC.</summary>
+    IBrowserCamera? OpenBrowserCamera(string browserId, string label, Action requestKeyframe, bool mayGoOnAir) => null;
+
+    /// <summary>The QR code over the program is shown or not; null while there is none to show.</summary>
+    bool? ProgramQr => null;
+
+    void ShowProgramQr(bool show) { }
+
+    /// <summary>The name a scene saved now gets; null while there is nothing to save or it cannot be saved here.</summary>
+    string? NewSceneName => null;
+
+    /// <summary>Puts an input in front of another one in the list (null: at the end). False when one of them is not listed.</summary>
+    bool MoveInput(string input, string? before) => false;
 
     /// <summary>The browser was unregistered or lost the camera role: remove its input.</summary>
     void ForgetBrowser(string browserId) { }
@@ -100,4 +123,4 @@ public sealed record RemoteServerOptions
 
 public sealed record PairingCode(string Code, DateTimeOffset ExpiresAt);
 
-public sealed record RegisteredBrowser(string Id, string Label, DateTimeOffset RegisteredAt, DateTimeOffset LastSeen, DateTimeOffset ExpiresAt, BrowserRoles Roles = BrowserRoles.Both);
+public sealed record RegisteredBrowser(string Id, string Label, DateTimeOffset RegisteredAt, DateTimeOffset LastSeen, DateTimeOffset ExpiresAt, BrowserRoles Roles = BrowserRoles.Both, bool FromPage = false);

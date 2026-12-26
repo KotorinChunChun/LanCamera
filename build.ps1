@@ -55,7 +55,13 @@ if (-not $ManagedOnly) {
     }
     $nativeTest = Join-Path $root ".build/$Tag/native/$Configuration/LanCamera.Media.Tests.exe"
     if (-not $NoTest -and (Test-Path $nativeTest)) {
-        Invoke-Step 'native tests' { & $nativeTest }
+        Invoke-Step 'native tests' {
+            # The groups are independent of each other: side by side they take less than a minute.
+            $codes = @(1..4 | ForEach-Object -Parallel { & $using:nativeTest --group $_ 2>&1 | ForEach-Object { "$_" }; [int]$LASTEXITCODE } -ThrottleLimit 4 |
+                ForEach-Object { if ($_ -is [int]) { $_ } else { Write-Host $_ } })
+            # A crash ends with a negative code.
+            $global:LASTEXITCODE = ($codes.Count -eq 4 -and -not ($codes -ne 0)) ? 0 : 1
+        }
     }
     $vcamTest = Join-Path $root ".build/$Tag/native/$Configuration/LanCamera.VirtualCamera.Tests.exe"
     if (-not $NoTest -and (Test-Path $vcamTest)) {

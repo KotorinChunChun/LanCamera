@@ -31,10 +31,23 @@ internal sealed class TestTarget : IRemoteControlTarget
     public IRemoteVideoSource? Video { get; init; }
     public List<FakeCamera> Cameras { get; } = [];
     public List<string> Forgotten { get; } = [];
+    public List<bool> OnAirAllowed { get; } = [];
+    public string? NewSceneName { get; set; }
+    public bool? ProgramQr { get; set; }
+    public void ShowProgramQr(bool show) => ProgramQr = show;
+    public List<(string Input, string? Before)> Moves { get; } = [];
+    public bool MoveInput(string input, string? before)
+    {
+        if (Inputs().All(i => i.InputRef != input)) return false;
+        Moves.Add((input, before));
+        return true;
+    }
+
     public bool CamerasFull { get; set; }
 
-    public IBrowserCamera? OpenBrowserCamera(string browserId, string label, Action requestKeyframe)
+    public IBrowserCamera? OpenBrowserCamera(string browserId, string label, Action requestKeyframe, bool mayGoOnAir)
     {
+        OnAirAllowed.Add(mayGoOnAir);
         if (CamerasFull) return null;
         var camera = new FakeCamera(requestKeyframe);
         Cameras.Add(camera);
@@ -46,11 +59,16 @@ internal sealed class TestTarget : IRemoteControlTarget
     public Switcher Switcher { get; }
     public event Action? Changed;
 
+    /// <summary>A browser camera shown in the list, as the real node does.</summary>
+    public string? BrowserInput { get; set; }
+    public string BrowserInputRef(string browserId) => "browser-" + browserId + "/camera";
+
     public IReadOnlyList<RemoteInputInfo> Inputs() =>
     [
         new(A.ToString(), "発表者カメラ", "受信中", true),
         new(B.ToString(), "ボード", "受信中", true),
         new(C.ToString(), "全体", "受信中", true),
+        .. BrowserInput is { } b ? new[] { new RemoteInputInfo(b, "スマホ", "受信中", true) } : [],
     ];
 
     public IReadOnlyList<RemoteSceneInfo> Scenes() => [.. _store.Scenes.Select(s => new RemoteSceneInfo(s.Id, s.Name))];

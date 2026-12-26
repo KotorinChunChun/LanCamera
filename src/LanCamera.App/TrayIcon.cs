@@ -1,5 +1,4 @@
 using System.Drawing;
-using System.Drawing.Drawing2D;
 using System.Windows.Forms;
 using LanCamera.Runtime.Net;
 
@@ -18,11 +17,11 @@ internal sealed class TrayIcon : IDisposable
     public TrayIcon(LanCameraNode node, Action show, Action stop, Action quit)
     {
         _node = node;
-        _idle = Make(Color.FromArgb(0x60, 0x66, 0x70));
-        _live = Make(Color.FromArgb(0xE5, 0x48, 0x4D));
+        _idle = LoadIcon("LanCamera.ico");
+        _live = LoadIcon("LanCameraLive.ico");
         var menu = new ContextMenuStrip();
         menu.Items.Add("表示", null, (_, _) => show());
-        menu.Items.Add("配信を今すぐ停止", null, (_, _) => stop());
+        if (!node.IsDisplay) menu.Items.Add("配信を今すぐ停止", null, (_, _) => stop());
         menu.Items.Add("終了", null, (_, _) => quit());
         _icon = new NotifyIcon { Icon = _idle, Visible = true, Text = "LanCamera", ContextMenuStrip = menu };
         _icon.DoubleClick += (_, _) => show();
@@ -35,34 +34,38 @@ internal sealed class TrayIcon : IDisposable
     {
         var capturing = _node.Sources.Sources.Where(s => s.Users > 0).ToList();
         var subs = _node.Subscriptions.Snapshot();
-        var live = capturing.Count > 0;
+        // Red only while the picture leaves this app: to another PC or to a meeting.
+        var meeting = _node.Composition?.Stats().ConsumerActive == true;
+        var browser = _node.SendingBrowserVideo;
+        var live = subs.Any() || browser || meeting;
         if (live != _wasLive) _icon.Icon = live ? _live : _idle;
         _wasLive = live;
         var peers = subs.Select(s => s.SubscriberDeviceId).Distinct().Count();
-        var text = live ? $"LanCamera 撮影中 {capturing.Count}台 / 配信先 {peers}" : "LanCamera 待機中";
+        var parts = new List<string>();
+        if (peers > 0) parts.Add($"配信中 {peers}台へ");
+        if (browser) parts.Add("ブラウザーに配信中");
+        if (!_node.IsDisplay && _node.SendingStopped) parts.Add("配信停止中");
+        if (meeting) parts.Add("会議アプリ使用中");
+        if (capturing.Count > 0) parts.Add($"撮影中 {capturing.Count}台");
+        var text = "LanCamera " + (parts.Count > 0 ? string.Join(" / ", parts) : "待機中");
         _icon.Text = text.Length > 63 ? text[..63] : text;
     }
 
-    private static Icon Make(Color c)
+    private static Icon LoadIcon(string name)
     {
-        using var bmp = new Bitmap(32, 32);
-        using (var g = Graphics.FromImage(bmp))
-        {
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Color.Transparent);
-            using var body = new SolidBrush(Color.FromArgb(0xE8, 0xEA, 0xED));
-            g.FillRectangle(body, 3, 9, 20, 15);
-            g.FillPolygon(body, [new PointF(23, 13), new PointF(30, 9), new PointF(30, 24), new PointF(23, 20)]);
-            using var dot = new SolidBrush(c);
-            g.FillEllipse(dot, 6, 12, 9, 9);
-        }
-        return Icon.FromHandle(bmp.GetHicon());
+        using var stream = typeof(TrayIcon).Assembly.GetManifestResourceStream(name)
+            ?? throw new InvalidOperationException(name);
+        using var icon = new Icon(stream, SystemInformation.SmallIconSize);
+        return (Icon)icon.Clone();
     }
 
     public void Dispose()
     {
         _timer.Stop();
         _icon.Visible = false;
+        _icon.ContextMenuStrip?.Dispose();
         _icon.Dispose();
+        _idle.Dispose();
+        _live.Dispose();
     }
 }

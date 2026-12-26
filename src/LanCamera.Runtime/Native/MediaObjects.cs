@@ -71,6 +71,7 @@ public sealed unsafe class VideoFrame : IDisposable
     public long Sequence => Info.Sequence;
     public uint Flags => Info.Flags;
     public bool IsDerived => (Info.Flags & (Lcm.FlagDecoded | Lcm.FlagComposited)) != 0;
+    public bool IsComposited => (Info.Flags & Lcm.FlagComposited) != 0;
     public bool IsPlaceholder => (Info.Flags & Lcm.FlagPlaceholder) != 0;
 
     /// <summary>Allow-list for sending: a local camera or test generator frame, never derived or placeholder.</summary>
@@ -83,6 +84,14 @@ public sealed unsafe class VideoFrame : IDisposable
     {
         fixed (byte* p = dst)
             Lcm.Check(Lcm.lcm_frame_to_bgra(Handle, p, dstStride, dstWidth, dstHeight), "lcm_frame_to_bgra");
+    }
+
+    /// <summary>Only the part <paramref name="region"/> of the picture.</summary>
+    public void CopyToBgra(Core.RectF region, Span<byte> dst, int dstStride, int dstWidth, int dstHeight)
+    {
+        var r = new Lcm.RectF(region.X, region.Y, region.W, region.H);
+        fixed (byte* p = dst)
+            Lcm.Check(Lcm.lcm_frame_region_to_bgra(Handle, &r, p, dstStride, dstWidth, dstHeight), "lcm_frame_region_to_bgra");
     }
 
     /// <summary>Decodes a JPEG received from a browser; the frame is marked as received video (never sendable).</summary>
@@ -438,13 +447,13 @@ public sealed record EncodedPacket(byte[] Data, long Capture100ns, long Sequence
 
 public sealed record CodecDescription(string Name, bool IsHardware);
 
-/// <summary>H.264 encoder. Refuses received/composited frames (native defence in depth).</summary>
+/// <summary>H.264 encoder. Refuses received/composited frames (native defence in depth), except the one for the program of a receiver.</summary>
 public sealed unsafe class H264Encoder : NativeCallbackObject
 {
-    public H264Encoder(int width, int height, int fps, int bitrateKbps, int gopFrames, bool preferHardware = true, bool forceSoftware = false)
+    public H264Encoder(int width, int height, int fps, int bitrateKbps, int gopFrames, bool preferHardware = true, bool forceSoftware = false, bool program = false)
     {
         MediaLibrary.EnsureInitialized();
-        var flags = forceSoftware ? Lcm.EncForceSw : (preferHardware ? Lcm.EncPreferHw : 0);
+        var flags = (forceSoftware ? Lcm.EncForceSw : (preferHardware ? Lcm.EncPreferHw : 0)) | (program ? Lcm.EncAllowDerived : 0);
         var cfg = new Lcm.EncoderConfig { Width = width, Height = height, FpsNum = fps, FpsDen = 1, BitrateKbps = bitrateKbps, GopFrames = gopFrames, Flags = flags };
         Lcm.Check(Lcm.lcm_encoder_create(cfg, &OnPacketThunk, UserPointer, out Native), "lcm_encoder_create");
         Width = width;

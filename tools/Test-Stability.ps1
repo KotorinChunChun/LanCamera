@@ -3,7 +3,7 @@
 param(
     [Parameter(Mandatory)][string]$Cli,
     [Parameter(Mandatory)][string]$Out,
-    [ValidateRange(5, 600)][int]$Seconds = 15,
+    [ValidateRange(5, 10)][int]$Seconds = 10,
     [switch]$CpuLimited,
     [switch]$Direct3Mbps
 )

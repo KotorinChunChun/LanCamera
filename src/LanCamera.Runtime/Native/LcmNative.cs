@@ -21,7 +21,7 @@ internal static unsafe partial class Lcm
     public const uint EncPreferHw = 0x1, EncRequireHw = 0x2, EncForceSw = 0x4, EncAllowDerived = 0x100;
     public const uint DecPreferHw = 0x1, DecForceSw = 0x4;
     public const uint PacketKeyframe = 0x1;
-    public const int MaxLayers = 16;
+    public const int MaxLayers = 17; // 16 cameras and the QR code
 
     [StructLayout(LayoutKind.Sequential)]
     public struct FrameInfo
@@ -172,6 +172,7 @@ internal static unsafe partial class Lcm
     [LibraryImport(Dll)] public static partial int lcm_frame_set_meta(nint frame, long capture100ns, long sequence, ulong origin, uint flags);
     [LibraryImport(Dll)] public static partial int lcm_frame_from_bgra(byte* bgra, int stride, int w, int h, out nint frame);
     [LibraryImport(Dll)] public static partial int lcm_frame_to_bgra(nint frame, byte* dst, int dstStride, int dstW, int dstH);
+    [LibraryImport(Dll)] public static partial int lcm_frame_region_to_bgra(nint frame, RectF* region, byte* dst, int dstStride, int dstW, int dstH);
     [LibraryImport(Dll)] public static partial int lcm_jpeg_from_bgra(byte* bgra, int stride, int w, int h, int quality, byte* dst, int capacity, out int size);
     [LibraryImport(Dll)] public static partial int lcm_jpeg_from_frame(nint frame, int w, int h, int quality, byte* dst, int capacity, out int size);
     [LibraryImport(Dll)] public static partial int lcm_frame_from_jpeg(byte* data, int size, out nint frame);

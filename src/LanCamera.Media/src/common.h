@@ -64,7 +64,7 @@ private:
 };
 
 // BT.709 limited-range conversions (CPU).
-void Nv12ToBgraScaled(const Frame* src, uint8_t* dst, int32_t dst_stride, int32_t dst_w, int32_t dst_h);
+void Nv12ToBgraScaled(const Frame* src, uint8_t* dst, int32_t dst_stride, int32_t dst_w, int32_t dst_h, const lcm_rect_f* region = nullptr);
 void BgraToNv12(const uint8_t* bgra, int32_t stride, int32_t w, int32_t h, Frame* dst);
 // Bilinear NV12 scale with optional normalised crop (CPU). dst must be allocated.
 void Nv12ScaleCpu(const Frame* src, float cx, float cy, float cw, float ch, Frame* dst);

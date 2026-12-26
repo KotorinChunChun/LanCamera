@@ -22,12 +22,15 @@ static inline void YuvToRgb(int y, int u, int v, uint8_t* out_bgra) {
     out_bgra[3] = 255;
 }
 
-void Nv12ToBgraScaled(const Frame* src, uint8_t* dst, int32_t dst_stride, int32_t dst_w, int32_t dst_h) {
+void Nv12ToBgraScaled(const Frame* src, uint8_t* dst, int32_t dst_stride, int32_t dst_w, int32_t dst_h, const lcm_rect_f* region) {
     const int sw = src->width, sh = src->height;
+    // The shown part of the source in pixels; the whole picture without a region.
+    const double left = region ? region->x * sw : 0, top = region ? region->y * sh : 0;
+    const double part_w = region ? region->w * sw : sw, part_h = region ? region->h * sh : sh;
     // Bilinear on Y, nearest on chroma (sufficient for UI monitors).
     std::vector<int> x0(dst_w), x1(dst_w), fx(dst_w);
     for (int x = 0; x < dst_w; ++x) {
-        const double sx = (x + 0.5) * sw / dst_w - 0.5;
+        const double sx = left + (x + 0.5) * part_w / dst_w - 0.5;
         int ix = static_cast<int>(std::floor(sx));
         const double f = sx - ix;
         x0[x] = std::clamp(ix, 0, sw - 1);
@@ -35,20 +38,20 @@ void Nv12ToBgraScaled(const Frame* src, uint8_t* dst, int32_t dst_stride, int32_
         fx[x] = static_cast<int>(f * 256);
     }
     for (int y = 0; y < dst_h; ++y) {
-        const double sy = (y + 0.5) * sh / dst_h - 0.5;
+        const double sy = top + (y + 0.5) * part_h / dst_h - 0.5;
         int iy = static_cast<int>(std::floor(sy));
         const int fy = static_cast<int>((sy - iy) * 256);
         const int y0 = std::clamp(iy, 0, sh - 1), y1 = std::clamp(iy + 1, 0, sh - 1);
         const uint8_t* r0 = src->Y() + static_cast<size_t>(y0) * src->stride;
         const uint8_t* r1 = src->Y() + static_cast<size_t>(y1) * src->stride;
-        const int cy = std::clamp(static_cast<int>((y + 0.5) * sh / dst_h) / 2, 0, sh / 2 - 1);
+        const int cy = std::clamp(static_cast<int>(top + (y + 0.5) * part_h / dst_h) / 2, 0, sh / 2 - 1);
         const uint8_t* uvr = src->UV() + static_cast<size_t>(cy) * src->stride;
         uint8_t* out = dst + static_cast<size_t>(y) * dst_stride;
         for (int x = 0; x < dst_w; ++x) {
             const int a = r0[x0[x]] * (256 - fx[x]) + r0[x1[x]] * fx[x];
             const int b = r1[x0[x]] * (256 - fx[x]) + r1[x1[x]] * fx[x];
             const int yy = (a * (256 - fy) + b * fy + 32768) >> 16;
-            const int cx = std::clamp(static_cast<int>((x + 0.5) * sw / dst_w) / 2, 0, sw / 2 - 1);
+            const int cx = std::clamp(static_cast<int>(left + (x + 0.5) * part_w / dst_w) / 2, 0, sw / 2 - 1);
             YuvToRgb(yy, uvr[cx * 2], uvr[cx * 2 + 1], out + x * 4);
         }
     }

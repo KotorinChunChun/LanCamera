@@ -41,13 +41,22 @@ internal sealed class BrowserRegistry
 
         public BrowserRoles Roles { get; set; } = BrowserRoles.Both;
 
+        /// <summary>Person at the SharePoint page (v0.1.8); null for a browser registered with a code.</summary>
+        public string? Person { get; init; }
+
+        /// <summary>Device of that person; together with it the same registration is found again.</summary>
+        public string? Device { get; init; }
+
+        /// <summary>A newer connection of the same device took over.</summary>
+        public volatile bool Replaced;
+
         /// <summary>Cancelled (and replaced) when the PC changes the roles: ends the video connections.</summary>
         public CancellationTokenSource RolesChanged { get; set; } = new();
 
         /// <summary>Cancelled when the browser is revoked or logs out: ends its SSE streams.</summary>
         public CancellationTokenSource Revoked { get; } = new();
 
-        public RegisteredBrowser ToPublic() => new(Id, Label, RegisteredAt, LastSeen, ExpiresAt, Roles);
+        public RegisteredBrowser ToPublic() => new(Id, Label, RegisteredAt, LastSeen, ExpiresAt, Roles, Person is not null);
     }
 
     public IReadOnlyList<RegisteredBrowser> List()
@@ -74,6 +83,7 @@ internal sealed class BrowserRegistry
                         Id = b.Id, TokenHash = b.TokenHash, Label = b.Label ?? "", RegisteredAt = b.RegisteredAt,
                         ExpiresAt = b.ExpiresAt, LastSeen = b.LastSeen, LastSeenPersisted = b.LastSeen,
                         Roles = b.Roles is { } roles ? (BrowserRoles)roles & BrowserRoles.Both : BrowserRoles.Both,
+                        Person = b.Person, Device = b.Device,
                     };
                 }
             }
@@ -107,6 +117,50 @@ internal sealed class BrowserRegistry
             SaveLocked();
             return (entry, token);
         }
+    }
+
+    /// <summary>
+    /// A device of the SharePoint page. Known before: same id and roles, new token, and the older connection ends.
+    /// New: the roles its person already has here, otherwise <paramref name="first"/>. When the list is full, the one
+    /// unused for the longest time that has nothing but the first roles makes room.
+    /// </summary>
+    public (Entry Entry, string Token)? RegisterVisitor(string person, string device, string label, TimeSpan lifetime, BrowserRoles first, Func<string, bool> connected)
+    {
+        Entry? old, dropped = null;
+        (Entry, string) result;
+        lock (_gate)
+        {
+            RemoveExpiredLocked();
+            old = _byHash.Values.FirstOrDefault(e => e.Person == person && e.Device == device);
+            if (old is null && _byHash.Count >= MaxBrowsers)
+            {
+                dropped = _byHash.Values.Where(e => e.Person is not null && e.Roles == BrowserRoles.Camera && !connected(e.Id)).MinBy(e => e.LastSeen);
+                if (dropped is null) return null;
+                _byHash.Remove(dropped.TokenHash);
+            }
+            var raw = RandomNumberGenerator.GetBytes(32);
+            var token = Base64Url(raw);
+            CryptographicOperations.ZeroMemory(raw);
+            var hash = Hash(token);
+            var now = _time.GetUtcNow();
+            var entry = new Entry
+            {
+                Id = old?.Id ?? hash[..12], TokenHash = hash, Label = label, RegisteredAt = old?.RegisteredAt ?? now,
+                ExpiresAt = now + lifetime, LastSeen = now, LastSeenPersisted = now, Person = person, Device = device,
+                Roles = (old ?? _byHash.Values.FirstOrDefault(e => e.Person == person))?.Roles ?? first,
+            };
+            if (old is not null)
+            {
+                old.Replaced = true;
+                _byHash.Remove(old.TokenHash);
+            }
+            _byHash[hash] = entry;
+            SaveLocked();
+            result = (entry, token);
+        }
+        _ = old?.Revoked.CancelAsync();
+        _ = dropped?.Revoked.CancelAsync();
+        return result;
     }
 
     /// <summary>Looks up a presented token; returns null if unknown, revoked or expired.</summary>
@@ -158,7 +212,8 @@ internal sealed class BrowserRegistry
             }
             if (removed is null) return false;
             _byHash.Remove(removed.TokenHash);
-            SaveLocked();
+            try { SaveLocked(); }
+            catch { _byHash.Add(removed.TokenHash, removed); throw; }
         }
         // Never run SSE continuations on the caller's (possibly UI) thread.
         _ = removed.Revoked.CancelAsync();
@@ -167,20 +222,44 @@ internal sealed class BrowserRegistry
 
     public bool SetRoles(string id, BrowserRoles roles)
     {
-        CancellationTokenSource old;
+        var changed = new List<(Entry Device, BrowserRoles Roles)>();
         lock (_gate)
         {
-            var e = _byHash.Values.FirstOrDefault(e => e.Id == id);
-            if (e is null) return false;
+            var asked = _byHash.Values.FirstOrDefault(e => e.Id == id);
+            if (asked is null) return false;
             roles &= BrowserRoles.Both;
-            if (e.Roles == roles) return true;
-            e.Roles = roles;
-            old = e.RolesChanged;
-            e.RolesChanged = new CancellationTokenSource();
-            SaveLocked();
+            // A person of the SharePoint page is allowed or not, whatever device they hold.
+            foreach (var e in _byHash.Values.Where(e => e == asked || (asked.Person is not null && e.Person == asked.Person)))
+            {
+                if (e.Roles == roles) continue;
+                changed.Add((e, e.Roles));
+                e.Roles = roles;
+            }
+            if (changed.Count == 0) return true;
+            try { SaveLocked(); }
+            catch
+            {
+                foreach (var (device, previous) in changed) device.Roles = previous;
+                throw;
+            }
+            foreach (var (device, _) in changed)
+            {
+                var old = device.RolesChanged;
+                device.RolesChanged = new CancellationTokenSource();
+                _ = old.CancelAsync();
+            }
         }
-        _ = old.CancelAsync();
         return true;
+    }
+
+    /// <summary>The registration and, for a person of the SharePoint page, all their devices.</summary>
+    public IReadOnlyList<string> SamePerson(string id)
+    {
+        lock (_gate)
+        {
+            var asked = _byHash.Values.FirstOrDefault(e => e.Id == id);
+            return asked is null ? [] : [.. _byHash.Values.Where(e => e == asked || (asked.Person is not null && e.Person == asked.Person)).Select(e => e.Id)];
+        }
     }
 
     public (BrowserRoles Roles, CancellationToken Changed) RolesOf(Entry e)
@@ -212,6 +291,7 @@ internal sealed class BrowserRegistry
             {
                 Id = e.Id, TokenHash = e.TokenHash, Label = e.Label, RegisteredAt = e.RegisteredAt,
                 ExpiresAt = e.ExpiresAt, LastSeen = e.LastSeen, Roles = (int)e.Roles,
+                Person = e.Person, Device = e.Device,
             })],
         };
         var bytes = JsonSerializer.SerializeToUtf8Bytes(dto, Json);
@@ -237,6 +317,8 @@ internal sealed class BrowserRegistry
         public DateTimeOffset ExpiresAt { get; set; }
         public DateTimeOffset LastSeen { get; set; }
         public int? Roles { get; set; }
+        public string? Person { get; set; }
+        public string? Device { get; set; }
     }
 }
 
@@ -252,10 +334,12 @@ internal sealed class PairingGate
 
     public PairingGate(TimeProvider time) => _time = time;
 
-    public PairingCode Open(TimeSpan validFor)
+    /// <param name="scanOnly">Too long to type or to guess: for a code that is only shown as a QR code, but for a long time.</param>
+    public PairingCode Open(TimeSpan validFor, bool scanOnly = false)
     {
         if (validFor <= TimeSpan.Zero || validFor > TimeSpan.FromHours(1)) throw new ArgumentOutOfRangeException(nameof(validFor));
-        var code = RandomNumberGenerator.GetInt32(0, 1_000_000).ToString("D6", System.Globalization.CultureInfo.InvariantCulture);
+        var code = scanOnly ? BrowserRegistry.Base64Url(RandomNumberGenerator.GetBytes(16))
+            : RandomNumberGenerator.GetInt32(0, 1_000_000).ToString("D6", System.Globalization.CultureInfo.InvariantCulture);
         lock (_gate)
         {
             _code = Encoding.ASCII.GetBytes(code);
@@ -268,6 +352,17 @@ internal sealed class PairingGate
     public void Close()
     {
         lock (_gate) _code = null;
+    }
+
+    public bool IsOpen(string code)
+    {
+        lock (_gate) return _code is not null && _time.GetUtcNow() < _expires && Encoding.ASCII.GetString(_code) == code;
+    }
+
+    /// <summary>Closes only this code: another one may have been opened since.</summary>
+    public void Close(string code)
+    {
+        lock (_gate) if (_code is not null && Encoding.ASCII.GetString(_code) == code) _code = null;
     }
 
     /// <summary>Consumes the code on success. Constant-time comparison.</summary>

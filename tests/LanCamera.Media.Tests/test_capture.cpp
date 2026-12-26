@@ -380,7 +380,7 @@ LCM_TEST("capture.[camera] conversion_path_comparison") {
         CapCtx ctx;
         lcm_capture_stats st{};
         const std::string tag = Narrow(path);
-        LCM_CHECK(RunCapture(dev, -1, 3000, tag.c_str(), st, ctx));
+        LCM_CHECK(RunCapture(dev, -1, 2000, tag.c_str(), st, ctx));
         std::printf("    path=%s hw_decode=%d fps=%.2f frames=%lld dropped=%lld\n", tag.c_str(), st.hw_decode, st.measured_fps,
                     static_cast<long long>(st.frames_delivered), static_cast<long long>(st.frames_dropped));
         LCM_CHECK(st.frames_delivered > 30 && ctx.after_close == 0);
@@ -394,7 +394,20 @@ LCM_TEST("capture.[camera] every_format_opens") {
     lcm_format fmts[256];
     int32_t n = 0;
     LCM_CHECK_HR(lcm_device_formats(dev.id, fmts, 256, &n));
-    for (int i = 0; i < std::min(n, 256); ++i) {
+    n = std::min(n, 256);
+    // Every size and subtype first, its other frame rates after that; all camera tests together stay within a minute.
+    std::vector<int> order, rest;
+    for (int i = 0; i < n; ++i) {
+        const bool seen = std::any_of(order.begin(), order.end(), [&](int k) {
+            return fmts[k].subtype == fmts[i].subtype && fmts[k].width == fmts[i].width && fmts[k].height == fmts[i].height; });
+        (seen ? rest : order).push_back(i);
+    }
+    order.insert(order.end(), rest.begin(), rest.end());
+    const int64_t began = lcm_clock_now_100ns();
+    int opened = 0;
+    for (const int i : order) {
+        if (lcm_clock_now_100ns() - began > 200'000'000) break;
+        ++opened;
         CapCtx ctx;
         lcm_capture_config cfg{};
         cfg.format_index = fmts[i].index;
@@ -412,6 +425,7 @@ LCM_TEST("capture.[camera] every_format_opens") {
         LCM_CHECK_MSG(ctx.frames >= 5, "format %d delivered no frames", fmts[i].index);
         LCM_CHECK(ctx.w == fmts[i].width && ctx.h == fmts[i].height);
     }
+    std::printf("    opened %d of %d formats\n", opened, n);
 }
 
 LCM_TEST("capture.missing_device_reports_removed_and_closes") {

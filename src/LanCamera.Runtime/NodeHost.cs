@@ -20,14 +20,39 @@ public sealed class NodeHost : IAsyncDisposable
     public NodeHost(LanCameraNode node)
     {
         _node = node;
+        if (ReceivesPhones) SharePoint = new SharePointLink(this);
     }
+
+    /// <summary>A PC that only sends or only shows takes no phones.</summary>
+    public bool ReceivesPhones => _node.Switcher is not null && !_node.IsDisplay;
+
+    /// <summary>Phones that come through the SharePoint page. Null on a PC that only sends.</summary>
+    public SharePointLink? SharePoint { get; }
+
+    /// <summary>The browser server was replaced or ended: connections through the older one are over.</summary>
+    public event Action? RemoteChanged;
 
     public LanCameraNode Node => _node;
     public string? RemoteUrl => _remote?.Url?.ToString();
     public LanCamera.Remote.RemoteControlHost? Remote => _remote;
 
     /// <summary>Starts the browser page when it was enabled before.</summary>
-    public Task StartAsync() => _node.Profile.RemoteControlEnabled ? EnableRemoteAsync() : Task.CompletedTask;
+    public Task StartAsync() => _node.Profile.RemoteControlEnabled || SharePoint?.Page is not null ? ApplyRemoteAsync() : Task.CompletedTask;
+
+    /// <summary>Waits at this SharePoint page from now on, or no longer. The server for the browsers then runs at least inside this PC.</summary>
+    public bool Rename(string name)
+    {
+        if (!_node.Rename(name)) return false;
+        SharePoint?.Introduce();
+        return true;
+    }
+
+    public async Task SetSharePointAsync(bool enabled, string? url)
+    {
+        _node.UpdateProfile(p => p with { SharePointEnabled = enabled, SharePointUrl = url });
+        await ApplyRemoteAsync().ConfigureAwait(false);
+    }
+
 
     /// <summary>
     /// Turns the browser page on now and for the next starts. Test profiles bind loopback only (HTTP allowed there
@@ -35,43 +60,39 @@ public sealed class NodeHost : IAsyncDisposable
     /// </summary>
     public async Task<bool> EnableRemoteAsync()
     {
-        if (_node.Switcher is null)
+        if (ReceivesPhones && !_node.Profile.RemoteControlEnabled) _node.UpdateProfile(p => p with { RemoteControlEnabled = true });
+        return await ApplyRemoteAsync().ConfigureAwait(false) && _remoteBuiltFor != InsideOnly;
+    }
+
+    private const string InsideOnly = "loopback";
+
+    private async Task<bool> ApplyRemoteAsync()
+    {
+        if (!ReceivesPhones)
         {
-            RemoteError = "この端末は送信だけのため、ブラウザーを追加できません。";
+            RemoteError = _node.IsDisplay ? null : "この端末は送信だけのため、ブラウザーを追加できません。";
             return false;
         }
         await _remoteGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            var addresses = string.Join(",", LanAddresses(_node.Profile).Order(Comparer<System.Net.IPAddress>.Create((a, b) => string.CompareOrdinal(a.ToString(), b.ToString()))));
+            var open = _node.Profile.RemoteControlEnabled;
+            if (!open && SharePoint?.Page is null)
+            {
+                RemoteError = null;
+                await StopRemoteAsync().ConfigureAwait(false);
+                return false;
+            }
+            var addresses = !open ? InsideOnly : string.Join(",", LanAddresses(_node.Profile).Order(Comparer<System.Net.IPAddress>.Create((a, b) => string.CompareOrdinal(a.ToString(), b.ToString()))));
             if (_remote is not null && addresses == _remoteBuiltFor) return true;
             await StopRemoteAsync().ConfigureAwait(false); // the PC moved to another network: names and certificate are per address
             RemoteError = null;
-            var bridge = new RemoteBridge(_node);
-            var test = _node.Profile.TestProfile;
-            var remote = new LanCamera.Remote.RemoteControlHost(bridge, new LanCamera.Remote.RemoteServerOptions
+            if (!open || !await StartRemoteAsync(addresses, inside: false).ConfigureAwait(false))
             {
-                DataDirectory = Path.Combine(_node.DataDirectory, "remote"),
-                BindAddress = test ? System.Net.IPAddress.Loopback : _node.Profile.BindAddress,
-                Port = _node.Profile.RemotePort,
-                AllowInsecureLoopbackHttp = test && _node.Profile.RemoteInsecureLoopbackHttp,
-            });
-            try
-            {
-                await remote.StartAsync().ConfigureAwait(false);
+                // Phones of the SharePoint page do not need the port: they are served inside this PC.
+                if (SharePoint?.Page is null || !await StartRemoteAsync(InsideOnly, inside: true).ConfigureAwait(false)) return false;
             }
-            catch (Exception ex) when (PortUnavailableException.FindBindFailure(ex) is { } se)
-            {
-                // The page is optional: a busy port disables it, video and the main window keep working.
-                RuntimeLog.Warn($"browser page port {_node.Profile.RemotePort}/tcp unavailable: {se.SocketErrorCode}");
-                RemoteError = PortUnavailableException.Describe("TCP", _node.Profile.RemotePort, "ブラウザー用のページ", se.SocketErrorCode);
-                await remote.DisposeAsync().ConfigureAwait(false);
-                bridge.Dispose();
-                return false;
-            }
-            (_remote, _bridge, _remoteBuiltFor) = (remote, bridge, addresses);
-            if (!_node.Profile.RemoteControlEnabled) _node.UpdateProfile(p => p with { RemoteControlEnabled = true });
-            RuntimeLog.Info($"browser page {remote.Url}");
+            RemoteChanged?.Invoke();
             return true;
         }
         finally
@@ -80,20 +101,40 @@ public sealed class NodeHost : IAsyncDisposable
         }
     }
 
+    private async Task<bool> StartRemoteAsync(string builtFor, bool inside)
+    {
+        var bridge = new RemoteBridge(_node);
+        var test = _node.Profile.TestProfile;
+        var remote = new LanCamera.Remote.RemoteControlHost(bridge, new LanCamera.Remote.RemoteServerOptions
+        {
+            DataDirectory = Path.Combine(_node.DataDirectory, "remote"),
+            BindAddress = test || inside ? System.Net.IPAddress.Loopback : _node.Profile.BindAddress,
+            Port = inside ? 0 : _node.Profile.RemotePort,
+            AllowInsecureLoopbackHttp = test && _node.Profile.RemoteInsecureLoopbackHttp,
+        });
+        try
+        {
+            await remote.StartAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex) when (PortUnavailableException.FindBindFailure(ex) is { } se)
+        {
+            // The page is optional: a busy port disables it, video and the main window keep working.
+            RuntimeLog.Warn($"browser page port {_node.Profile.RemotePort}/tcp unavailable: {se.SocketErrorCode}");
+            RemoteError = PortUnavailableException.Describe("TCP", _node.Profile.RemotePort, "ブラウザー用のページ", se.SocketErrorCode);
+            await remote.DisposeAsync().ConfigureAwait(false);
+            bridge.Dispose();
+            return false;
+        }
+        (_remote, _bridge, _remoteBuiltFor) = (remote, bridge, builtFor);
+        RuntimeLog.Info($"browser page {remote.Url}");
+        return true;
+    }
+
     /// <summary>Turns the page off; registered browsers stay registered.</summary>
     public async Task DisableRemoteAsync()
     {
-        await _remoteGate.WaitAsync().ConfigureAwait(false);
-        try
-        {
-            _node.UpdateProfile(p => p with { RemoteControlEnabled = false });
-            RemoteError = null;
-            await StopRemoteAsync().ConfigureAwait(false);
-        }
-        finally
-        {
-            _remoteGate.Release();
-        }
+        _node.UpdateProfile(p => p with { RemoteControlEnabled = false });
+        await ApplyRemoteAsync().ConfigureAwait(false);
     }
 
     private async Task StopRemoteAsync()
@@ -102,6 +143,7 @@ public sealed class NodeHost : IAsyncDisposable
         (_remote, _bridge) = (null, null);
         if (remote is not null) await remote.DisposeAsync().ConfigureAwait(false);
         bridge?.Dispose();
+        if (remote is not null) RemoteChanged?.Invoke();
     }
 
     /// <summary>Addresses of this PC for other devices, the most likely one first (real adapters, default route first).</summary>
@@ -117,7 +159,7 @@ public sealed class NodeHost : IAsyncDisposable
     }
 
     /// <summary>The page's address for each of this PC's addresses.</summary>
-    public IReadOnlyList<Uri> RemoteAddresses() => _remote?.Url is { } url
+    public IReadOnlyList<Uri> RemoteAddresses() => _remote?.Url is { } url && _remoteBuiltFor != InsideOnly
         ? [.. LanAddresses(_node.Profile).Select(a => new UriBuilder(url) { Host = a.ToString() }.Uri)] : [];
 
     /// <summary>Text of the QR code: the one-time code is in the fragment, which browsers never send or log on the way.</summary>
@@ -158,6 +200,15 @@ public sealed class NodeHost : IAsyncDisposable
                 return _node.RevokePeer(S("deviceId"));
             case "allow":
                 _node.SetCameraAllowed(S("key"), cmd["allowed"]?.GetValue<bool>() ?? true);
+                return "ok";
+            case "enable":
+                _node.SetCameraEnabled(S("key"), cmd["on"]?.GetValue<bool>() ?? true);
+                return "ok";
+            case "receive":
+                _node.SetReceiving(S("deviceId"), cmd["on"]?.GetValue<bool>() ?? true);
+                return "ok";
+            case "program-to":
+                _node.SetProgramPeer(S("deviceId"), cmd["on"]?.GetValue<bool>() ?? true);
                 return "ok";
             case "want":
                 {
@@ -206,6 +257,8 @@ public sealed class NodeHost : IAsyncDisposable
                 return Switch(new UseInputCommand(reqId, CommandSource.Api, Ref("input"), cmd["on"]?.GetValue<bool>() ?? true));
             case "layout":
                 return Switch(new SetLayoutCommand(reqId, CommandSource.Api, S("layout") == "auto" ? null : Enum.Parse<LayoutKind>(S("layout"), true)));
+            case "move":
+                return _node.MoveInput(Ref("input"), cmd["before"] is null ? null : Ref("before"));
             case "crop":
                 return Switch(new AdjustInputCommand(reqId, CommandSource.Api, Ref("input"), new RectF(F("x", 0), F("y", 0), F("w", 1), F("h", 1)), null));
             case "confirm":
@@ -295,9 +348,10 @@ public sealed class NodeHost : IAsyncDisposable
             _node.Profile.Name,
             Role = _node.Profile.Role.ToString(),
             _node.SendingStopped,
+            Display = _node.Display(),
             Broker = _node.BrokerState.ToString(),
             Peers = _node.Peers(),
-            Sources = _node.Sources.Sources.Select(s => new { s.Key, s.DisplayName, Status = s.Status.ToString(), s.Present, s.Users, s.FrameCount, Allowed = s.Descriptor.ExplicitlyAllowed, Capture = s.CaptureStats }),
+            Sources = _node.Sources.Sources.Select(s => new { s.Key, s.DisplayName, Status = s.Status.ToString(), s.Present, s.Enabled, s.Users, s.FrameCount, Allowed = s.Descriptor.ExplicitlyAllowed, Capture = s.CaptureStats }),
             Publications = _node.Publications(),
             Subscriptions = _node.Subscriptions.Count,
             Wanted = _node.Wanted.Select(i => i.ToString()),
@@ -308,6 +362,8 @@ public sealed class NodeHost : IAsyncDisposable
             snap?.Pending,
             Layout = snap?.Program.Layout.ToString(),
             Program = snap?.Program.Inputs.Select(i => i.ToString()),
+            Shown = snap?.Shown.Inputs.Select(i => i.ToString()),
+            Scenes = _node.Scenes.Scenes.Select(s => s.Name),
             Preview = snap?.Preview.Inputs.Select(i => i.ToString()),
             ProgramScene = snap?.Program.Name,
             PreviewScene = snap?.Preview.Name,
@@ -321,6 +377,7 @@ public sealed class NodeHost : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         _view?.Dispose();
+        if (SharePoint is not null) await SharePoint.DisposeAsync().ConfigureAwait(false);
         await StopRemoteAsync().ConfigureAwait(false);
         _remoteGate.Dispose();
     }

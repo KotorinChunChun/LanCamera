@@ -1,16 +1,16 @@
 #requires -Version 7
 <#
-Main window end to end on this PC (v0.1.0): the real App plus one sending test node, loopback only.
+Main window end to end on this PC (v0.1.13): the real App plus one sending test node, loopback only.
 Works through UI Automation patterns (no mouse, no keyboard, no screen capture) with a throwaway profile.
-Usage: pwsh tools/Test-AppWindow.ps1 [-App EXE]     Needs a Release build.
+Usage: pwsh tools/Test-AppWindow.ps1 [-App EXE] [-KeepImage PNG]     Needs a Release build.
 #>
-param([string]$App)
+param([string]$App, [string]$KeepImage, [string]$UpgradeTo)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 if (-not $App) { $App = Join-Path $root 'src/LanCamera.App/bin/Release/net10.0-windows10.0.19041.0/LanCamera.exe' }
 $cli = Join-Path $root 'src/LanCamera.Cli/bin/Release/net10.0-windows/lancam.exe'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
-Add-Type -Namespace T -Name W -MemberDefinition '[DllImport("user32.dll")] public static extern bool PostMessageW(System.IntPtr h, uint m, System.IntPtr w, System.IntPtr l); [DllImport("user32.dll")] public static extern bool IsWindowVisible(System.IntPtr h);'
+Add-Type -Namespace T -Name W -MemberDefinition '[DllImport("user32.dll")] public static extern bool PostMessageW(System.IntPtr h, uint m, System.IntPtr w, System.IntPtr l); [DllImport("user32.dll")] public static extern bool IsWindowVisible(System.IntPtr h); [DllImport("user32.dll")] public static extern bool PrintWindow(System.IntPtr h, System.IntPtr dc, uint flags);'
 $A = [Windows.Automation.AutomationElement]
 $tree = [Windows.Automation.TreeScope]::Descendants
 $work = Join-Path ([IO.Path]::GetTempPath()) "lancamera-window-$([guid]::NewGuid().ToString('N'))"
@@ -25,7 +25,14 @@ function Until($what, [scriptblock]$test, $seconds = 15) {
     while ((Get-Date) -lt $end) { $r = & $test; if ($r) { return $r }; Start-Sleep -Milliseconds 150 }
     Write-Host "  (時間切れ: $what)"; $script:logs = $true; return $null
 }
-function StartApp { Start-Process $App -ArgumentList '--test', '--data', "`"$data`"" -PassThru }
+function StartApp { Start-Process $App -ArgumentList (@('--test', '--data', "`"$data`"") + $args) -PassThru }
+function Running { Get-CimInstance Win32_Process -Filter "Name = '$(Split-Path $App -Leaf)'" | Where-Object { $_.CommandLine -like "*$data*" } | ForEach-Object { Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue } }
+# A key for one window only: nothing is typed into other windows.
+function Key($h, $vk) { $null = [T.W]::PostMessageW($h, 0x100, $vk, 1); $null = [T.W]::PostMessageW($h, 0x101, $vk, 0xC0000001) }
+function Second($title) { (Root).FindAll([Windows.Automation.TreeScope]::Children, [Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -like "$title*" } | Select-Object -First 1 }
+function Enter($name, $text) { (Until $name { (Root).FindFirst($tree, [Windows.Automation.AndCondition]::new([Windows.Automation.PropertyCondition]::new($A::NameProperty, $name), [Windows.Automation.PropertyCondition]::new($A::ControlTypeProperty, [Windows.Automation.ControlType]::Edit))) }).GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue($text) }
+$testKey = 'HKCU:\Software\LanCamera.Test'
+function AtStart { (Get-ItemProperty "$testKey\Run" -ErrorAction SilentlyContinue).LanCamera }
 function Window($p) { Until 'window' { $p.Refresh(); if ($p.MainWindowHandle -ne 0 -and $p.MainWindowTitle -like 'メイン*') { $p.MainWindowHandle } } }
 # Always from the handle: an element taken while the window was still being built stays empty.
 function Root { $A::FromHandle($script:win) }
@@ -38,6 +45,12 @@ function Press($name) { $e = Until $name { Find $name }; $e.GetCurrentPattern([W
 function Toggle($name) { $e = Until $name { Find $name }; $e.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Toggle() }
 function IsOn($name) { $e = Find $name; $e -and $e.GetCurrentPattern([Windows.Automation.TogglePattern]::Pattern).Current.ToggleState -eq 'On' }
 function Shown($name) { $e = Find $name; [bool]($e -and -not $e.Current.IsOffscreen) }
+# 「追加」 or 「除外」: the button tells whether the camera is used.
+function Tile($name) { (Find "追加 $name") ?? (Find "除外 $name") }
+function Used($name) { [bool](Find "除外 $name") }
+function Use($name) { (Until $name { Tile $name }).GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke() }
+function Below($text, $over) { $b = Find $text; $o = Find $over; $b -and $o -and $b.Current.BoundingRectangle.Top -ge $o.Current.BoundingRectangle.Bottom }
+function Choice($name) { (Root).FindFirst($tree, [Windows.Automation.AndCondition]::new([Windows.Automation.PropertyCondition]::new($A::NameProperty, $name), [Windows.Automation.PropertyCondition]::new($A::ControlTypeProperty, [Windows.Automation.ControlType]::RadioButton))) }
 function Send($cmd, $more = @{}) {
     $script:id++
     $node.StandardInput.WriteLine((@{ id = "$script:id"; cmd = $cmd } + $more | ConvertTo-Json -Compress -Depth 5))
@@ -47,12 +60,21 @@ function Send($cmd, $more = @{}) {
         if ($m.event -eq 'result' -and $m.Id -eq "$script:id") { return $m.Result }
     }
 }
+# The window draws itself; nothing else on the screen is read.
+function Picture($window, $file) {
+    Add-Type -AssemblyName System.Drawing
+    $size = $window.Current.BoundingRectangle
+    $image = [Drawing.Bitmap]::new([int]$size.Width, [int]$size.Height)
+    $g = [Drawing.Graphics]::FromImage($image); $dc = $g.GetHdc()
+    $null = [T.W]::PrintWindow($window.Current.NativeWindowHandle, $dc, 2)
+    $g.ReleaseHdc($dc); $image.Save($file); $g.Dispose(); $image.Dispose()
+}
 function Capturing { @((Send 'status').Sources | Where-Object Users -gt 0).Count }
 
 $node = $null; $p = $null
 try {
     $own = 1..2 | ForEach-Object { @{ Index = $_; Width = 1280; Height = 720; Fps = 30; Label = "自席$_" } }
-    @{ Name = '画面試験'; Role = 'Both'; TestProfile = $true; ControlPort = 0; MediaPort = 0; RemotePort = 0; DiscoveryEnabled = $false; PhysicalCamerasEnabled = $false
+    @{ Name = '画面試験'; Role = 'Both'; TestProfile = $true; ControlPort = 0; MediaPort = 0; RemotePort = 0; DiscoveryEnabled = $false; RemoteInsecureLoopbackHttp = $true; PhysicalCamerasEnabled = $false
         RegisterVirtualCamera = $false; TestSourcesAllowed = $false; TestSources = @($own) } | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $data 'profile.json') -Encoding utf8NoBOM
     $si = [Diagnostics.ProcessStartInfo]::new($cli)
     '--data', (Join-Path $work 'node'), '--name', '別室', '--role', 'both', '--test', '--no-cameras', '--test-source', '1280:720:30:X1', '--test-source', '1280:720:30:X2', '--output', 'none' | ForEach-Object -Begin { $si.ArgumentList.Add('node') } -Process { $si.ArgumentList.Add($_) }
@@ -63,44 +85,177 @@ try {
     $p = StartApp
     $win = Window $p
     Check 'ウィンドウ名' ($p.MainWindowTitle -match '^メイン - LanCamera - v\d+\.\d+\.\d+$') $p.MainWindowTitle
-    Check '使用がないとき本番と切替を隠す' ((Until 'tiles' { Find '使用 自席1（この端末）' }) -and -not (Shown '本番') -and -not (Shown 'プレビュー') -and -not (Shown '本番に反映'))
-    Check 'カメラは起動時に撮影され、使用と配信はオフ' ((Until 'capture' { FindLike '*撮影中 2台*' }) -and -not (IsOn '使用 自席1（この端末）') -and -not (IsOn '配信 自席1（この端末）'))
+    Check '使用がないとき本番と切替を隠す' ((Until 'tiles' { Tile '画面試験 自席1（この端末）' }) -and -not (Shown '本番') -and -not (Shown 'プレビュー') -and -not (Shown '本番に反映'))
+    Check 'カメラは起動時に撮影され、本番にも配信にも入れない' ((Until 'capture' { FindLike '*撮影中 2台*' }) -and -not (Used '画面試験 自席1（この端末）') -and -not (IsOn '配信 画面試験 自席1（この端末）'))
 
+    if ($KeepImage) { Picture (Root) ($KeepImage -replace '\.png$', '-initial.png') }
     # 「＋」: another PC
-    Press '追加'
-    Press 'この PC の PIN を表示（2分）'
-    $pin = if ((Until 'PIN' { FindLike 'PIN *残り*' }).Current.Name -match 'PIN (\S+)') { $Matches[1] }
-    $port = if ((FindLike 'この PC のアドレス*').Current.Name -match 'ポート (\d+)') { [int]$Matches[1] }
+    Press 'カメラや端末を追加'
+    Check '「＋」は3つの入口だけ' ((Until 'menu' { Shown 'デスクトップアプリへ接続する' }) -and (Shown 'デスクトップアプリからの接続を待つ') -and (Shown 'ブラウザーからの接続を待つ') -and (Shown '自分から接続する') -and (Shown '相手からの接続を受ける') -and -not (Shown 'PIN') -and -not (Shown '戻る'))
+    Press 'デスクトップアプリへ接続する'
+    Check '接続する画面に PIN の表示はなく、カメラがあれば QR を読み取れる' ((Until 'connect' { Find 'カメラで QR コードを読み取る' }) -and (Find 'カメラで QR コードを読み取る').Current.IsEnabled -and -not (FindLike 'PIN ??????'))
+    Press 'カメラで QR コードを読み取る'
+    Check 'カメラが2台なら選んでから読み取る' ([bool](Until 'choose' { Shown '読み取りに使うカメラを選ぶ' }))
+    Press '自席1'
+    Check '読み取りの画面にカメラの映像を出す' ((Until 'scan' { Shown '相手の PC の QR コードを映す' }) -and (Shown '読み取り用のカメラの映像'))
+    Press '戻る'
+    $null = Until 'choose again' { Shown '接続する PC を選ぶ' }
+    Press '戻る'
+    $null = Until 'menu again' { Shown 'デスクトップアプリからの接続を待つ' }
+    Press 'デスクトップアプリからの接続を待つ'
+    function Pin { $e = FindLike 'PIN ??????'; if ($e) { $e.Current.Name -replace '\D' } }
+    $pin = Until 'PIN' { Pin }
+    $port = if ((Until 'here' { FindLike 'この PC：*' }).Current.Name -match 'ポート (\d+)') { [int]$Matches[1] }
+    Check '待つ画面を開くと PIN・QR・残り時間を出す' ($pin -and (Shown '接続用の QR コード') -and (FindLike '残り *分*秒'))
+    Press '戻る'
+    $null = Until 'menu again' { Shown 'デスクトップアプリへ接続する' }
+    $refused = try { $null = Send 'pair' @{ host = '127.0.0.1'; port = $port; pin = $pin }; '' } catch { $_.Exception.Message }
+    Check '「戻る」で待ち受けを終える' ($refused -ne '')
+    Press 'デスクトップアプリからの接続を待つ'
+    $pin = Until 'PIN' { Pin }
     $null = Send 'pair' @{ host = '127.0.0.1'; port = $port; pin = $pin }
-    Check '「＋」の PIN で別の端末を登録' ([bool](Until 'paired' { Find '登録されました' }))
-    Press 'QR コードを表示（2分）'
+    Check '待つ画面の PIN で別の端末を登録し、名前を出す' ([bool](Until 'paired' { Shown '別室 を登録しました' }))
+    $me = (Send 'status').Peers[0].DeviceId
+    $null = Send 'receive' @{ deviceId = $me }
+    $receive = '別室 の映像を受信する'
+    Check '登録完了の画面で受信を選べ、最初はオフ' ((Until 'choice' { Shown $receive }) -and -not (IsOn $receive) -and (Capturing) -eq 0)
+    Press 'もう 1 台登録する'
+    $pin = Until 'new PIN' { Pin }
+    $null = [T.W]::PostMessageW($win, 0x10, 0, 0) # to the tray
+    $null = Until 'hidden' { -not [T.W]::IsWindowVisible($win) }
+    Start-Sleep -Milliseconds 300
+    $refused = try { $null = Send 'pair' @{ host = '127.0.0.1'; port = $port; pin = $pin }; '' } catch { $_.Exception.Message }
+    $null = (StartApp).WaitForExit(10000)
+    Check 'ウィンドウを隠すと待ち受けを終える' ($refused -ne '' -and (Until 'shown' { [T.W]::IsWindowVisible($win) }) -and -not (FindLike 'PIN ??????'))
+    Press 'カメラや端末を追加'
+    Press 'ブラウザーからの接続を待つ'
     Check '「＋」で QR・コード・アドレスを表示' ((Until 'code' { FindLike 'コード ??????　残り*' }) -and (Shown '登録用の QR コード') -and (Shown 'ブラウザーで開くアドレス'))
     Press '閉じる'
 
+    # QR below 「＋」
+    Check '「＋」の下に LAN の QR を出し、種類がわかる' ([bool](Until 'join code' { (Shown 'スマホで読み取る QR コード') -and (Below 'LAN' 'スマホで読み取る QR コード') }))
+    Press '設定'
+    Press '接続'
+    $lan = Until 'choice' { Choice 'LAN' }
+    Check 'SharePoint が未設定なら「＋」の QR は LAN で、SharePoint は選べない' ($lan.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected -and -not (Choice 'SharePoint').Current.IsEnabled)
+    Press '閉じる'
+
+    # 映像を受信
+    Check '受信オフの枠は名前と「受信する」だけを出す' ((Until 'off' { Shown '受信する 別室 X1' }) -and (Shown '受信オフ') -and -not (Tile '別室 X1') -and (Capturing) -eq 0)
+    if ($KeepImage) { Picture (Root) ($KeepImage -replace '\.png$', '-off.png') }
+    Press '受信する 別室 X1'
+
     # arriving cameras
-    Check '届いたカメラが自動で使用になり本番に出る' ((Until 'auto' { (IsOn '使用 X1（別室）') -and (IsOn '使用 X2（別室）') }) -and (Shown '本番'))
+    Check '届いたカメラが自動で使用になり本番に出る' ((Until 'auto' { (Used '別室 X1') -and (Used '別室 X2') }) -and (Shown '本番'))
     Check '即時反映ではプレビューと「本番に反映」を出さない' (-not (Shown 'プレビュー') -and -not (Shown '本番に反映'))
-    Check '自分のカメラは自動で使用にしない' (-not (IsOn '使用 自席1（この端末）'))
-    Check '番号は使用にした順' ((FindLike '`[1`] X1*') -and (FindLike '`[2`] X2*'))
-    Toggle '使用 自席1（この端末）'
-    Check '自分のカメラを使用にすると続きの番号' ([bool](Until '[3]' { FindLike '`[3`] 自席1*' }))
-    Toggle '使用 X2（別室）'
-    Check '外すと番号が詰まる' ([bool](Until '[2]' { FindLike '`[2`] 自席1*' }))
+    Check '自分のカメラは自動で使用にしない' (-not (Used '画面試験 自席1（この端末）'))
+    Check '番号は使用にした順' ((FindLike '`[1`] 別室 X1*') -and (FindLike '`[2`] 別室 X2*'))
+    Use '画面試験 自席1（この端末）'
+    Check '自分のカメラを使用にすると続きの番号' ([bool](Until '[3]' { FindLike '`[3`] 画面試験 自席1*' }))
+    Use '別室 X2'
+    Check '外すと番号が詰まる' ([bool](Until '[2]' { FindLike '`[2`] 画面試験 自席1*' }))
 
     # sending
-    Toggle '配信 自席2（この端末）'
+    Toggle '配信 画面試験 自席2（この端末）'
     $offer = Until 'offer' { (Send 'status').Peers[0].Inputs | Where-Object Key -eq 'test-2' }
     Check '配信をオンにしたカメラだけが相手に見える' ($offer -and @((Send 'status').Peers[0].Inputs).Count -eq 1)
+    Check '相手が受信していなければ「配信オン（受信なし）」' ([bool](Until 'nobody' { Shown '配信オン（受信なし）' }))
     $null = Send 'use' @{ input = "$((Send 'status').Peers[0].DeviceId)/test-2" }
     Check '配信先を表示' ([bool](Until 'to' { FindLike '*配信中：別室 へ' }))
+    Check '枠にも配信中の札を出す' ([bool](Until 'badge' { Shown '配信中 1台' }))
+    if ($KeepImage) { Picture (Root) ($KeepImage -replace '\.png$', '-sending.png') }
     Press '配信を停止'
     Check '1回で配信を止める' ([bool](Until 'stopped' { FindLike '*配信停止中' }))
+    Check '停止中は枠も「配信停止中」で、操作できない' ((Until 'badge' { Shown '配信停止中' }) -and -not (Shown '配信中 1台') -and -not (Find '配信 画面試験 自席2（この端末）').Current.IsEnabled)
+    $status = Send 'status'
+    if ($KeepImage) { Picture (Root) ($KeepImage -replace '\.png$', '-paused.png') }
+    Check '相手は「配信オフ」とわかる' ($status.Peers[0].CamerasOff -ge 1)
     Press '配信を再開'
 
+    # the other side stops: the reason is shown here
+    $null = Send 'stop-sending'
+    Check '届かない理由を表示' ([bool](Until 'reason' { FindLike '*別室*：相手の配信がオフです*' }))
+    Check '上の一覧に「配信オフ」を付ける' ([bool](FindLike '*別室（配信オフ）*'))
+    $null = Send 'resume-sending'
+    $null = Until 'back' { (Tile '別室 X1') -and -not (FindLike '*：相手の配信がオフです*') }
+
+    # one camera at once
+    Press '単一 画面試験 自席1（この端末）'
+    Check '「単一」でその1台だけになる' ([bool](Until 'single' { (Used '画面試験 自席1（この端末）') -and -not (Used '別室 X1') }))
+    Press '単一 別室 X1'
+    $null = Until 'single back' { Used '別室 X1' }
+    Use '画面試験 自席1（この端末）'
+    $null = Until 'two' { Shown '別室 X1＋画面試験 自席1' }
+
+    # number keys: by the place in the list
+    $place = (FindLike '単一 *').Current.Name -replace '^単一 '
+    Key $win 0x31
+    Check '数字キーで、一覧のその場所の1台だけになる' ([bool](Until 'key 1' { (Used $place) -and @((Root).FindAll($tree, [Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -like '除外 *' }).Count -eq 1 })) $place
+    Press '単一 別室 X1'
+    $null = Until 'single back' { (Used '別室 X1') -and -not (Used '画面試験 自席1（この端末）') }
+    Use '画面試験 自席1（この端末）'
+    $null = Until 'two' { Shown '別室 X1＋画面試験 自席1' }
+
+    # scenes
+    Press 'シーンを保存'
+    $null = Until 'saved' { Shown 'シーンの管理' }
+    $scenes = Join-Path $data 'scenes.json'
+    function Saved { @((Get-Content $scenes -Raw | ConvertFrom-Json).Scenes) }
+    $old = (Saved)[0].Name
+    Press '左右'; Press '上下'
+    Press 'シーンの管理'
+    Enter "シーンの名前 $old" '開始'
+    Press "名前を変更 $old"
+    Check 'シーンの名前を変えられる' ((Until 'renamed' { Find 'シーンの名前 開始' }) -and (Saved)[0].Name -eq '開始' -and (Until 'button' { Find '開始（Ctrl+1）' })) $old
+    if ($KeepImage) { Picture (Root) ($KeepImage -replace '\.png$', '-scenes.png') }
+    Press '今の配置で上書き 開始'
+    $was = (Saved)[0].Layout
+    Start-Sleep -Milliseconds 700
+    Press 'もう一度押すと今の配置で上書き 開始'
+    Check '2回目で今の配置に上書きし、名前と数は変わらない' ([bool](Until 'overwritten' { $s = Saved; $s.Count -eq 1 -and $s[0].Name -eq '開始' -and $s[0].Layout -eq 'SplitTopBottom' -and $was -ne 'SplitTopBottom' })) $was
+    Press '削除 開始'
+    $kept = @(Saved).Count
+    Start-Sleep -Milliseconds 700
+    Press 'もう一度押すと削除 開始'
+    Check '1回目では削除せず、2回目で削除する' ($kept -eq 1 -and (Until 'deleted' { @(Saved).Count -eq 0 -and (Shown '保存したシーンはありません') }))
+    Press '閉じる'
+    Press '自動'
+
+    # full screen
+    Press '全画面'
+    $full = Until 'full' { Second '全画面 - ' }
+    $area = $full.Current.BoundingRectangle
+    Check '全画面は映像だけで、画面いっぱいになる' ($full.Current.Name -match '^全画面 - LanCamera - v' -and $area.Width -ge 1000 -and @($full.FindAll($tree, [Windows.Automation.Condition]::TrueCondition)).Count -eq 1) "$($area.Width)×$($area.Height)"
+    if ($KeepImage) { Start-Sleep -Milliseconds 800; Picture $full ($KeepImage -replace '\.png$', '-full.png') }
+    Key ([IntPtr]$full.Current.NativeWindowHandle) 0x1B
+    Check 'Esc で戻る' ([bool](Until 'closed' { -not (Second '全画面 - ') }))
+
+    # name and start with Windows
+    Press '設定'
+    Enter '端末名' '受付'
+    Press '端末名を変更'
+    Check '端末名を変えると、つながっている相手にも伝わる' ([bool](Until 'name' { (Send 'status').Peers[0].Name -eq '受付' }))
+    Enter '端末名' '画面試験'
+    Press '端末名を変更'
+    $null = Until 'name back' { (Send 'status').Peers[0].Name -eq '画面試験' }
+    $auto = 'Windows の起動時に自動で開始する'
+    $first = IsOn $auto
+    Toggle $auto
+    $entry = Until 'entry' { AtStart }
+    if ($KeepImage) { Picture (Root) ($KeepImage -replace '\.png$', '-basic.png') }
+    Toggle $auto
+    Check '自動で開始を入れると登録され、切ると消える' (-not $first -and $entry -eq "`"$App`" --background" -and (Until 'no entry' { -not (AtStart) })) $entry
+    Press '閉じる'
+
     # adjust window
-    Press '調整 X1（別室）'
+    Press '調整 別室 X1'
     $adjust = Until 'adjust' { (Root).FindAll([Windows.Automation.TreeScope]::Children, [Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -like 'カメラ調整*' } | Select-Object -First 1 }
     Check '「調整」で色・切り出しの画面を開く' ([bool]$adjust)
+    $zoom = $adjust.FindAll($tree, [Windows.Automation.PropertyCondition]::new($A::ControlTypeProperty, [Windows.Automation.ControlType]::Slider))[5].GetCurrentPattern([Windows.Automation.RangeValuePattern]::Pattern)
+    $zoom.SetValue(3)
+    Start-Sleep -Milliseconds 700
+    if ($KeepImage) { Picture (Root) ($KeepImage -replace '\.png$', '-main.png') }
+    $zoom.SetValue(1)
     if ($adjust) { $adjust.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).Close() }
 
     # confirm mode
@@ -108,33 +263,175 @@ try {
     Toggle '本番前に確認する（「本番に反映」を押すまで切り替えない）'
     Press '閉じる'
     Check '「本番前に確認する」でプレビューと「本番に反映」を出す' ([bool](Until 'confirm' { (Shown 'プレビュー') -and (Shown '本番に反映') }))
-    Toggle '使用 自席1（この端末）'
+    Use '画面試験 自席1（この端末）'
     # Names over プレビュー and 本番: both show one camera only after the take.
-    Check '反映するまで本番は変わらない' ([bool](Until 'kept' { (Shown 'X1') -and (Shown 'X1＋自席1') }))
+    Check '反映するまで本番は変わらない' ([bool](Until 'kept' { (Shown '別室 X1') -and (Shown '別室 X1＋画面試験 自席1') }))
     Press '本番に反映'
-    Check '「本番に反映」で変わる' ([bool](Until 'taken' { -not (Shown 'X1＋自席1') }))
+    Check '「本番に反映」で変わる' ([bool](Until 'taken' { -not (Shown '別室 X1＋画面試験 自席1') }))
 
     # tray: only used cameras keep running
     $before = Until 'both' { (Capturing) -eq 2 }
     $h = $win
-    $null = [T.W]::PostMessageW($h, 0x10, 0, 0)
+    $locked = if (!$UpgradeTo) { [IO.File]::Open((Join-Path $data 'window.json'), 'OpenOrCreate', 'ReadWrite', 'None') }
+    try {
+        $null = [T.W]::PostMessageW($h, 0x10, 0, 0)
+        if ($locked) { Check '位置を保存できない場合もトレイに移る' ([bool](Until 'tray' { -not [T.W]::IsWindowVisible($h) })) }
+    } finally { if ($locked) { $locked.Dispose() } }
     Check 'ウィンドウを閉じると使わないカメラの受信と撮影が止まる' ($before -and (Until 'released' { (Capturing) -eq 1 }) -and -not [T.W]::IsWindowVisible($h))
     $second = StartApp # asks the running one to show its window, then ends
     Check '二重に起動しない' ($second.WaitForExit(10000))
     Check '開き直すと再開する' ([bool](Until 'resumed' { (Capturing) -eq 2 }))
 
     # restart (the output is saved half a second after the last change)
+    Press '配信を停止'
     Start-Sleep -Milliseconds 700
+    $p.Kill(); $null = $p.WaitForExit(5000)
+    if ($UpgradeTo) { $App = (Resolve-Path -LiteralPath $UpgradeTo).Path }
+    $p = StartApp '--background'
+    Start-Sleep -Seconds 4
+    $p.Refresh()
+    Check '自動で開始したときは画面を出さない' (-not $p.HasExited -and $p.MainWindowHandle -eq 0)
+    Check '自動起動で表示前に待ち受けを再開する' ([bool](Until 'listening' { (Send 'status').Peers[0].Connected }))
+    $null = (StartApp).WaitForExit(10000)
+    $win = Window $p
+    Check '停止したまま再起動しても再開しない' ([bool](Until 'still stopped' { (FindLike '*配信停止中') -and (Shown '配信を再開') }))
+    Press '配信を再開'
+    Check '再起動後に使用と配信を復元' ([bool](Until 'restored' { (Used '別室 X1') -and -not (Used '別室 X2') -and (IsOn '配信 画面試験 自席2（この端末）') }))
+    Check '確認の設定も残る' ([bool](Until 'confirm kept' { Shown '本番に反映' }))
+
+    # receiving switched off for one PC, a camera switched off
+    Press '設定'
+    Press '接続'
+    if ($KeepImage) { Start-Sleep -Milliseconds 300; Picture (Root) ($KeepImage -replace '\.png$', '-connect.png') }
+    Toggle '映像を受信 別室'
+    Check '「映像を受信」を切ると使用から外れ、送る側の撮影も止まる' ((Until 'rest' { (Capturing) -eq 0 }) -and (Until 'tile' { Find '受信する 別室 X1' }) -and (Send 'status').Peers[0].Connected)
+    Toggle '映像を受信 別室'
+    Check '戻すと受信も戻る' ([bool](Until 'again' { (Capturing) -eq 2 }))
+    Press 'カメラ'
+    $null = Until 'cameras' { Shown '有効 自席2' }
+    Toggle '有効 自席2'
+    Check '無効にしたカメラは枠からも相手の一覧からも消え、設定には残る' ((Until 'gone' { -not (Tile '画面試験 自席2（この端末）') -and @((Send 'status').Peers[0].Inputs).Count -eq 0 }) -and (Shown '有効 自席2'))
+    if ($KeepImage) { Picture (Root) ($KeepImage -replace '\.png$', '-camera.png') }
+    Press '閉じる'
+    Press 'カメラや端末を追加'
+    Press 'デスクトップアプリへ接続する'
+    Press 'カメラで QR コードを読み取る'
+    Check '無効のカメラは QR の読み取りに出さない' ((Until 'scan at once' { Shown '相手の PC の QR コードを映す' }) -and -not (Shown '自席2'))
+    Press '閉じる'
     $p.Kill(); $null = $p.WaitForExit(5000)
     $p = StartApp
     $win = Window $p
-    Check '再起動後に使用と配信を復元' ([bool](Until 'restored' { (IsOn '使用 X1（別室）') -and -not (IsOn '使用 X2（別室）') -and (IsOn '配信 自席2（この端末）') }))
-    Check '確認の設定も残る' ([bool](Until 'confirm kept' { Shown '本番に反映' }))
+    $null = Until 'tiles' { Tile '画面試験 自席1（この端末）' }
+    Press '設定'
+    Press 'カメラ'
+    $kept = (Until 'cameras' { Shown '有効 自席2' }) -and -not (IsOn '有効 自席2') -and -not (Tile '画面試験 自席2（この端末）')
+    Toggle '有効 自席2'
+    Press '閉じる'
+    Check '再起動しても無効のままで、戻すと配信も元に戻る' ($kept -and (Until 'enabled' { (Shown '配信 画面試験 自席2（この端末）') -and (IsOn '配信 画面試験 自席2（この端末）') }) -and -not (Used '画面試験 自席2（この端末）'))
+
+    # as a display PC: the program of the other PC, and nothing else
+    function Role($name) { Press '設定'; Press '詳細'; (Until $name { Find $name }).GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select(); Press '今すぐ再起動'; $null = $script:p.WaitForExit(10000); $script:p = Until 'restarted' { Running | Select-Object -First 1 }; $null = $script:p.Handle; $script:win = Window $script:p }
+    Role '表示'
+    $null = Send 'select' @{ input = "$((Send 'status').DeviceId)/test-1" }
+    $null = Until 'program' { $null = Send 'cut'; (Send 'status').Program }
+    Check '表示機は許可されるまで、することを案内する' ((Until 'told' { Shown '受信機で「本番の映像を送る」をオンにしてください' }) -and (Shown '受信機の本番') -and -not (Shown 'カメラや端末を追加') -and -not (Shown '配信を停止') -and -not (Shown 'シーンを保存'))
+    $null = Send 'program-to' @{ deviceId = $me; on = $true }
+    Check '許可すると受信機の本番を映す' ((Until 'live' { FindLike '出力*遅延*' }) -and (Shown '接続先：別室') -and (Send 'status').Program.Count -eq 1)
+    Start-Sleep -Milliseconds 800
+    if ($KeepImage) { Picture (Root) ($KeepImage -replace '\.png$', '-display.png') }
+    Press '全画面'
+    $null = Until 'full' { Second '全画面 - ' }
+    Start-Sleep -Milliseconds 300
+    $p.Kill(); $null = $p.WaitForExit(5000)
+    $p = StartApp '--background'
+    $win = Window $p
+    Check '表示機は自動で開始したときも画面を出し、全画面を続ける' ([bool](Until 'full again' { Second '全画面 - ' }))
+    Key ([IntPtr](Second '全画面 - ').Current.NativeWindowHandle) 0x1B
+    Check '表示機でも Esc で戻り、次からは全画面にしない' ((Until 'closed' { -not (Second '全画面 - ') }) -and -not (Get-Content (Join-Path $data 'profile.json') -Raw | ConvertFrom-Json).FullScreen)
+    $null = Until 'live again' { FindLike '出力*遅延*' }
+    Press '設定'
+    Check '表示機の設定にカメラとブラウザーはない' ((Until 'basic' { Shown '会議アプリへの出力' }) -and -not (Find 'カメラ') -and (& { Press '接続'; Until 'peer' { Shown 'この受信機を映す 別室' } }) -and -not (Find 'ブラウザーからの接続を使う') -and -not (Find '映像を受信 別室'))
+    if ($KeepImage) { Picture (Root) ($KeepImage -replace '\.png$', '-display-settings.png') }
+    Press '閉じる'
+    $null = Send 'program-to' @{ deviceId = $me; on = $false }
+    Check '許可を取り消すと止まる' ([bool](Until 'ended' { Shown '受信機で「本番の映像を送る」をオンにしてください' }))
+    Role '送受信'
+    $null = Until 'tiles' { Tile '画面試験 自席1（この端末）' }
+
+    # settings: four parts, 解除 in two steps, registration by address
+    Press '設定'
+    Check '設定は「基本」から' ((Until 'basic' { Shown '本番前に確認する（「本番に反映」を押すまで切り替えない）' }) -and -not (FindLike '端末ID*'))
+    Press '詳細'
+    Check '端末IDは「詳細」にある' ([bool](Until 'detail' { FindLike '端末ID*' }))
+    Press '接続'
+    Press '解除 別室'
+    Check '1回目では解除しない' ((Until 'armed' { Find 'もう一度押すと解除 別室' }) -and @((Send 'status').Peers).Count -eq 1)
+    Check '4秒で元に戻る' ([bool](Until 'disarmed' { Find '解除 別室' } 8))
+    Press '解除 別室'
+    Start-Sleep -Milliseconds 700
+    Press 'もう一度押すと解除 別室'
+    Check '2回目で解除する' ([bool](Until 'revoked' { -not (FindLike '*解除 別室') }))
+    $null = Send 'revoke' @{ deviceId = (Send 'status').Peers[0].DeviceId }
+    Check '仲介サーバーは「接続」になく「詳細」にあり、接続先とわかる' (-not (Shown '仲介サーバーへの接続（次回起動時）') -and (& { Press '詳細'; Until 'broker' { Shown '仲介サーバーへの接続（次回起動時）' } }) -and (Find '接続先のアドレス'))
+    if ($KeepImage) { Picture (Root) ($KeepImage -replace '\.png$', '-detail.png') }
+    Press '接続'
+    Press 'デスクトップアプリへ接続する'
+    Press '見つからないとき'
+    Enter 'ポート' (($started.data ?? $started).Control -replace '.*:')
+    Enter 'PIN' '12a'
+    Press '登録する'
+    Check '6桁でない PIN は送らずに案内' ([bool](Until 'format' { FindLike '*6桁の PIN を入力*' }))
+    Enter 'PIN' '１２３ ４５６'
+    Press '登録する'
+    Check 'PIN の受付がないと日本語で案内' ([bool](Until 'closed' { FindLike '相手の PC で「デスクトップアプリからの接続を待つ」*' }))
+    Enter 'PIN' (Send 'pair-open').pin
+    Press '登録する'
+    Check 'アドレスと PIN で登録できる' ([bool](Until 'registered' { FindLike '* を登録しました' }))
+    Press '戻る'
+    Check '設定から開いた画面は「戻る」で設定の「接続」に戻る' ([bool](Until 'settings' { Shown '登録済みの相手' }))
+    Press '閉じる'
+
+    # a phone that tells its lenses (made here, loopback only): the adjust window offers them instead of the motor buttons
+    Press 'カメラや端末を追加'
+    Press 'ブラウザーからの接続を待つ'
+    $code = Until 'code' { $e = FindLike 'コード ??????　残り*'; if ($e) { $e.Current.Name -replace '^コード (\d{6}).*$', '$1' } }
+    $url = [uri](Find 'ブラウザーで開くアドレス').GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value
+    $origin = $url.GetLeftPart('Authority')
+    $r = Invoke-WebRequest "$origin/api/pair" -Method Post -ContentType 'application/json' -Headers @{ Origin = $origin } -Body (@{ code = $code; label = '試験スマホ' } | ConvertTo-Json)
+    Press '閉じる'
+    $phone = [Net.WebSockets.ClientWebSocket]::new()
+    $phone.Options.SetRequestHeader('Origin', $origin)
+    $phone.Options.SetRequestHeader('Cookie', ("$($r.Headers['Set-Cookie'])" -split ';')[0])
+    $phone.ConnectAsync([uri]($origin -replace '^http', 'ws' -replace '$', '/ws/camera'), [Threading.CancellationToken]::None).Wait(5000) | Out-Null
+    function Tell($more) {
+        $m = @{ lenses = @(@{ id = '1'; name = '背面カメラ' }, @{ id = '2'; name = '背面望遠カメラ' }) } + $more | ConvertTo-Json -Compress
+        $phone.SendAsync([ArraySegment[byte]][Text.Encoding]::UTF8.GetBytes($m), 'Text', $true, [Threading.CancellationToken]::None).Wait(5000) | Out-Null
+    }
+    Tell @{ lens = '1' }
+    $null = Until 'phone' { Find '調整 試験スマホ 背面カメラ（ブラウザー）' }
+    Press '調整 試験スマホ 背面カメラ（ブラウザー）'
+    function Status($name) { $e = Find $name; $e -and $e.Current.ItemStatus -eq '使用中' }
+    Check 'スマホの「カメラ調整」はレンズを出し、首振りのボタンを出さない' ((Until 'lenses' { Status '背面カメラ' }) -and (Shown '背面望遠カメラ') -and -not (Find '望遠') -and -not (Find '左'))
+    if ($KeepImage) { Picture ((Root).FindAll([Windows.Automation.TreeScope]::Children, [Windows.Automation.Condition]::TrueCondition) | Where-Object { $_.Current.Name -like 'カメラ調整*' } | Select-Object -First 1) $KeepImage }
+    Press '背面望遠カメラ'
+    $asked = ''
+    $buffer = [byte[]]::new(64)
+    foreach ($i in 1..5) {
+        $got = $phone.ReceiveAsync([ArraySegment[byte]]$buffer, [Threading.CancellationToken]::None)
+        if (-not $got.Wait(5000)) { break }
+        $asked = [Text.Encoding]::UTF8.GetString($buffer, 0, $got.Result.Count)
+        if ($asked -like 'lens:*') { break }
+    }
+    Check 'レンズを押すとスマホに伝わり、使用中の印が移る' ($asked -eq 'lens:2' -and (Until 'chosen' { Status '背面望遠カメラ' }) -and -not (Status '背面カメラ')) $asked
+    Tell @{ lens = '1'; failed = '2' }
+    Check 'スマホが開けなければ知らせて元の印に戻る' ((Until 'failed' { Shown 'レンズを切り替えられませんでした' }) -and (Status '背面カメラ'))
+    $phone.Dispose()
     if ($script:logs) { Get-Content (Join-Path $data 'logs/*') | Select-Object -Last 30 }
-} catch { $failed++; Write-Host "NG   $($_.Exception.Message) ($($_.InvocationInfo.ScriptLineNumber))" }
+} catch { $failed++; Write-Host "NG   $($_.Exception.Message) ($($_.ScriptStackTrace -split "`n" | Select-Object -First 3))" }
 finally {
     if ($p -and $p.HasExited -and $p.ExitCode -notin 0, -1) { $failed++; Write-Host "NG   アプリが異常終了しました（$($p.ExitCode)）" }
-    foreach ($x in $p, $node) { if ($x -and -not $x.HasExited) { $x.Kill(); $null = $x.WaitForExit(5000) } }
+    Remove-Item $testKey -Recurse -ErrorAction SilentlyContinue
+    foreach ($x in @($p; Running; $node)) { if ($x -and -not $x.HasExited) { $x.Kill(); $null = $x.WaitForExit(5000) } }
     Start-Sleep -Milliseconds 300
     Remove-Item $work -Recurse -Force -ErrorAction SilentlyContinue
 }

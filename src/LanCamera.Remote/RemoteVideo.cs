@@ -79,7 +79,6 @@ public sealed partial class RemoteControlHost
         {
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(ctx.RequestAborted, e.Revoked.Token, _browsers.RolesOf(e).Changed, _shutdown.Token);
             using var ws = await ctx.WebSockets.AcceptWebSocketAsync().ConfigureAwait(false);
-            using var watch = video.Watch();
             using var view = new ViewState();
             var receive = ReceiveViewAsync(ws, view, linked);
             try
@@ -104,9 +103,37 @@ public sealed partial class RemoteControlHost
     private sealed class ViewState : IDisposable
     {
         public int Unconfirmed;
-        public volatile string? Large;
+        /// <summary>What the page shows now; null until it told. A page of an older version tells only Large and gets everything.</summary>
+        public volatile ViewWish? Wish;
         public readonly SemaphoreSlim Wake = new(0);
         public void Dispose() => Wake.Dispose();
+    }
+
+    private sealed record ViewWish(bool Program, bool Tiles, string? Large);
+
+    /// <summary>Holds what is needed for the pictures that are shown now, and nothing else.</summary>
+    private sealed class ViewLeases(IRemoteVideoSource video) : IDisposable
+    {
+        private IDisposable? _program, _inputs;
+        private string? _watched; // "": all inputs
+
+        public void Apply(ViewWish wish)
+        {
+            if (wish.Program && _program is null) _program = video.WatchProgram();
+            else if (!wish.Program) { _program?.Dispose(); _program = null; }
+            var watched = wish.Tiles ? "" : wish.Large;
+            if (watched == _watched) return;
+            var old = _inputs; // given back last, so that a camera needed again is not closed in between
+            _inputs = watched is null ? null : video.WatchInputs(watched.Length == 0 ? null : watched);
+            _watched = watched;
+            old?.Dispose();
+        }
+
+        public void Dispose()
+        {
+            _program?.Dispose();
+            _inputs?.Dispose();
+        }
     }
 
     private static async Task ReceiveViewAsync(WebSocket ws, ViewState view, CancellationTokenSource stop)
@@ -122,7 +149,7 @@ public sealed partial class RemoteControlHost
                 try { m = JsonSerializer.Deserialize<ViewMessage>(buffer.AsSpan(0, r.Count), Json); }
                 catch (JsonException) { break; }
                 if (m?.Ack == true && Interlocked.Decrement(ref view.Unconfirmed) < 0) Interlocked.Exchange(ref view.Unconfirmed, 0);
-                if (m?.Large is { } large) view.Large = large.Length == 0 ? null : large;
+                if (m?.Large is { } large) view.Wish = new(m.Program ?? true, m.Tiles ?? true, large.Length == 0 ? null : large);
                 view.Wake.Release();
             }
         }
@@ -132,16 +159,19 @@ public sealed partial class RemoteControlHost
         await stop.CancelAsync().ConfigureAwait(false);
     }
 
-    private sealed record ViewMessage(bool? Ack, string? Large);
+    private sealed record ViewMessage(bool? Ack, string? Large, bool? Program, bool? Tiles);
 
     private async Task SendViewAsync(WebSocket ws, IRemoteVideoSource video, ViewState view, BrowserRegistry.Entry e, CancellationToken ct)
     {
         var sent = new Dictionary<string, (long Version, long Time)>(StringComparer.Ordinal);
         IReadOnlyList<string> inputs = [];
         long listed = 0, listVersion = -1;
+        ViewWish? applied = null;
+        using var leases = new ViewLeases(video);
         while (!ct.IsCancellationRequested && ws.State == WebSocketState.Open && _browsers.IsActive(e))
         {
-            if (Volatile.Read(ref view.Unconfirmed) >= MaxUnconfirmed)
+            if (view.Wish is { } now && now != applied) leases.Apply(applied = now);
+            if (applied is null || Volatile.Read(ref view.Unconfirmed) >= MaxUnconfirmed)
             {
                 await view.Wake.WaitAsync(TimeSpan.FromSeconds(1), ct).ConfigureAwait(false);
                 continue;
@@ -152,8 +182,7 @@ public sealed partial class RemoteControlHost
                 inputs = [.. _target.Inputs().Select(i => i.InputRef)];
                 (listed, listVersion) = (Stopwatch.GetTimestamp(), version);
             }
-            var large = view.Large;
-            if (Next(video, sent, inputs, large) is not { } next)
+            if (Next(video, sent, inputs, applied) is not { } next)
             {
                 await view.Wake.WaitAsync(TimeSpan.FromMilliseconds(15), ct).ConfigureAwait(false);
                 continue;
@@ -163,7 +192,7 @@ public sealed partial class RemoteControlHost
         }
     }
 
-    private static (byte Kind, string Id, RemotePicture Picture)? Next(IRemoteVideoSource video, Dictionary<string, (long Version, long Time)> sent, IReadOnlyList<string> inputs, string? large)
+    private static (byte Kind, string Id, RemotePicture Picture)? Next(IRemoteVideoSource video, Dictionary<string, (long Version, long Time)> sent, IReadOnlyList<string> inputs, ViewWish wish)
     {
         (byte, string, RemotePicture)? Try(byte kind, string id, TimeSpan interval)
         {
@@ -176,8 +205,9 @@ public sealed partial class RemoteControlHost
             return (kind, id, p);
         }
         // While one input is zoomed only its large picture matters.
-        if (large is not null) return Try(KindLarge, large, FastInterval);
-        if (Try(KindProgram, "", FastInterval) is { } program) return program;
+        if (wish.Large is { } large) return Try(KindLarge, large, FastInterval);
+        if (wish.Program && Try(KindProgram, "", FastInterval) is { } program) return program;
+        if (!wish.Tiles) return null;
         foreach (var id in inputs.OrderBy(i => sent.GetValueOrDefault(KindTile + i).Time))
             if (Try(KindTile, id, TileInterval) is { } tile) return tile;
         return null;
@@ -202,6 +232,35 @@ public sealed partial class RemoteControlHost
         private readonly SemaphoreSlim _signal = new(0);
         private int _keyframe;
         private int _closeCode;
+        private string? _ask;
+        private volatile LensState _lenses = new([], null, null, null);
+
+        public LensState Lenses => _lenses;
+
+        /// <summary>The page told its lenses. False when nothing changed.</summary>
+        public bool Report(IReadOnlyList<RemoteLens> lenses, string? current, string? failed)
+        {
+            lock (_signal)
+            {
+                var old = _lenses;
+                if (old.Wanted is null && old.Current == current && old.Failed == failed && old.Lenses.SequenceEqual(lenses)) return false;
+                _lenses = new(lenses, current, null, failed);
+                return true;
+            }
+        }
+
+        /// <summary>Asks the page to use another of the lenses it told about; the last request counts.</summary>
+        public bool Ask(string lens)
+        {
+            lock (_signal)
+            {
+                if (!_lenses.Lenses.Any(l => l.Id == lens)) return false;
+                _lenses = _lenses with { Wanted = lens, Failed = null };
+                _ask = lens;
+            }
+            Signal();
+            return true;
+        }
 
         public void RequestKeyframe()
         {
@@ -240,8 +299,11 @@ public sealed partial class RemoteControlHost
                         await ws.CloseOutputAsync((WebSocketCloseStatus)code, null, ct).ConfigureAwait(false);
                         return;
                     }
-                    if (Interlocked.Exchange(ref _keyframe, 0) == 0) continue;
-                    await ws.SendAsync(message.AsMemory(), WebSocketMessageType.Text, true, ct).ConfigureAwait(false);
+                    var lens = Interlocked.Exchange(ref _ask, null);
+                    var keyframe = Interlocked.Exchange(ref _keyframe, 0) != 0;
+                    if (lens is null && !keyframe) continue;
+                    if (lens is not null) await ws.SendAsync(Encoding.UTF8.GetBytes("lens:" + lens).AsMemory(), WebSocketMessageType.Text, true, ct).ConfigureAwait(false);
+                    if (keyframe) await ws.SendAsync(message.AsMemory(), WebSocketMessageType.Text, true, ct).ConfigureAwait(false);
                     await Task.Delay(200, ct).ConfigureAwait(false);
                 }
             }
@@ -251,6 +313,63 @@ public sealed partial class RemoteControlHost
         }
 
         public void Dispose() => _signal.Dispose();
+    }
+
+    /// <param name="Wanted">Asked for by a controller and not answered yet.</param>
+    private sealed record LensState(IReadOnlyList<RemoteLens> Lenses, string? Current, string? Wanted, string? Failed);
+
+    private sealed record LensMessage(IReadOnlyList<RemoteLens?>? Lenses, string? Lens, string? Failed);
+
+    private const int MaxLenses = 16, MaxLensMessage = 8 * 1024;
+
+    private IReadOnlyList<RemoteInputInfo> WithLenses(IReadOnlyList<RemoteInputInfo> inputs)
+    {
+        Dictionary<string, LensState> known;
+        lock (_cameras) known = _cameras.ToDictionary(c => _target.BrowserInputRef(c.Key), c => c.Value.Lenses, StringComparer.Ordinal);
+        return [.. inputs.Select(i => known.TryGetValue(i.InputRef, out var l) && l.Lenses.Count > 0
+            ? i with { Lenses = l.Lenses, Lens = l.Wanted ?? l.Current, LensFailed = l.Failed } : i)];
+    }
+
+    /// <summary>The lenses of a sending browser for the PC's own window. Null when it is not sending.</summary>
+    public (IReadOnlyList<RemoteLens> Lenses, string? Lens, string? LensFailed)? LensesOf(string inputRef)
+    {
+        LensState? l;
+        lock (_cameras) l = _cameras.FirstOrDefault(c => _target.BrowserInputRef(c.Key) == inputRef).Value?.Lenses;
+        return l is null ? null : (l.Lenses, l.Wanted ?? l.Current, l.Failed);
+    }
+
+    /// <summary>Asks the browser to send another of its lenses. False when it is not sending or did not tell this lens.</summary>
+    public bool ChooseLens(string inputRef, string lens) => AskLens(inputRef, lens);
+
+    private bool AskLens(string? input, string? lens)
+    {
+        if (string.IsNullOrEmpty(input) || lens is null) return false;
+        CameraSlot? slot;
+        lock (_cameras) slot = _cameras.FirstOrDefault(c => _target.BrowserInputRef(c.Key) == input).Value;
+        if (slot is null || !slot.Ask(lens)) return false;
+        OnTargetChanged();
+        return true;
+    }
+
+    /// <summary>Texts from the page are only lists of its lenses; anything else is ignored.</summary>
+    private void ReadLenses(CameraSlot slot, IBrowserCamera? camera, ReadOnlySpan<byte> text)
+    {
+        if (text.Length > MaxLensMessage) return;
+        LensMessage? m;
+        try { m = JsonSerializer.Deserialize<LensMessage>(text, Json); }
+        catch (JsonException) { return; }
+        if (m?.Lenses is not { Count: <= MaxLenses } told) return;
+        static bool IsId(string? id) => id is { Length: > 0 and <= 8 } && id.All(char.IsAsciiDigit);
+        var lenses = new List<RemoteLens>();
+        foreach (var l in told)
+        {
+            if (l is null || !IsId(l.Id) || lenses.Any(x => x.Id == l.Id)) return;
+            var name = new string([.. (l.Name ?? "").Where(c => !char.IsControl(c))]).Trim();
+            lenses.Add(new(l.Id, name.Length == 0 ? "カメラ" : name.Length > 48 ? name[..48] : name));
+        }
+        string? Known(string? id) => lenses.Any(l => l.Id == id) ? id : null;
+        if (lenses.Find(l => l.Id == m.Lens) is { } now) camera?.Describe(now.Name);
+        if (slot.Report(lenses, Known(m.Lens), IsId(m.Failed) ? m.Failed : null)) OnTargetChanged();
     }
 
     /// <summary>Close codes the page acts on: another tab took over / too many cameras.</summary>
@@ -272,13 +391,14 @@ public sealed partial class RemoteControlHost
         try
         {
             using var ws = await ctx.WebSockets.AcceptWebSocketAsync().ConfigureAwait(false);
-            using var camera = _target.OpenBrowserCamera(e.Id, e.Label, slot.RequestKeyframe);
+            using var camera = _target.OpenBrowserCamera(e.Id, e.Label, slot.RequestKeyframe,
+                mayGoOnAir: e.Person is null || _browsers.RolesOf(e).Roles.HasFlag(BrowserRoles.Control));
             if (camera is null) slot.Close(CloseFull);
             else _log?.LogInformation("remote: camera device={Device} result={Result}", Short(e.Id), "Started");
             var sending = slot.RunAsync(ws);
             try
             {
-                await ReceiveCameraAsync(ws, camera, linked.Token).ConfigureAwait(false);
+                await ReceiveCameraAsync(ws, camera, slot, linked.Token).ConfigureAwait(false);
             }
             finally
             {
@@ -296,10 +416,11 @@ public sealed partial class RemoteControlHost
             {
                 if (_cameras.TryGetValue(e.Id, out var current) && ReferenceEquals(current, slot)) _cameras.Remove(e.Id);
             }
+            OnTargetChanged(); // its lenses are gone
         }
     }
 
-    private static async Task ReceiveCameraAsync(WebSocket ws, IBrowserCamera? camera, CancellationToken ct)
+    private async Task ReceiveCameraAsync(WebSocket ws, IBrowserCamera? camera, CameraSlot slot, CancellationToken ct)
     {
         var buffer = ArrayPool<byte>.Shared.Rent(MaxCameraMessage);
         try
@@ -319,6 +440,7 @@ public sealed partial class RemoteControlHost
                     length += r.Count;
                 }
                 while (!r.EndOfMessage);
+                if (r.MessageType == WebSocketMessageType.Text) ReadLenses(slot, camera, buffer.AsSpan(0, length));
                 if (r.MessageType != WebSocketMessageType.Binary || length < 2) continue;
                 switch (buffer[0])
                 {

@@ -75,6 +75,47 @@ public class InstantSwitchTests
     }
 
     [Fact]
+    public void A_camera_away_for_long_gives_its_room_and_comes_back_into_its_place()
+    {
+        var rig = new Rig();
+        foreach (var i in new[] { A, B, C }) rig.Use(i);
+        rig.Run(1500);
+        rig.Ready.Remove(B);
+        Assert.Equal([A, B, C], rig.Run(9000).Shown.Inputs); // a short break changes nothing
+        var without = rig.Run(1500);
+        Assert.Equal([A, C], without.Shown.Inputs);
+        Assert.Equal(LayoutKind.SplitLeftRight, without.Shown.Layout);
+        Assert.Equal([A, B, C], without.Program.Inputs); // still chosen: numbers stay, its video is still asked for
+        Assert.Equal([A, B, C], without.Preview.Inputs);
+        rig.Ready.Remove(A);
+        Assert.Equal(RectF.Full, rig.Run(11000).Shown.Layers.Single().Dest);
+        rig.Ready.Remove(C);
+        Assert.Equal([A, B, C], rig.Run(11000).Shown.Inputs); // nothing to give the room to
+        rig.Ready.Add(B);
+        Assert.Equal([B], rig.Run(50).Shown.Inputs);
+        rig.Ready.UnionWith([A, C]);
+        var back = rig.Run(50);
+        Assert.Equal([A, B, C], back.Shown.Inputs);
+        Assert.Same(back.Program, back.Shown);
+    }
+
+    [Fact]
+    public void Leaving_out_a_camera_keeps_the_crop_of_the_others_and_a_chosen_layout()
+    {
+        var rig = new Rig();
+        rig.Do(r => new SetLayoutCommand(r, CommandSource.Desktop, LayoutKind.MainPlusSub));
+        foreach (var i in new[] { A, B, C }) rig.Use(i);
+        rig.Do(r => new AdjustInputCommand(r, CommandSource.Desktop, C, new RectF(0, 0, 0.5f, 0.5f), null));
+        rig.Run(1500);
+        rig.Ready.Remove(A);
+        var s = rig.Run(11000).Shown;
+        Assert.Equal(LayoutKind.MainPlusSub, s.Layout);
+        Assert.Equal([B, C], s.Inputs);
+        Assert.Equal(0.75f, s.Layers[0].Dest.W);
+        Assert.Equal(0.5f, s.Layers[1].Source.W);
+    }
+
+    [Fact]
     public void Arrivals_only_fill_free_places_and_a_manual_fifth_replaces_the_oldest()
     {
         var rig = new Rig();
@@ -99,6 +140,30 @@ public class InstantSwitchTests
         rig.Do(r => new SetLayoutCommand(r, CommandSource.Desktop, null));
         Assert.Equal([A, B, C], rig.Sw.Snapshot().Preview.Inputs);
         Assert.True(rig.Sw.Snapshot().AutoLayout);
+    }
+
+    [Fact]
+    public void Reordering_swaps_the_pictures_but_not_the_places()
+    {
+        var rig = new Rig();
+        var crop = new RectF(0, 0, 0.5f, 0.5f);
+        foreach (var i in new[] { A, B, C }) rig.Use(i);
+        rig.Do(r => new AdjustInputCommand(r, CommandSource.Desktop, A, crop, null));
+        rig.Do(r => new SetLayoutCommand(r, CommandSource.Desktop, LayoutKind.PictureInPicture)); // C waits aside
+        var places = rig.Sw.Snapshot().Preview.Layers.Select(l => (l.Dest, l.Border)).ToList();
+        rig.Do(r => new ReorderInputsCommand(r, CommandSource.Desktop, [C, B, D, A]));
+        var after = rig.Sw.Snapshot().Preview;
+        Assert.Equal([B, A], after.Inputs); // the waiting one does not push in
+        Assert.Equal(places, after.Layers.Select(l => (l.Dest, l.Border)));
+        Assert.Equal([RectF.Full, crop], after.Layers.Select(l => l.Source)); // the cut goes with its camera
+        Assert.Equal(LayoutKind.PictureInPicture, after.Layout);
+        Assert.Equal([B, A], rig.Run(1500).Program.Inputs);
+
+        var version = rig.Sw.Snapshot().StateVersion;
+        rig.Do(r => new ReorderInputsCommand(r, CommandSource.Desktop, [B, D, A])); // nothing used changes places
+        Assert.Equal(version, rig.Sw.Snapshot().StateVersion);
+        rig.Do(r => new SetLayoutCommand(r, CommandSource.Desktop, null));
+        Assert.Equal([B, A, C], rig.Sw.Snapshot().Preview.Inputs);
     }
 
     [Fact]

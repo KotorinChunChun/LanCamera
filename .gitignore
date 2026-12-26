@@ -11,5 +11,6 @@ TestResults/
 *.VC.db
 *.VC.opendb
 .dotnet-cli/
+sharepoint/src/generated/
 /dev/history/*/logs/
 *.log

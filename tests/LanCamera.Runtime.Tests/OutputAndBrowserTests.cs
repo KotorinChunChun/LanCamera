@@ -36,6 +36,34 @@ public sealed class OutputAndBrowserTests : IDisposable
     private static InputRef[] Program(LanCameraNode n) => [.. n.Switcher!.Snapshot().Program.Inputs];
     private static int Users(LanCameraNode n, string key) => n.Sources.Find(key)!.Users;
 
+    [Fact]
+    public async Task Stop_blocks_browser_program_tiles_and_zoom_until_resume()
+    {
+        await using var node = await StartAsync();
+        var input = new InputRef(node.Identity.DeviceId, "test-1");
+        Use(node, input);
+        using var bridge = new RemoteBridge(node);
+        var video = bridge.Video!;
+        using var program = video.WatchProgram();
+        using var tiles = video.WatchInputs(null);
+        bool Pictures() => video.Program(0) is not null && video.Input(input.ToString(), false, 0) is not null
+            && video.Input(input.ToString(), true, 0) is not null;
+        await Until(() => Program(node).Contains(input) && Pictures(), "browser receives all picture types");
+        Assert.True(node.SendingBrowserVideo);
+        node.StopAllSending();
+        Assert.False(node.SendingBrowserVideo);
+        Assert.Null(video.Program(0));
+        Assert.Null(video.Input(input.ToString(), false, 0));
+        Assert.Null(video.Input(input.ToString(), true, 0));
+        Assert.Contains(input, Program(node)); // the local scene must stay intact
+        node.ResumeSending();
+        await Until(Pictures, "browser recovers without registering again");
+        tiles.Dispose();
+        Assert.True(node.SendingBrowserVideo);
+        program.Dispose();
+        Assert.False(node.SendingBrowserVideo);
+    }
+
     private static byte[] Picture(byte shade = 120)
     {
         var bgra = new byte[320 * 180 * 4];
@@ -91,6 +119,25 @@ public sealed class OutputAndBrowserTests : IDisposable
     }
 
     [Fact]
+    public async Task Viewing_one_camera_captures_only_that_one()
+    {
+        await using var n = await StartAsync();
+        var one = n.LocalInput("test-1");
+        using (n.BeginViewing(one))
+        {
+            await Until(() => { using var f = n.AcquireView(one, 0, out _); return f is not null; }, "its picture");
+            Assert.Equal((1, 0), (Users(n, "test-1"), Users(n, "test-2")));
+            using (n.BeginViewing(one)) { }
+            using (n.BeginViewing(new InputRef("nobody", "x"))) await Task.Delay(200);
+            Assert.Equal((1, 0), (Users(n, "test-1"), Users(n, "test-2")));
+            using (n.BeginViewing()) await Until(() => Users(n, "test-2") == 1, "all");
+            await Until(() => Users(n, "test-2") == 0, "one again");
+            Assert.Equal(1, Users(n, "test-1"));
+        }
+        await Until(() => Users(n, "test-1") == 0, "released");
+    }
+
+    [Fact]
     public async Task A_sender_only_pc_captures_for_its_tiles_too()
     {
         await using var n = await StartAsync(p => p with { Role = NodeRole.Sender });
@@ -107,6 +154,7 @@ public sealed class OutputAndBrowserTests : IDisposable
         var pin = a.OpenPairing(TimeSpan.FromMinutes(1)).Pin;
         using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(20));
         await b.PairWithAsync("127.0.0.1", a.ControlEndPoint!.Port, pin, cts.Token);
+        b.SetReceiving(a.Identity.DeviceId, true);
         await Until(() => b.Peers().Any(p => p.Connected), "connected");
         await Task.Delay(300);
         Assert.Empty(b.Inputs()); // 配信 is off by default: not even offered
@@ -138,7 +186,76 @@ public sealed class OutputAndBrowserTests : IDisposable
         cam.PushJpeg(Picture());
         await Until(() => n.BrowserInputs()[0].Receiving, "received");
         Assert.Empty(n.Switcher!.Snapshot().Preview.Inputs);
-        Assert.Equal("スマホ（ブラウザー）", n.Inputs().Single(i => i.Kind == InputKind.Browser).Name);
+        string Name() => n.Inputs().Single(i => i.Kind == InputKind.Browser).Name;
+        Assert.Equal("スマホ（ブラウザー）", Name());
+        cam.Describe("背面カメラ");
+        Assert.Equal("スマホ 背面カメラ（ブラウザー）", Name());
+        Assert.Equal($"{n.Profile.Name} T1（この端末）", n.Inputs()[0].Name);
+        Assert.Equal($"{n.Profile.Name} T1", new RemoteBridge(n).Inputs()[0].Name); // on a phone "this device" is the phone
+    }
+
+    [Fact]
+    public async Task Order_of_the_list_is_kept_and_the_used_cameras_follow_it()
+    {
+        List<string> saved;
+        var phone = LanCameraNode.BrowserInputRef("one");
+        await using (var n = await StartAsync(p => p with { AutoUseReceived = false }))
+        {
+            var (a, b) = (n.LocalInput("test-1"), n.LocalInput("test-2"));
+            InputRef[] Listed() => [.. n.Inputs().Select(i => i.Input)];
+            using var cam = n.OpenBrowserCamera("one", "スマホ", () => { })!;
+            Assert.Equal([a, b, phone], Listed());
+            Use(n, a);
+            Use(n, b);
+            await Until(() => Program(n).SequenceEqual([a, b]), "both used");
+            Assert.True(n.MoveInput(phone, a)); // not used: the output stays
+            Assert.Equal([phone, a, b], Listed());
+            Assert.Equal([a, b], n.Switcher!.Snapshot().Preview.Inputs);
+            Assert.True(n.MoveInput(b, a));
+            Assert.Equal([phone, b, a], Listed());
+            await Until(() => Program(n).SequenceEqual([b, a]), "places follow");
+            Assert.True(n.MoveInput(phone, null));
+            Assert.Equal([b, a, phone], Listed());
+            Assert.False(n.MoveInput(new InputRef("nobody", "x"), a));
+            Assert.False(n.MoveInput(a, new InputRef("nobody", "x")));
+            Assert.Equal([b, a, phone], Listed());
+            saved = n.Profile.InputOrder;
+        }
+        await using (var n = await StartAsync(p => p with { AutoUseReceived = false, InputOrder = saved }))
+        {
+            var (a, b) = (n.LocalInput("test-1"), n.LocalInput("test-2"));
+            Assert.Equal([b, a], n.Inputs().Select(i => i.Input)); // the phone is away
+            Assert.True(n.MoveInput(a, b));
+            using var cam = n.OpenBrowserCamera("one", "スマホ", () => { })!;
+            using var other = n.OpenBrowserCamera("two", "別のスマホ", () => { })!;
+            Assert.Equal([a, b, phone, LanCameraNode.BrowserInputRef("two")], n.Inputs().Select(i => i.Input)); // back in its place, a new one at the end
+        }
+    }
+
+    [Fact]
+    public async Task Used_cameras_are_listed_by_number_and_keep_their_names_over_a_restart()
+    {
+        var phone = LanCameraNode.BrowserInputRef("one");
+        await using (var n = await StartAsync(p => p with { AutoUseReceived = false }))
+        {
+            var (a, b) = (n.LocalInput("test-1"), n.LocalInput("test-2"));
+            using var cam = n.OpenBrowserCamera("one", "会社のiPhone", () => { })!;
+            cam.Describe("背面カメラ");
+            Use(n, phone);
+            Use(n, a);
+            // The places of used cameras are filled by number; the unused one between them stays.
+            Assert.Equal([phone, b, a], n.Inputs().Select(i => i.Input));
+            Assert.True(n.MoveInput(b, phone)); // as seen in the list
+            Assert.Equal([b, phone, a], n.Inputs().Select(i => i.Input));
+            Assert.Equal([phone, a], n.Switcher!.Snapshot().Preview.Inputs);
+        }
+        await using (var n = await StartAsync(p => p with { AutoUseReceived = false }))
+        {
+            Assert.Equal("会社のiPhone 背面カメラ（ブラウザー）", n.Inputs().Single(i => i.Input == phone).Name);
+            using var cam = n.OpenBrowserCamera("one", "会社のiPhone", () => { })!;
+            cam.Dispose(); // gone again before it told its camera
+            Assert.Equal("会社のiPhone 背面カメラ（ブラウザー）", n.Inputs().Single(i => i.Input == phone).Name);
+        }
     }
 
     [Fact]
