@@ -72,7 +72,7 @@ public enum LocalSourceStatus
 }
 
 /// <summary>
-/// One local input (physical camera or test generator), opened at most once and shared by the local
+/// One local input (physical camera, selected screen or test generator), opened at most once and shared by the local
 /// compositor and every network encoder (design 2: 提案3, imp 2 境界).
 /// </summary>
 public sealed class LocalSource : IFrameFeed, IDisposable
@@ -254,7 +254,7 @@ public sealed class LocalSourceManager : IDisposable
     {
         lock (_gate)
         {
-            if (allowed) _allowedCameraKeys.Add(key); else _allowedCameraKeys.Remove(key);
+            if (allowed && !CameraKeys.IsScreenKey(key)) _allowedCameraKeys.Add(key); else _allowedCameraKeys.Remove(key);
             if (_sources.TryGetValue(key, out var s)) s.Descriptor = s.Descriptor with { ExplicitlyAllowed = allowed };
         }
         SourcesChanged?.Invoke();
@@ -327,6 +327,27 @@ public sealed class LocalSourceManager : IDisposable
         }
         SourcesChanged?.Invoke();
         return s;
+    }
+
+    internal void AddScreen(LocalSource source)
+    {
+        lock (_gate)
+        {
+            if (_sources.Values.Any(s => s.Descriptor.Origin == InputOrigin.ScreenCapture))
+                throw new InvalidOperationException("画面共有は既に開始されています。");
+            _sources.Add(source.Key, source);
+        }
+        SourcesChanged?.Invoke();
+    }
+
+    internal void RemoveScreen(LocalSource source)
+    {
+        lock (_gate)
+        {
+            source.Enabled = false;
+            _sources.Remove(source.Key);
+        }
+        SourcesChanged?.Invoke();
     }
 
     // Format index -1: the native capture makes the automatic format choice (ChooseFormat in cap_device_classify.h,

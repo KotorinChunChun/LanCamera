@@ -240,7 +240,7 @@ public sealed partial class RemoteControlHost : IAsyncDisposable
         res.Headers["Referrer-Policy"] = "no-referrer";
         res.Headers["X-Frame-Options"] = "DENY";
         res.Headers["Cache-Control"] = "no-store";
-        res.Headers["Permissions-Policy"] = "camera=(self), microphone=(), geolocation=()";
+        res.Headers["Permissions-Policy"] = "camera=(self), display-capture=(self), microphone=(), geolocation=()";
         res.Headers["Content-Security-Policy"] =
             "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
@@ -261,7 +261,7 @@ public sealed partial class RemoteControlHost : IAsyncDisposable
                 return;
             case "/publish":
                 if (!RequireGet(ctx)) return;
-                res.Headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()";
+                res.Headers["Permissions-Policy"] = "camera=(), display-capture=(), microphone=(), geolocation=()";
                 await ServeResourceAsync(ctx, "publish.html", "text/html; charset=utf-8").ConfigureAwait(false);
                 return;
             case "/publish.js":

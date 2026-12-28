@@ -1,6 +1,6 @@
 #requires -Version 7
 <#
-Main window end to end on this PC (v0.1.16): the real App plus one sending test node, loopback only.
+Main window end to end on this PC (v0.1.17): the real App plus one sending test node, loopback only.
 Works through UI Automation patterns (no mouse, no keyboard, no screen capture) with a throwaway profile.
 Usage: pwsh tools/Test-AppWindow.ps1 [-App EXE] [-KeepImage PNG]     Needs a Release build.
 #>
@@ -226,8 +226,10 @@ try {
     $null = Until 'back' { (Tile '別室 X1') -and -not (FindLike '*：相手の配信がオフです*') }
 
     # The compact view shares selection with the normal studio.
+    Check '画面を追加できる' (Shown '画面を追加')
     Press '簡易表示'
     Check '簡易表示で会議出力の状態を表示' ([bool](Until 'simple' { (Shown '詳細操作') -and (Shown '使用するカメラ') -and (FindLike '*試験用*会議*') }))
+    Check '簡易表示でも画面を追加できる' (Shown '画面を追加')
     Press '選択 画面試験 自席1（この端末）'
     Check '簡易表示でカメラを変更し、映像の状態を表示' ([bool](Until 'input' { FindLike '*自席1*映像受信中*' }))
     if ($KeepImage) { Start-Sleep -Milliseconds 650; Picture (Root) ($KeepImage -replace '\.png$', '-meeting.png') }

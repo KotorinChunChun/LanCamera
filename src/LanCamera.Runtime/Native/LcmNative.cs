@@ -13,6 +13,7 @@ internal static unsafe partial class Lcm
 
     public const uint FlagPhysicalCapture = 0x0001;
     public const uint FlagTestPattern = 0x0002;
+    public const uint FlagScreenCapture = 0x0004;
     public const uint FlagDecoded = 0x0010;
     public const uint FlagComposited = 0x0020;
     public const uint FlagPlaceholder = 0x0040;

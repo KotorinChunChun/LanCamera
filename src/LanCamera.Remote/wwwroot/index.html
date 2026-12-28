@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="referrer" content="no-referrer">
-<title>ブラウザー操作 - LanCamera - v0.1.16</title>
+<title>ブラウザー操作 - LanCamera - v0.1.17</title>
 <link rel="stylesheet" href="/app.css">
 <script src="/app.js" defer></script>
 </head>
@@ -32,11 +32,12 @@
   <p id="msg" class="msg" role="status"></p>
 
   <main id="choose" class="view narrow" hidden>
-    <button id="asCam" class="choice" type="button">カメラとして使う</button>
+    <button id="asCam" class="choice" type="button">カメラ・画面を送る</button>
     <button id="asCtl" class="choice" type="button">コントローラーとして使う</button>
   </main>
 
   <main id="ctl" class="view" hidden>
+    <button id="endDisplay" class="stop" type="button" hidden>画面共有を停止（共有中は映像の受信を休止）</button>
     <section id="main" class="main">
       <button class="fold" type="button" data-fold="main" aria-expanded="true">本番</button>
       <div class="frame pg"><canvas id="program" width="640" height="360"></canvas><span class="tag">本番</span><span id="tr" class="tr" hidden>切替中</span><span id="pgLost" class="signal" hidden></span></div>
@@ -60,6 +61,11 @@
   </main>
 
   <main id="cam" class="view narrow" hidden>
+    <div id="displayChoice">
+      <button id="shareDisplay" type="button">画面・ウィンドウを共有</button>
+      <p id="displayHelp">選ぶと映像のみ送信します。受信側の設定により本番に出ます。画面全体を選ぶと通知なども映ります。</p>
+    </div>
+    <p id="displayAir" role="status" hidden>本番に出ています</p>
     <div id="offer" hidden>
       <p>使うカメラ（外すと相手から選べません）</p>
       <div id="lenses"></div>

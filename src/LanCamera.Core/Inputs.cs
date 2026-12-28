@@ -28,6 +28,7 @@ public enum InputOrigin
     Composited,
     VirtualCameraOutput,
     Unknown,
+    ScreenCapture,
 }
 
 /// <summary>Classification of a capture device (mirrors LCM_DEVICE_KIND_*).</summary>
@@ -55,7 +56,7 @@ public sealed record SendDecision(bool Allowed, string Reason)
 }
 
 /// <summary>
-/// Signal-loop prevention: the only things that may be sent are explicitly allowed physical cameras
+/// Signal-loop prevention: the only things that may be sent are explicitly allowed physical cameras, user-picked screens
 /// and (in test builds/profiles) the synthetic test generator. Received, composited, virtual-camera
 /// and unknown-origin frames are never sendable. Checked at enumeration, settings restore, reconnect
 /// and immediately before sending.
@@ -72,6 +73,10 @@ public static class SendPolicy
                 if (string.IsNullOrEmpty(source.HardwareKey)) return SendDecision.Deny("no-hardware-key");
                 if (!source.ExplicitlyAllowed) return SendDecision.Deny("not-allowed-by-user");
                 return SendDecision.Ok;
+            case InputOrigin.ScreenCapture:
+                if (!CameraKeys.IsScreenKey(source.CameraKey) || source.Kind != CameraKind.Unknown ||
+                    source.HardwareKey.Length != 0) return SendDecision.Deny("invalid-screen-source");
+                return source.ExplicitlyAllowed ? SendDecision.Ok : SendDecision.Deny("not-allowed-by-user");
             case InputOrigin.TestGenerator:
                 if (!testGeneratorsAllowed) return SendDecision.Deny("test-generator-disabled");
                 return source.ExplicitlyAllowed ? SendDecision.Ok : SendDecision.Deny("not-allowed-by-user");
@@ -106,6 +111,9 @@ public static partial class CameraKeys
     public static string ForTest(int index) => "test-" + index.ToString(CultureInfo.InvariantCulture);
 
     public static bool IsTestKey(string key) => key.StartsWith("test-", StringComparison.Ordinal);
+
+    public static bool IsScreenKey(string key) => key.StartsWith("screen-", StringComparison.Ordinal)
+        && Guid.TryParseExact(key.AsSpan(7), "N", out _);
 
     public static string Sanitize(string text) => NonAlnum().Replace(text.ToLowerInvariant(), "-").Trim('-');
 }

@@ -71,6 +71,7 @@ LCM_API void LCM_CALL lcm_last_error_message(wchar_t* buffer, int32_t capacity);
 // ---------------------------------------------------------------------------
 #define LCM_FRAME_FLAG_PHYSICAL_CAPTURE 0x0001u // produced by a physical camera capture
 #define LCM_FRAME_FLAG_TEST_PATTERN     0x0002u // produced by the test pattern generator
+#define LCM_FRAME_FLAG_SCREEN_CAPTURE   0x0004u // user-selected Windows capture surface
 #define LCM_FRAME_FLAG_DECODED          0x0010u // sticky: decoded from network
 #define LCM_FRAME_FLAG_COMPOSITED       0x0020u // sticky: output of the compositor
 #define LCM_FRAME_FLAG_PLACEHOLDER      0x0040u // "接続待ち" substitute image

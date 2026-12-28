@@ -288,7 +288,7 @@ internal sealed class SettingsBuilder(MainWindow owner, NodeHost host, StackPane
             }
         }
 
-        var cams = _node.Sources.Sources;
+        var cams = _node.Sources.Sources.Where(s => s.Descriptor.Origin != InputOrigin.ScreenCapture).ToList();
         // Rows stay while the numbers change: a tick must not be lost between press and release.
         var csig = string.Join("|", cams.Select(c => c.Key + c.Enabled));
         if (csig != _camSig)

@@ -10,7 +10,7 @@ namespace LanCamera.App;
 [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1001", Justification = "WPF Application lifetime; disposed in Quit().")]
 public partial class App : Application
 {
-    public const string Version = "v0.1.16";
+    public const string Version = "v0.1.17";
     private Mutex? _single;
     private EventWaitHandle? _showRequest;
     private RegisteredWaitHandle? _showWait;
@@ -134,7 +134,7 @@ public partial class App : Application
             await _host.StartAsync();
             if (_host.SharePoint is { } link) _page = new SharePointPage(_host, link, data);
             _main = new MainWindow(_host, data, _page);
-            _tray = new TrayIcon(_node, ShowMain, StopSending, Quit);
+            _tray = new TrayIcon(_node, ShowMain, StopSending, Quit, _main.StopScreenShare);
             Microsoft.Win32.SystemEvents.PowerModeChanged += PowerChanged;
             _changeRole = next => ChangeRoleAsync(data, test, next);
             if (!background || _showAfterStart || _node.IsDisplay) _main.Show();
@@ -239,7 +239,11 @@ public partial class App : Application
         base.OnSessionEnding(e);
     }
 
-    private void StopSending() => _node?.StopAllSending();
+    private void StopSending()
+    {
+        _main?.StopScreenShare();
+        _node?.StopAllSending();
+    }
 
     private void PowerChanged(object sender, Microsoft.Win32.PowerModeChangedEventArgs e)
     {

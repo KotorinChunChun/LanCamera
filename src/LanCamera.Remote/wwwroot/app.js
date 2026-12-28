@@ -115,7 +115,7 @@ function lanCameraPage(env) {
   }
   /** The controller opens only after a yes; without it the screen stays as it was. */
   function openControl() { if (!control) ask(true); else if (tab !== "ctl") selectTab("ctl"); }
-  function openCamera() { lock(); selectTab("cam"); camera.prepare(); }
+  function openCamera() { lock(); selectTab("cam"); camera.prepareIfAllowed(true); }
   function ask(on) {
     $("ask").hidden = !on;
     if (on) $("askYes").focus();
@@ -142,7 +142,7 @@ function lanCameraPage(env) {
     $("asCtl").hidden = !s.canControl;
     $("asCam").hidden = !s.canCamera;
     if (!s.canCamera) camera.stop();
-    if (view === "cam") camera.prepareIfAllowed();
+    if (view === "cam") { camera.controls(); camera.prepareIfAllowed(); }
     $("tabs").hidden = !(view && s.canControl && s.canCamera);
     $("tabCtl").className = view === "ctl" ? "on" : "";
     $("tabCam").className = view === "cam" ? "on" : "";
@@ -166,6 +166,7 @@ function lanCameraPage(env) {
     // Told also to a device that is only a camera and sees nothing of the program.
     const air = !!s.selfOnAir;
     $("selfAir").hidden = !air;
+    $("displayAir").hidden = !air || !camera.sharing();
     $("selfFrame").classList.toggle("pg", air);
     renderLayouts(s);
     renderTiles(s);
@@ -502,7 +503,7 @@ function lanCameraPage(env) {
     const open_ = (group) => !$(group).classList.contains("folded");
     /** Only what is on the screen is asked for. */
     function wish() {
-      const on = !!state && state.canControl && state.hasVideo && control && !document.hidden && !$("ctl").hidden;
+      const on = !!state && state.canControl && state.hasVideo && control && !camera.sharing() && !document.hidden && !$("ctl").hidden;
       const program = on && open_("main") && !zoom;
       return { program, preview: program && !$("planned").hidden, tiles: on && mode !== "list" && open_("cameras"), large: on && zoom ? zoom.ref : "" };
     }
@@ -910,25 +911,37 @@ function lanCameraPage(env) {
     let stream = null, session = 0, ws = null, encoder = null, reader = null, wake = null;
     let wantKey = true, lastKey = 0, lastFrame = 0, jpegBusy = false, h264 = false, devices = [], sent = 0;
     let live = false, changing = false, queued = null; // live: from start to stop, also while the lens changes
+    let display = false, picking = false, heartbeat = 0;
+    const canDisplay = () => window.isSecureContext && typeof navigator.mediaDevices?.getDisplayMedia === "function";
+    const displayHint = $("displayHelp").textContent;
 
     function say(text, ok) { $("camMsg").textContent = text || ""; $("camMsg").className = ok ? "msg ok" : "msg"; }
     function controls() {
       const on = !!stream;
-      $("start").hidden = on;
+      $("start").hidden = on || picking;
+      $("displayChoice").hidden = on;
+      $("shareDisplay").disabled = opening || picking || !canDisplay();
+      $("shareDisplay").textContent = picking ? "共有する画面を選択中…" : "画面・ウィンドウを共有";
+      $("displayHelp").textContent = !window.isSecureContext ? "画面共有には HTTPS で接続してください。" :
+        canDisplay() ? displayHint : "このブラウザーでは画面を共有できません。対応する Safari または PC のブラウザーで開いてください。";
+      $("stop").textContent = display ? "画面共有を停止" : picking ? "選択を取り消す" : "送信を停止";
+      $("live").textContent = display ? "画面共有中" : "送信中";
+      $("endDisplay").hidden = !display;
+      $("displayAir").hidden = !display || !state?.selfOnAir;
       $("start").textContent = known ? "送信を開始" : "カメラを許可する";
       $("start").disabled = opening || (known && usable().length === 0);
-      $("stop").hidden = !on;
+      $("stop").hidden = !on && !picking;
       $("live").hidden = !on;
-      $("selfFrame").hidden = !on;
-      $("offer").hidden = !known;
+      $("selfFrame").hidden = !on || display;
+      $("offer").hidden = !known || display || picking;
       $("cam").classList.toggle("sending", on);
       ticks();
-      if (known && !live && !opening) {
+      if (known && !live && !opening && !picking) {
         if (!usable().length) say(NONE);
         else if ($("camMsg").textContent === NONE) say("");
       }
-      $("deviceRow").hidden = usable().length < 2 || (!on && !known);
-      $("flip").hidden = !on || usable().length < 2 || !/iPhone|iPad|Android/.test(deviceName());
+      $("deviceRow").hidden = display || picking || usable().length < 2 || (!on && !known);
+      $("flip").hidden = display || !on || usable().length < 2 || !/iPhone|iPad|Android/.test(deviceName());
     }
     // Sending this app's own output back would make a picture-in-picture loop.
     const ours = (label) => /LanCamera/i.test(label || "");
@@ -1026,10 +1039,17 @@ function lanCameraPage(env) {
     }
     let looked = false;
     /** The camera screen came up without a press: the browser must not ask out of the blue. */
-    async function prepareIfAllowed() {
-      if (looked || known || live) return;
+    async function prepareIfAllowed(refresh = false) {
+      if ((!refresh && looked) || live || picking || opening) return;
       looked = true;
-      try { if ((await navigator.permissions.query({ name: "camera" })).state === "granted") await prepare(); } catch { /* the button is there */ }
+      const mine = session;
+      try {
+        if ((await navigator.permissions.query({ name: "camera" })).state !== "granted" || mine !== session || opening) return;
+        await list(); // Do not open the physical camera just to offer screen sharing.
+        if (mine !== session) return;
+        known = devices.some((d) => d.deviceId);
+        controls();
+      } catch { /* the permission button is there */ }
     }
     if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) navigator.mediaDevices.addEventListener("devicechange", () => { if (known && !opening) list().then(controls).catch(() => { }); });
     const size = { width: { ideal: 1920 }, height: { ideal: 1080 }, // more than is sent, so that zooming stays sharp
@@ -1114,7 +1134,41 @@ function lanCameraPage(env) {
       return { open, close, cut: () => own ? 1 : level };
     })();
 
+    async function shareDisplay() {
+      if (!canDisplay() || !state?.canCamera || live || picking || opening) return;
+      const mine = ++session;
+      picking = true;
+      controls();
+      say("");
+      try {
+        // Keep the user gesture. The browser always selects and authorizes the surface.
+        const s = await navigator.mediaDevices.getDisplayMedia({
+          video: { frameRate: { ideal: 30, max: 30 } }, audio: false,
+          selfBrowserSurface: "exclude", surfaceSwitching: "exclude",
+        });
+        const track = s.getVideoTracks()[0];
+        if (mine !== session || !state?.canCamera || !track || track.readyState !== "live" || ours(track.label)) {
+          s.getTracks().forEach((t) => t.stop());
+          if (mine === session) say("LanCamera 以外のウィンドウまたは画面を選んでください。");
+          return;
+        }
+        picking = false;
+        display = true;
+        viewer.update();
+        offered = [];
+        stream = s;
+        await attach();
+      } catch (e) {
+        if (mine !== session) return;
+        stop();
+        say(e.name === "NotAllowedError" || e.name === "AbortError" ? "画面は共有されていません。共有するにはもう一度選択してください。" :
+          "画面を取得できません。ブラウザーやOSの画面共有の許可を確認してください。");
+      } finally {
+        if (mine === session) { picking = false; controls(); }
+      }
+    }
     async function start() {
+      if (picking || opening || live || !state?.canCamera) return;
       if (!known) return prepare();
       const id = $("device").value;
       stop();
@@ -1142,11 +1196,17 @@ function lanCameraPage(env) {
     async function attach() {
       const mine = session, track = stream.getVideoTracks()[0];
       live = true;
-      track.addEventListener("ended", () => { if (mine === session && !changing) { stop(); say("カメラが切断されました"); } });
+      track.addEventListener("ended", () => {
+        if (mine !== session || (!display && changing)) return;
+        const message = display ? "画面共有を終了しました" : "カメラが切断されました";
+        stop(); say(message);
+      });
       video.srcObject = stream;
       video.play().catch(() => { });
-      lens.open(track);
-      await list().catch(() => { });
+      if (!display) {
+        lens.open(track);
+        await list().catch(() => { });
+      }
       if (mine !== session) return;
       controls();
       tell();
@@ -1155,6 +1215,14 @@ function lanCameraPage(env) {
       keepAwake();
       connect();
       clock(mine, track);
+      if (display) {
+        // Static slides can stop producing frame events. Refresh at low rate, even after reconnect.
+        heartbeat = setInterval(() => {
+          if (mine !== session) return;
+          if (track.readyState !== "live") { stop(); return; }
+          if (performance.now() - lastFrame > 300 && video.readyState >= 2) frame(video, video.videoWidth, video.videoHeight);
+        }, 350);
+      }
     }
 
     // The PC learns numbers and names only, not the browser's device ids.
@@ -1163,6 +1231,10 @@ function lanCameraPage(env) {
     const currentId = () => stream ? stream.getVideoTracks()[0].getSettings().deviceId : undefined;
     function tell(failed) {
       if (!ws || ws.readyState !== 1 || !stream) return;
+      if (display) {
+        ws.send(JSON.stringify({ lenses: [{ id: "0", name: "画面共有" }], lens: "0" }));
+        return;
+      }
       const now = currentId();
       ws.send(JSON.stringify({ lenses: usable().slice(0, 16).map((d) => ({ id: numberOf(d.deviceId), name: nameOf(d) })),
         lens: now ? numberOf(now) : null, failed: failed || null }));
@@ -1170,7 +1242,7 @@ function lanCameraPage(env) {
 
     /** Another lens without ending the connection. The new one is opened first; where only one can be open, the old one is closed and tried again. */
     async function change(choice, number) {
-      if (!live) return;
+      if (!live || display) return;
       if (changing) { queued = [choice, number]; return; }
       const mine = session, old = stream.getVideoTracks()[0], back = currentId();
       if (choice.deviceId.exact === back) { tell(); return; }
@@ -1211,6 +1283,7 @@ function lanCameraPage(env) {
       }
     }
     function changeTo(number) {
+      if (display) return;
       const d = usable().find((x) => numbers.get(x.deviceId) === number);
       if (d) change({ deviceId: { exact: d.deviceId } }, number); else tell(number);
     }
@@ -1229,8 +1302,9 @@ function lanCameraPage(env) {
       const s = ws = new WebSocket(socketUrl("/ws/camera"));
       s.binaryType = "arraybuffer";
       let opened = false;
-      s.onopen = () => { opened = true; wantKey = true; sent = 0; say("接続しました", true); tell(); };
+      s.onopen = () => { if (ws !== s) return; opened = true; wantKey = true; sent = 0; say("接続しました", true); tell(); };
       s.onmessage = (e) => {
+        if (ws !== s) return;
         if (e.data === "keyframe") wantKey = true;
         else if (typeof e.data === "string" && e.data.startsWith("lens:")) changeTo(e.data.slice(5));
       };
@@ -1240,24 +1314,29 @@ function lanCameraPage(env) {
         if (e.code === 4001) { stop(); say("別の画面で送信を始めたため、ここでは停止しました"); return; }
         if (e.code === 4002) { stop(); say("PCで受け取れるブラウザーのカメラが上限に達しています"); return; }
         say("再接続中…");
+        const generation = session;
         if (!opened) await load(); // registration or permission may have changed
-        setTimeout(() => { if (live) connect(); }, 1500);
+        setTimeout(() => { if (live && generation === session) connect(); }, 1500);
       };
     }
 
     // One tick per camera frame. The frame reader also runs in a background tab of a PC, the video callback does not.
     async function clock(mine, track) {
       if (typeof MediaStreamTrackProcessor !== "undefined") {
-        const r = reader = new MediaStreamTrackProcessor({ track }).readable.getReader();
         try {
+          const r = reader = new MediaStreamTrackProcessor({ track }).readable.getReader();
           while (mine === session) {
             const { value, done } = await r.read();
             if (done) return;
-            if (mine === session) frame(document.hidden ? value : video, document.hidden ? value.displayWidth : video.videoWidth, document.hidden ? value.displayHeight : video.videoHeight);
-            value.close();
+            try {
+              if (mine === session) {
+                if (display || document.hidden) frame(value, value.displayWidth, value.displayHeight);
+                else frame(video, video.videoWidth, video.videoHeight);
+              }
+            } finally { value.close(); }
           }
-        } catch { /* reader was cancelled */ }
-        return;
+        } catch { /* cancelled or unsupported: fall back to video below */ }
+        if (mine !== session) return;
       }
       const tick = () => {
         if (mine !== session) return;
@@ -1270,6 +1349,7 @@ function lanCameraPage(env) {
 
     function frame(source, w, h) {
       const now = performance.now();
+      if (display && stream.getVideoTracks()[0].muted) return;
       if (!w || !h || !ws || ws.readyState !== 1 || ws.bufferedAmount > 256 * 1024) return;
       if (now - lastFrame < (h264 ? 28 : 66)) return;
       if (h264 ? encoder && encoder.encodeQueueSize > 2 : jpegBusy) return;
@@ -1298,7 +1378,7 @@ function lanCameraPage(env) {
       m[0] = type;
       m.set(bytes, 1);
       ws.send(m);
-      if (sent++ === 0) say("送信中", true);
+      if (sent++ === 0) say(display ? "画面共有中（音声なし）" : "送信中", true);
     }
     function encode(now) {
       try {
@@ -1329,7 +1409,12 @@ function lanCameraPage(env) {
       const mine = session;
       jpegBusy = true;
       canvas.toBlob(async (blob) => {
-        try { if (blob && mine === session) push(JPEG, new Uint8Array(await blob.arrayBuffer())); }
+        try {
+          if (blob && mine === session) {
+            const bytes = new Uint8Array(await blob.arrayBuffer());
+            if (mine === session) push(JPEG, bytes);
+          }
+        }
         finally { jpegBusy = false; }
       }, "image/jpeg", 0.75);
     }
@@ -1343,6 +1428,8 @@ function lanCameraPage(env) {
 
     function release() {
       session++;
+      clearInterval(heartbeat);
+      display = picking = false;
       if (reader) reader.cancel().catch(() => { });
       reader = null;
       if (encoder && encoder.state !== "closed") encoder.close();
@@ -1352,6 +1439,7 @@ function lanCameraPage(env) {
       lens.close();
     }
     function stop() {
+      const wasDisplay = display;
       live = false;
       queued = null;
       release();
@@ -1361,6 +1449,7 @@ function lanCameraPage(env) {
       say("");
       choices();
       controls();
+      if (wasDisplay) viewer.update();
     }
     /** To the other side of the device, among the offered cameras only: by what the browser tells, else by the name, else the next one. */
     function flip() {
@@ -1375,7 +1464,9 @@ function lanCameraPage(env) {
       if (to) change({ deviceId: { exact: to.deviceId } }); else say("反対側のカメラは選べません");
     }
     controls();
-    return { start, stop, flip, change, prepare, prepareIfAllowed, active: () => !!stream };
+    const stopDisplay = () => { if (display || picking) stop(); };
+    window.addEventListener("pagehide", stopDisplay);
+    return { start, stop, flip, change, controls, prepareIfAllowed, shareDisplay, stopDisplay, sharing: () => display, active: () => !!stream };
   })();
 
   // ---- wiring ---------------------------------------------------------------------------------------------------
@@ -1394,6 +1485,8 @@ function lanCameraPage(env) {
   $("logout").addEventListener("click", logout);
   $("logout").hidden = !env.pairing;
   $("start").addEventListener("click", () => camera.start());
+  $("shareDisplay").addEventListener("click", () => camera.shareDisplay());
+  $("endDisplay").addEventListener("click", () => camera.stop());
   $("askYes").addEventListener("click", () => answer(true));
   $("askNo").addEventListener("click", () => answer(false));
   $("stop").addEventListener("click", () => camera.stop());
@@ -1414,6 +1507,7 @@ function lanCameraPage(env) {
     load,
     /** Another PC was chosen: nothing of the older one stays. A camera that is being sent goes on to the new one. */
     reset() {
+      camera.stopDisplay();
       latestLoad++;
       closeEvents();
       if (zoom) zoom.dirty = false;

@@ -815,6 +815,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
     public void SetCameraAllowed(string key, bool allowed)
     {
         Sources.SetAllowed(key, allowed);
+        if (CameraKeys.IsScreenKey(key)) return; // consent belongs to this picker session
         lock (_gate)
         {
             Profile = Profile with { AllowedCameraKeys = [.. Sources.AllowedKeys] };
@@ -825,6 +826,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
     /// <summary>有効 of a camera of this PC. Off: it leaves the output, is sent to nobody and is not opened. 配信 is remembered.</summary>
     public void SetCameraEnabled(string key, bool enabled)
     {
+        if (CameraKeys.IsScreenKey(key)) return;
         UpdateProfile(p => p with { DisabledCameraKeys = enabled ? [.. p.DisabledCameraKeys.Where(k => k != key)] : [.. p.DisabledCameraKeys.Append(key).Distinct()] });
         if (!enabled) Switcher?.TakeOut(i => i == LocalInput(key));
         Sources.SetEnabled(key, enabled); // ends the sending and releases the camera
@@ -912,7 +914,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         lock (_gate) wanted = [.. _wanted.Union(_sceneInputs)];
         wanted.UnionWith(ViewedInputs());
         // Whatever refers to them (a recalled scene too): a disabled camera is not opened, a PC with 映像を受信 off is not asked.
-        wanted.RemoveWhere(i => i.DeviceId == Identity.DeviceId ? Sources.Find(i.CameraKey) is { Enabled: false } : !IsBrowser(i) && !MayAsk(i));
+        wanted.RemoveWhere(i => i.DeviceId == Identity.DeviceId ? Sources.Find(i.CameraKey) is not { Enabled: true } : !IsBrowser(i) && !MayAsk(i));
         // Local inputs: one capture shared with sending (提案3).
         foreach (var w in wanted.Where(w => w.DeviceId == Identity.DeviceId))
         {
@@ -1250,6 +1252,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        _screenInput?.Dispose();
         SaveOutput();
         _saveTimer?.Dispose();
         _stopping = true;

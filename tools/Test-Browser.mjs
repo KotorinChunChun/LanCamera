@@ -1,5 +1,5 @@
-// Browser page end to end on this PC (v0.1.16): two test nodes on loopback, headless Edge with its built-in fake camera.
-// Usage: node tools/Test-Browser.mjs [--keep-images DIR] [--part 1|2|sdk]     Both parts run side by side, each with its own nodes and browser.
+// Browser page end to end on this PC (v0.1.17): two test nodes on loopback, headless Edge with its built-in fake camera.
+// Usage: node tools/Test-Browser.mjs [--keep-images DIR] [--part 1|2|sdk|screen]
 // Needs a Release build. Uses no external connection, no physical camera and no saved profile.
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync, existsSync, readFileSync, realpathSync } from "node:fs";
@@ -25,7 +25,7 @@ if (!part) {
   console.log(codes.every((c) => c === 0) ? "すべて合格" : "不合格あり");
   process.exit(codes.every((c) => c === 0) ? 0 : 1);
 }
-if (part !== "1" && part !== "2" && part !== "sdk") throw new Error("--part 1|2|sdk");
+if (!["1", "2", "sdk", "screen"].includes(part)) throw new Error("--part 1|2|sdk|screen");
 const work = realpathSync.native(mkdtempSync(join(tmpdir(), "lancamera-browser-")));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const children = [];
@@ -228,7 +228,59 @@ try {
   const like = (c, x, y, w, h) => Math.abs(c.x - x) < 0.012 && Math.abs(c.y - y) < 0.012 && Math.abs(c.w - w) < 0.012 && Math.abs(c.h - h) < 0.012;
   const becomes = (what, name, ...want) => until(what, async () => like(await crop(name), ...want), 4000).catch(async () => { console.log("  " + what + " " + JSON.stringify(await crop(name))); return false; });
 
-  if (part === "sdk") {
+  if (part === "screen") {
+    // The system picker is the only simulated boundary. Do not acquire the real desktop.
+    await phone.eval(`(() => {
+      window.cameraCalls = 0;
+      navigator.mediaDevices.getUserMedia = async () => { cameraCalls++; throw new Error('physical camera'); };
+      navigator.mediaDevices.getDisplayMedia = undefined;
+      document.getElementById('asCam').click();
+    })()`);
+    check("非対応時は共有不可の理由を表示", await phone.eval(`document.getElementById("shareDisplay").disabled && document.getElementById("displayHelp").textContent.includes("共有できません")`));
+    await phone.eval(`(() => {
+      window.makeScreen = () => {
+        const c = document.createElement("canvas"); c.width = 390; c.height = 844;
+        const g = c.getContext("2d");
+        clearInterval(window.redraw);
+        window.redraw = setInterval(() => {g.fillStyle = "green"; g.fillRect(0,0,390,844); g.fillStyle="white"; g.fillText(String(performance.now()), 30, 90);}, 50);
+        window.shared = c.captureStream(20);
+        return shared;
+      };
+      navigator.mediaDevices.getDisplayMedia = async opts => { window.opts = opts; throw new DOMException("", "NotAllowedError"); };
+      document.getElementById("tabCam").click();
+      document.getElementById("shareDisplay").click();
+    })()`);
+    await until("cancelled", () => phone.eval(`document.getElementById("camMsg").textContent.includes("共有されていません")`));
+    check("選択を取り消してもカメラを開かず送信しない", (await status()).Browsers.length === 0 && await phone.eval("cameraCalls === 0 && !opts.audio && opts.selfBrowserSurface === 'exclude'"));
+    await phone.eval(`navigator.mediaDevices.getDisplayMedia = () => new Promise(r => window.finish = r); document.getElementById('shareDisplay').click(); document.getElementById('stop').click(); finish(makeScreen())`);
+    await until("late picker result", () => phone.eval("shared.getVideoTracks()[0].readyState === 'ended'"));
+    check("取り消し後の遅延応答も破棄", (await status()).Browsers.length === 0);
+    await phone.eval(`navigator.mediaDevices.getDisplayMedia = async () => makeScreen(); document.getElementById('shareDisplay').click()`);
+    const s = await until("screen on receiver", async () => (await status()).Browsers.find(b => b.Receiving && b.Camera === "画面共有" && b.Frames > 6), 15000);
+    check("縦長の共有画面を復号し、カメラ選択と自己プレビューを隠す", s.Receiving && await phone.eval(`!${shown("offer")} && !${shown("deviceRow")} && !${shown("selfFrame")} && ${shown("stop")} && cameraCalls === 0`));
+    await phone.shot("screen-live");
+    await phone.eval("clearInterval(redraw)");
+    await sleep(1550);
+    check("静止画面も更新を維持", (await status()).Browsers[0].Frames >= s.Frames + 2);
+    await toControl();
+    await sleep(450);
+    check("コントローラーでも共有停止ができ、自分の映像を受信しない", await phone.eval(`${shown("ctl")} && ${shown("endDisplay")} && views === 0 && made === 0`));
+    await phone.eval(click("#tabCam"));
+    await phone.eval(`shared.getVideoTracks()[0].dispatchEvent(new Event("ended"))`);
+    await until("track ended", async () => !(await status()).Browsers[0].Connected);
+    check("OS側での終了で解放", await phone.eval(`shared.getVideoTracks()[0].readyState === 'ended' && !${shown("live")}`));
+    await phone.eval(`window.VideoEncoder=undefined; window.MediaStreamTrackProcessor=undefined; document.getElementById('shareDisplay').click()`);
+    await until("screen on JPEG", async () => (await status()).Browsers[0].Receiving && await phone.eval(`document.getElementById('camMsg').textContent.includes('画面共有中')`));
+    await phone.eval(click("#stop"));
+    await until("screen stopped", async () => !(await status()).Browsers[0].Connected);
+    check("JPEG代替経路と明示停止", await phone.eval("shared.getVideoTracks()[0].readyState === 'ended' && cameraCalls === 0"));
+    await phone.shot("screen-ready");
+    await phone.eval(click("#shareDisplay"));
+    await until("resumed", async () => (await status()).Browsers[0].Receiving);
+    await phone.eval(`window.dispatchEvent(new Event("pagehide"))`);
+    await until("page hidden", async () => !(await status()).Browsers[0].Connected);
+    check("ページを離れると画面取得と送信を終了", await phone.eval("shared.getVideoTracks()[0].readyState === 'ended' && cameraCalls === 0"));
+  } else if (part === "sdk") {
     const { testPublisher } = await import("./Test-Publisher.mjs");
     await testPublisher({ B, browser, status, until, check, sleep, images });
   } else if (part === "1") {

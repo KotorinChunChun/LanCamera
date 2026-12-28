@@ -54,6 +54,7 @@ public partial class MainWindow : Window
         _addButton = AddTile.Create(() => ShowAdd());
         if (_node.IsDisplay)
         {
+            ScreenButton.Visibility = Visibility.Collapsed;
             SwitchBar.Visibility = SceneBar.Visibility = TileScroll.Visibility = StopButton.Visibility = PreviewPane.Visibility = Visibility.Collapsed;
             PreviewColumn.Width = new GridLength(0);
             ProgramLabel.Text = "受信機の本番";
@@ -154,10 +155,12 @@ public partial class MainWindow : Window
         };
         _full.Closed += (_, _) =>
         {
+            if (_full is not null) _excluded.Remove(_full);
             _full = null;
             if (!_leavingFullScreen) { RememberFullScreen(false); Activate(); }
         };
         _full.Show();
+        if (_screen is not null && !ExcludeFromShare(_full)) StopScreenShare();
     }
 
     private bool _leavingFullScreen;
@@ -217,6 +220,7 @@ public partial class MainWindow : Window
     public void AllowClose()
     {
         _allowClose = true;
+        StopScreenShare();
         CloseFullScreen();
         _timer.Stop();
         TilePictures.Dispose();
@@ -378,7 +382,9 @@ public partial class MainWindow : Window
         if (_meeting) MonitorRow.Height = new GridLength(1, GridUnitType.Star);
         QrButton.Visibility = Show(_node.JoinLink is not null);
         QrButton.BorderBrush = (Brush)FindResource(_node.Profile.ShowProgramQr ? "Accent" : "Line");
-        SceneBar.Visibility = Show(SceneButtons.Children.Count > 0 || Message.Text.Length > 0);
+        SceneButtons.Visibility = Show(!_meeting);
+        ScenesButton.Visibility = Show(!_meeting && SceneButtons.Children.Count > 0);
+        SceneBar.Visibility = Show((!_meeting && SceneButtons.Children.Count > 0) || Message.Text.Length > 0);
         AttachPreview(_viewing is not null && confirm);
         if (_tilesLarge != !used)
         {
@@ -508,7 +514,11 @@ public partial class MainWindow : Window
 
     private void OpenAdjust(InputRef input, string name)
     {
-        if (_node.Switcher is { } sw) new AdjustWindow(_host, sw, input, name) { Owner = this }.Show();
+        if (_node.Switcher is not { } sw) return;
+        var adjust = new AdjustWindow(_host, sw, input, name) { Owner = this };
+        adjust.Closed += (_, _) => _excluded.Remove(adjust);
+        adjust.Show();
+        if (_screen is not null && !ExcludeFromShare(adjust)) StopScreenShare();
     }
 
     private void Run(SwitcherCommand command)
@@ -639,7 +649,8 @@ public partial class MainWindow : Window
 
     private void OnStopSending(object sender, RoutedEventArgs e)
     {
-        if (_node.SendingStopped) _node.ResumeSending(); else _node.StopAllSending();
+        if (_node.SendingStopped) _node.ResumeSending();
+        else { StopScreenShare(); _node.StopAllSending(); }
         RefreshStatus();
     }
 

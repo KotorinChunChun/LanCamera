@@ -216,7 +216,8 @@ public sealed class StreamPublisher : IDisposable
             return;
         }
         // The one exception (v0.1.9): this node's own program, and then nothing else.
-        if (_program ? !frame.IsComposited : !frame.IsSendableOrigin)
+        if (_program ? !frame.IsComposited : _source.Descriptor.Origin == InputOrigin.ScreenCapture
+            ? !frame.IsScreenFrame : !frame.IsSendableOrigin)
         {
             FramesRefused++;
             LastError = "derived-frame-refused";

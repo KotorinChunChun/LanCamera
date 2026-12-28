@@ -41,9 +41,61 @@ public sealed class DisplayTests : IDisposable
     private static void Use(LanCameraNode n, InputRef i) => n.Switcher!.Execute(new UseInputCommand(Guid.NewGuid().ToString("N"), CommandSource.Desktop, i, true));
 
     [Fact]
+    public async Task Screen_capture_requires_fresh_consent_and_ends_the_local_and_remote_feed()
+    {
+        await using var sender = await StartAsync("share");
+        await using var receiver = await StartAsync("watch");
+        await PairAsync(receiver, sender);
+        receiver.SetReceiving(sender.Identity.DeviceId, true);
+        using var screen = sender.BeginScreenInput();
+        var id = screen.Input;
+        Assert.Throws<InvalidOperationException>(() => sender.BeginScreenInput());
+        Assert.False(sender.Sources.Sendable(id.CameraKey)!.Allowed);
+        Assert.Throws<ArgumentException>(() => screen.Push(new byte[8], 640 * 4, 640, 360));
+        var pixels = new byte[641 * 361 * 4];
+        screen.Push(pixels, 641 * 4, 641, 361);
+        using (var picture = screen.Source.AcquireLatest())
+        {
+            Assert.NotNull(picture);
+            Assert.Equal((640, 360), (picture.Width, picture.Height));
+            Assert.True(picture.IsScreenFrame);
+            Assert.False(picture.IsSendableOrigin); // not a physical camera
+        }
+        Use(sender, id);
+        await Until(() => sender.Switcher!.Snapshot().Program.Inputs.Contains(id), "local program");
+        Assert.DoesNotContain(sender.AdvertisedInputs(), i => i.Key == id.CameraKey);
+        sender.SetCameraAllowed(id.CameraKey, true);
+        Assert.DoesNotContain(id.CameraKey, sender.Profile.AllowedCameraKeys);
+        await Until(() => receiver.Peers().Any(p => p.Inputs.Any(i => i.Key == id.CameraKey)), "screen advertised");
+        receiver.SetWanted([id, sender.LocalInput("test-1")]);
+        for (int k = 0; k < 180 && !receiver.RemoteInputs().Any(r => r.Input == id && r.Frames > 3); k++)
+        {
+            screen.Push(pixels, 641 * 4, 641, 361);
+            await Task.Delay(33);
+        }
+        Assert.Contains(receiver.RemoteInputs(), r => r.Input == id && r.Frames > 3);
+        Assert.DoesNotContain(receiver.AdvertisedInputs(), i => i.Key == id.CameraKey);
+        Assert.Contains(sender.Subscriptions.Snapshot(), sub => sub.CameraKey == id.CameraKey);
+        sender.SetCameraAllowed(id.CameraKey, false);
+        await Until(() => sender.Subscriptions.Snapshot().All(sub => sub.CameraKey != id.CameraKey), "screen subscription revoked");
+        await Until(() => receiver.RemoteInputs().Any(r => r.Input.CameraKey == "test-1" && r.Receiving), "other camera still live");
+        Assert.False(sender.Sources.Sendable(id.CameraKey)!.Allowed);
+        screen.Dispose();
+        screen.Push(pixels, 641 * 4, 641, 361); // in-flight copy at the instant of cancellation
+        Assert.Null(screen.Source.AcquireLatest());
+        Assert.Null(sender.Sources.Find(id.CameraKey));
+        Assert.DoesNotContain(id, sender.Switcher!.Snapshot().Program.Inputs);
+        Assert.DoesNotContain(id, sender.Switcher.Snapshot().Preview.Inputs);
+        using var second = sender.BeginScreenInput();
+        Assert.NotEqual(id, second.Input);
+        Assert.False(sender.Sources.Sendable(second.Input.CameraKey)!.Allowed);
+    }
+
+    [Fact]
     public async Task The_program_goes_to_a_permitted_display_and_stops_with_the_permission_the_sending_or_the_receiver()
     {
         await using var display = await StartAsync("display", NodeRole.Display);
+        Assert.Throws<InvalidOperationException>(() => display.BeginScreenInput());
         Assert.Empty(display.Sources.Sources); // no camera, not even a test one
         Assert.Null(display.Relay);
         Assert.Contains("登録されていません", display.Display()!.Problem, StringComparison.Ordinal);

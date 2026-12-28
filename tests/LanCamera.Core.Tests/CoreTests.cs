@@ -16,11 +16,16 @@ public class SendPolicyTests
         => new("cam-1", o, k, hw, allowed);
 
     [Fact]
-    public void Only_allowed_physical_and_test_generators_are_sendable()
+    public void Only_explicitly_allowed_local_origins_are_sendable()
     {
         Assert.True(SendPolicy.Evaluate(Src(InputOrigin.PhysicalCamera), false).Allowed);
         Assert.True(SendPolicy.Evaluate(Src(InputOrigin.TestGenerator), true).Allowed);
         Assert.False(SendPolicy.Evaluate(Src(InputOrigin.TestGenerator), false).Allowed);
+        var screen = new LocalSourceDescriptor($"screen-{Guid.NewGuid():N}", InputOrigin.ScreenCapture, CameraKind.Unknown, "", false);
+        Assert.False(SendPolicy.Evaluate(screen, false).Allowed);
+        Assert.True(SendPolicy.Evaluate(screen with { ExplicitlyAllowed = true }, false).Allowed);
+        Assert.False(SendPolicy.Evaluate(screen with { ExplicitlyAllowed = true, CameraKey = "program" }, false).Allowed);
+        Assert.False(SendPolicy.Evaluate(screen with { ExplicitlyAllowed = true, Kind = CameraKind.LanCamera }, false).Allowed);
         Assert.False(SendPolicy.Evaluate(Src(InputOrigin.PhysicalCamera, allowed: false), true).Allowed);
         Assert.False(SendPolicy.Evaluate(Src(InputOrigin.PhysicalCamera, hw: ""), true).Allowed);
         foreach (var o in new[] { InputOrigin.Decoded, InputOrigin.Composited, InputOrigin.VirtualCameraOutput, InputOrigin.Unknown })

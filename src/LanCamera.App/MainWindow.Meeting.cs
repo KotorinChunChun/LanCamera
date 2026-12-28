@@ -27,7 +27,6 @@ public partial class MainWindow
         if (snap is null || _node.IsDisplay) return;
         MeetingButton.Visibility = Visibility.Visible;
         if (!_meeting) return;
-        SceneBar.Visibility = Visibility.Collapsed;
         MeetingTake.Visibility = snap.Instant ? Visibility.Collapsed : Visibility.Visible;
         MeetingTake.IsEnabled = snap.ActiveTransition is null && snap.Preview.Layers.Count > 0;
         foreach (var gone in _choices.Keys.Except(inputs.Select(i => i.Input)).ToList())

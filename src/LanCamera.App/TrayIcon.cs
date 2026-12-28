@@ -14,13 +14,15 @@ internal sealed class TrayIcon : IDisposable
     private readonly Icon _live;
     private bool _wasLive;
 
-    public TrayIcon(LanCameraNode node, Action show, Action stop, Action quit)
+    public TrayIcon(LanCameraNode node, Action show, Action stop, Action quit, Action stopScreen)
     {
         _node = node;
         _idle = LoadIcon("LanCamera.ico");
         _live = LoadIcon("LanCameraLive.ico");
         var menu = new ContextMenuStrip();
         menu.Items.Add("表示", null, (_, _) => show());
+        var screen = menu.Items.Add("画面共有を停止", null, (_, _) => stopScreen());
+        menu.Opening += (_, _) => screen.Visible = node.Sources.Sources.Any(s => s.Descriptor.Origin == Core.InputOrigin.ScreenCapture);
         if (!node.IsDisplay) menu.Items.Add("配信を今すぐ停止", null, (_, _) => stop());
         menu.Items.Add("終了", null, (_, _) => quit());
         _icon = new NotifyIcon { Icon = _idle, Visible = true, Text = "LanCamera", ContextMenuStrip = menu };
@@ -42,6 +44,7 @@ internal sealed class TrayIcon : IDisposable
         _wasLive = live;
         var peers = subs.Select(s => s.SubscriberDeviceId).Distinct().Count();
         var parts = new List<string>();
+        if (capturing.Any(s => s.Descriptor.Origin == Core.InputOrigin.ScreenCapture)) parts.Add("画面共有中");
         if (peers > 0) parts.Add($"配信中 {peers}台へ");
         if (browser) parts.Add("ブラウザーに配信中");
         if (!_node.IsDisplay && _node.SendingStopped) parts.Add("配信停止中");
