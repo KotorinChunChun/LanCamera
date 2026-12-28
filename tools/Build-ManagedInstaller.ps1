@@ -18,10 +18,11 @@ if ((Get-FileHash $compiler).Hash -ne 'D06EBD38F38E3CEE60A3C50CC45BD449D77E0BC6A
 }
 $id = 'managed-' + [guid]::NewGuid().ToString('N').Substring(0,10)
 $work = "$root/dev/history/v$v/logs/$id"
-$payload = "$work/files"
 $output = "$work/assets"
 $parentVersion = (Get-Content "$parent/catalog/host.json" -Raw | ConvertFrom-Json).version
 $reports = "$parent/dev/history/v$parentVersion/logs/$id"
+# KotorinToysの検査対象は親プロジェクト内に限られる。独立した作業ツリーでも同じ場所で検査・梱包する。
+$payload = "$reports/files"
 New-Item -ItemType Directory -Path $output | Out-Null
 & "$root/build.ps1" -Configuration Release -NativeOnly -NoTest
 if ($LASTEXITCODE) { throw '映像処理 DLL のビルド失敗' }
@@ -34,11 +35,31 @@ Publish-ManagedComponent "$root/src/LanCamera.Cli" $payload
 Publish-ManagedComponent "$root/src/LanCamera.App" $payload
 Publish-ManagedComponent "$parent/src/KotorinToys.Maintenance" "$payload/maintenance"
 Copy-Item "$root/README.md","$root/tool.json","$root/LICENSE" -Destination $payload
+& "$root/tools/New-Guide.ps1" -Out "$payload/guide.html"
+New-Item -ItemType Directory -Path "$payload/docs","$payload/sdk" | Out-Null
+foreach ($name in 'guide.md','web-publisher.md',"release-v$v.md") {
+    Copy-Item -LiteralPath "$root/docs/$name" -Destination "$payload/docs"
+}
+Copy-Item -LiteralPath "$root/docs/images" -Destination "$payload/docs" -Recurse
+foreach ($name in 'lan-camera.js','lan-camera.d.ts','sample.js','index.html','serve.mjs') {
+    Copy-Item -LiteralPath "$root/sdk/$name" -Destination "$payload/sdk"
+}
 Copy-Item "$parent/LICENSE" -Destination "$payload/maintenance/LICENSE"
-$packageVersion = ([xml](Get-Content "$root/Directory.Packages.props" -Raw)).Project.ItemGroup.PackageVersion |
-    Where-Object Include -eq 'BouncyCastle.Cryptography'
+$libraries = (Get-Content "$payload/LanCamera.deps.json" -Raw | ConvertFrom-Json -AsHashtable).libraries.Keys
+foreach ($component in 'BouncyCastle.Cryptography','ZXing.Net','Microsoft.Web.WebView2') {
+    $entries = @($libraries | Where-Object { $_ -like "$component/*" })
+    if ($entries.Count -ne 1 -or $entries[0].Split('/')[1] -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') {
+        throw "配布する $component の版が不明です。"
+    }
+    $version = $entries[0].Split('/')[1]
+    $license = switch ($component) {
+        'BouncyCastle.Cryptography' { "BouncyCastle.Cryptography-$version-LICENSE.md" }
+        'ZXing.Net' { "ZXing.Net-$version-LICENSE.txt" }
+        'Microsoft.Web.WebView2' { "WebView2-$version-LICENSE.txt" }
+    }
+    Copy-Item -LiteralPath "$root/installer/$license" -Destination $payload
+}
 $nuget = if ($env:NUGET_PACKAGES) { $env:NUGET_PACKAGES } else { "$HOME/.nuget/packages" }
-Copy-Item "$nuget/bouncycastle.cryptography/$($packageVersion.Version)/LICENSE.md" -Destination "$payload/BouncyCastle-LICENSE.md"
 foreach ($framework in (Get-Content "$payload/LanCamera.runtimeconfig.json" -Raw | ConvertFrom-Json).runtimeOptions.includedFrameworks) {
     $name = $framework.name
     $pack = "$nuget/$name.runtime.win-x64/$($framework.version)"
@@ -49,6 +70,7 @@ foreach ($framework in (Get-Content "$payload/LanCamera.runtimeconfig.json" -Raw
     }
 }
 foreach ($file in 'LanCamera.Media.dll','LanCamera.VirtualCamera.dll','lancam.exe','maintenance/KotorinToys.Maintenance.exe',
+    'guide.html','docs/web-publisher.md','sdk/lan-camera.js','WebView2Loader.dll','Microsoft.Web.WebView2.Core.dll','zxing.dll',
     'coreclr.dll','PresentationFramework.dll','Microsoft.AspNetCore.dll','maintenance/coreclr.dll','Microsoft.NETCore.App-THIRD-PARTY-NOTICES.txt') {
     if (!(Test-Path -LiteralPath "$payload/$file" -PathType Leaf)) { throw "不足 $file" }
 }
@@ -75,4 +97,5 @@ $package = [ordered]@{id=$def.id;name=$def.name;version=$v;appId=$def.appId;file
 Get-ChildItem $output -File | Sort-Object Name | ForEach-Object {
     (Get-FileHash $_.FullName).Hash.ToLowerInvariant() + '  ' + $_.Name
 } | Set-Content "$output/SHA256SUMS" -Encoding ascii
+& "$PSScriptRoot/Test-ManagedRelease.ps1" -Assets $output
 Write-Output $output

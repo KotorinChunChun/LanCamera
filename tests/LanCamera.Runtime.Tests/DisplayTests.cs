@@ -178,5 +178,6 @@ public sealed class DisplayTests : IDisposable
         Assert.Equal(JoinQr.SharePoint, (p with { SharePointEnabled = true }).ShownJoinQr);
         Assert.Equal(JoinQr.Lan, (p with { SharePointEnabled = true, JoinQr = JoinQr.Lan }).ShownJoinQr);
         Assert.Equal(JoinQr.Lan, (p with { JoinQr = JoinQr.SharePoint }).ShownJoinQr); // nothing to show for SharePoint
+        Assert.Null((p with { SharePointEnabled = true, JoinQrOff = true }).ShownJoinQr);
     }
 }

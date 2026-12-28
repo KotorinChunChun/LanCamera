@@ -29,7 +29,7 @@ public sealed class RemoteTunnel : IAsyncDisposable
     internal const byte Last = 1, Text = 2, Control = 4;
     private const int MaxChannels = 8, MaxRequest = 8 * 1024, MaxWaiting = 4 * 1024 * 1024;
     private const string Rpc = "/rpc", Events = "/api/events", View = "/ws/view", Camera = "/ws/camera";
-    private static readonly HashSet<string> Commands = ["/api/select", "/api/use", "/api/crop", "/api/lens", "/api/recall", "/api/take", "/api/cut", "/api/qr", "/api/layout", "/api/move", "/api/save"];
+    private static readonly HashSet<string> Commands = ["/api/select", "/api/use", "/api/crop", "/api/lens", "/api/recall", "/api/take", "/api/cut", "/api/cancel", "/api/qr", "/api/layout", "/api/move", "/api/save"];
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     private readonly Uri _url;

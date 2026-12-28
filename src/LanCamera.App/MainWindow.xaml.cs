@@ -51,7 +51,7 @@ public partial class MainWindow : Window
         _program = new MonitorSink(ProgramImage, Dispatcher);
         TilePictures = new TileVideo(_node);
         _join = new JoinCode(host);
-        _addButton = AddTile.Create(ShowAdd);
+        _addButton = AddTile.Create(() => ShowAdd());
         if (_node.IsDisplay)
         {
             SwitchBar.Visibility = SceneBar.Visibility = TileScroll.Visibility = StopButton.Visibility = PreviewPane.Visibility = Visibility.Collapsed;
@@ -97,6 +97,7 @@ public partial class MainWindow : Window
     /// used or sent keeps running.</summary>
     private void UpdateViewing()
     {
+        if (_frozen) return;
         var seen = IsVisible && WindowState != WindowState.Minimized;
         if (!IsVisible && _page is not null) CloseOverlay(); // closed to the tray: nobody sees the PIN
         if (!seen) { ShowJoinCode(); CloseFullScreen(); }
@@ -223,6 +224,38 @@ public partial class MainWindow : Window
         Direct.Dispose();
     }
 
+    private bool _frozen;
+
+    /// <summary>The node behind this window ends: only the text is left until a new window covers it.</summary>
+    internal void Freeze(string text)
+    {
+        foreach (var w in OwnedWindows.Cast<Window>().ToList()) w.Close();
+        CloseTrayNotice();
+        OpenOverlay(text);
+        OverlayClose.Visibility = Visibility.Collapsed;
+        AllowClose();
+        _frozen = true;
+        if (_viewing is not null && _node.Composition is { } c) c.ProgramMonitor -= _program.Push;
+        AttachPreview(false);
+        _viewing?.Dispose();
+        _viewing = null;
+    }
+
+    /// <summary>What ends when the role changes now; empty when nothing is sent, received or used.</summary>
+    internal IReadOnlyList<string> Running()
+    {
+        var running = new List<string>();
+        var names = _node.Peers().ToDictionary(p => p.DeviceId, p => p.Name);
+        var sentTo = _node.Subscriptions.Snapshot().Select(s => names.GetValueOrDefault(s.SubscriberDeviceId, "不明な端末")).Distinct().Order(StringComparer.CurrentCulture).ToList();
+        if (_node.SendingBrowserVideo) sentTo.Add("ブラウザー");
+        if (sentTo.Count > 0) running.Add($"{string.Join("、", sentTo)} へ配信中");
+        var from = _node.Display() is { Live: true } display ? [display.Receiver ?? "受信機"]
+            : _node.Inputs().Where(i => i.Kind != InputKind.Own && i.State == "受信中").Select(i => i.Name).ToList();
+        if (from.Count > 0) running.Add($"{string.Join("、", from)} を受信中");
+        if (_node.Composition?.Stats().ConsumerActive == true) running.Add("会議アプリで使用中");
+        return running;
+    }
+
     private void OnClosingWindow(object? sender, System.ComponentModel.CancelEventArgs e)
     {
         if (_allowClose) return; // App.End already saved it
@@ -260,7 +293,7 @@ public partial class MainWindow : Window
     {
         if (_allowClose) return; // a change told while everything is closed
         var snap = _node.Switcher?.Snapshot();
-        NodeTitle.Text = $"{_node.Profile.Name}（{RoleText(_node.Profile.Role)}）";
+        NodeTitle.Text = $"{_node.Profile.Name}（{Roles.Text(_node.Profile.Role)}）";
         if (_node.Display() is { } display) { RefreshDisplay(display); return; }
         var peers = _node.Peers();
         PeerSummary.Text = string.Join("　", peers.Select(p => $"{(p.Connected ? "●" : "○")} {p.Name}{(OffersNothing(p) ? "（配信オフ）" : "")}"));
@@ -304,6 +337,7 @@ public partial class MainWindow : Window
         RefreshTiles(snap, inputs, receivers);
         ShowJoinCode();
         ShowNeeded(snap);
+        UpdateMeeting(snap, inputs);
         _overlayRefresh?.Invoke();
     }
 
@@ -329,17 +363,19 @@ public partial class MainWindow : Window
         _overlayRefresh?.Invoke();
     }
 
-    /// <summary>Nothing used: only the cameras, as large as possible. Used: 本番. 本番前に確認する: also プレビュー and 反映.</summary>
+    /// <summary>Nothing used: only the cameras, as large as possible. Used: 本番. スタジオモード: also プレビュー and 反映.</summary>
     private void ShowNeeded(SwitcherSnapshot? snap)
     {
         var used = snap is not null && (snap.Preview.Layers.Count > 0 || snap.Program.Layers.Count > 0 || snap.TransitionTarget is not null);
         var confirm = used && !snap!.Instant;
         static Visibility Show(bool on) => on ? Visibility.Visible : Visibility.Collapsed;
-        Monitors.Visibility = SwitchBar.Visibility = Show(used);
+        Monitors.Visibility = Show(used);
+        SwitchBar.Visibility = Show(used && !_meeting);
         PreviewPane.Visibility = CutButton.Visibility = TakeButton.Visibility = Show(confirm);
         PreviewColumn.Width = confirm ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
         MonitorRow.Height = used ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
-        TileRow.Height = used ? GridLength.Auto : new GridLength(1, GridUnitType.Star);
+        TileRow.Height = used || _meeting ? GridLength.Auto : new GridLength(1, GridUnitType.Star);
+        if (_meeting) MonitorRow.Height = new GridLength(1, GridUnitType.Star);
         QrButton.Visibility = Show(_node.JoinLink is not null);
         QrButton.BorderBrush = (Brush)FindResource(_node.Profile.ShowProgramQr ? "Accent" : "Line");
         SceneBar.Visibility = Show(SceneButtons.Children.Count > 0 || Message.Text.Length > 0);
@@ -371,8 +407,6 @@ public partial class MainWindow : Window
     /// <summary>Connected, has cameras, and sends none of them: the most common reason of 「映らない」.</summary>
     internal static bool OffersNothing(PeerView p) => p is { Connected: true, Inputs.Count: 0, CamerasOff: > 0 };
 
-    private static string RoleText(NodeRole r) => r switch { NodeRole.Sender => "送信", NodeRole.Receiver => "受信", NodeRole.Display => "表示", _ => "送受信" };
-
     // ---------------------------------------------------------------- camera tiles
 
     private bool _tilesLarge;
@@ -391,6 +425,7 @@ public partial class MainWindow : Window
         for (var n = 0; n < inputs.Count; n++)
         {
             var i = inputs[n];
+            if (snap?.Recovering.Contains(i.Input) == true) i = i with { State = "復帰確認中" };
             if (!_tiles.TryGetValue(i.Input, out var tile))
             {
                 // The place in the list, not the number of use: it stays while cameras are taken in and out.
@@ -637,14 +672,10 @@ public partial class MainWindow : Window
         if (_page?.GoBack() != true) _back?.Invoke();
     }
 
-    /// <summary>「＋」: another PC with the app, or a browser of a phone or PC.</summary>
-    internal void ShowAdd() => ShowPage(new AddMenu(() => ShowConnect(ShowAdd), () => ShowWait(ShowAdd), !_host.ReceivesPhones ? null : () => ShowBrowser(ShowAdd)), null);
+    /// <summary>「＋」 and 「別端末のカメラを追加する」 of the settings: waits for PCs, phones and browsers.</summary>
+    internal void ShowAdd(Action? back = null) => ShowPage(new AddPage(_host, SharePoint), back);
 
     internal void ShowConnect(Action back, string? address = null, Func<IReadOnlyList<DiscoveredDevice>>? found = null) => ShowPage(new ConnectPage(_node, found, address), back);
-
-    internal void ShowWait(Action back) => ShowPage(new WaitPage(_node), back);
-
-    internal void ShowBrowser(Action back) => ShowPage(new BrowserPage(_host), back);
 
     private void ShowPage(PairingPage page, Action? back)
     {
@@ -718,22 +749,20 @@ public partial class MainWindow : Window
             static DiscoveredDevice Made(string name) => new("sample-" + name, name, new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 47600), false, DateTimeOffset.UtcNow);
             ShowAdd();
             await Shot("add");
-            ShowConnect(ShowAdd, null, () => [Made("会議室PC"), Made("受付PC")]);
-            await Shot("add-connect");
+            void Back() => ShowSettings("接続");
+            ShowConnect(Back, null, () => [Made("会議室PC"), Made("受付PC")]);
+            await Shot("connect");
             ((ConnectPage)_page!).ChooseFirst();
-            await Shot("add-connect-pin");
-            ShowConnect(ShowAdd, "192.0.2.10");
-            await Shot("add-connect-address");
-            ShowConnect(ShowAdd);
+            await Shot("connect-pin");
+            ShowConnect(Back, "192.0.2.10");
+            await Shot("connect-address");
+            ShowConnect(Back);
             ((ConnectPage)_page!).ScanFirst();
-            await Shot("add-connect-scan");
-            ShowWait(ShowAdd);
-            await Shot("add-wait");
+            await Shot("connect-scan");
+            await _host.EnableRemoteAsync();
             var now = DateTimeOffset.UtcNow;
-            ShowPage(new WaitPage(_node, () => [("482915", now.AddSeconds(582)), ("307164", now.AddSeconds(282))]), ShowAdd);
-            await Shot("add-wait-two");
-            ShowBrowser(ShowAdd);
-            await Shot("add-browser", 3);
+            ShowPage(new AddPage(_host, SharePoint, () => [("482915", now.AddSeconds(582)), ("307164", now.AddSeconds(282))]), Back);
+            await Shot("add-all");
             OnCloseOverlay(this, new RoutedEventArgs());
         }
         OnSettings(this, new RoutedEventArgs());

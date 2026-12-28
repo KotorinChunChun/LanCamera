@@ -640,7 +640,7 @@ public sealed class RemotePairingAndStorageTests
         Assert.StartsWith(RemoteControlHost.InsecureCookieName + "=", phone.LastSetCookie, StringComparison.Ordinal);
         using var res = await phone.Http.GetAsync("/");
         var html = await res.Content.ReadAsStringAsync();
-        Assert.Contains("ブラウザー操作 - LanCamera - v0.1.13", html, StringComparison.Ordinal);
+        Assert.Contains("ブラウザー操作 - LanCamera - v0.1.16", html, StringComparison.Ordinal);
         Assert.Contains("default-src 'none'", res.Headers.GetValues("Content-Security-Policy").Single(), StringComparison.Ordinal);
     }
 

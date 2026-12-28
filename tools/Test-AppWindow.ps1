@@ -1,6 +1,6 @@
 #requires -Version 7
 <#
-Main window end to end on this PC (v0.1.13): the real App plus one sending test node, loopback only.
+Main window end to end on this PC (v0.1.16): the real App plus one sending test node, loopback only.
 Works through UI Automation patterns (no mouse, no keyboard, no screen capture) with a throwaway profile.
 Usage: pwsh tools/Test-AppWindow.ps1 [-App EXE] [-KeepImage PNG]     Needs a Release build.
 #>
@@ -33,7 +33,16 @@ function Second($title) { (Root).FindAll([Windows.Automation.TreeScope]::Childre
 function Enter($name, $text) { (Until $name { (Root).FindFirst($tree, [Windows.Automation.AndCondition]::new([Windows.Automation.PropertyCondition]::new($A::NameProperty, $name), [Windows.Automation.PropertyCondition]::new($A::ControlTypeProperty, [Windows.Automation.ControlType]::Edit))) }).GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).SetValue($text) }
 $testKey = 'HKCU:\Software\LanCamera.Test'
 function AtStart { (Get-ItemProperty "$testKey\Run" -ErrorAction SilentlyContinue).LanCamera }
-function Window($p) { Until 'window' { $p.Refresh(); if ($p.MainWindowHandle -ne 0 -and $p.MainWindowTitle -like 'メイン*') { $p.MainWindowHandle } } }
+$script:role = '送受信'
+# Started by a person, the app first asks for the role. $old: the window that a changed role replaces.
+function Window($p, $old = 0) {
+    Until 'window' {
+        $p.Refresh()
+        if ($p.MainWindowHandle -eq 0 -or $p.MainWindowHandle -eq $old) { return }
+        if ($p.MainWindowTitle -like 'メイン*') { return $p.MainWindowHandle }
+        if ($p.MainWindowTitle -like '役割の選択*') { $b = $A::FromHandle($p.MainWindowHandle).FindFirst($tree, [Windows.Automation.PropertyCondition]::new($A::NameProperty, $script:role)); if ($b) { $b.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke() } }
+    }
+}
 # Always from the handle: an element taken while the window was still being built stays empty.
 function Root { $A::FromHandle($script:win) }
 function Find($name) { (Root).FindFirst($tree, [Windows.Automation.PropertyCondition]::new($A::NameProperty, $name)) }
@@ -51,6 +60,8 @@ function Used($name) { [bool](Find "除外 $name") }
 function Use($name) { (Until $name { Tile $name }).GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke() }
 function Below($text, $over) { $b = Find $text; $o = Find $over; $b -and $o -and $b.Current.BoundingRectangle.Top -ge $o.Current.BoundingRectangle.Bottom }
 function Choice($name) { (Root).FindFirst($tree, [Windows.Automation.AndCondition]::new([Windows.Automation.PropertyCondition]::new($A::NameProperty, $name), [Windows.Automation.PropertyCondition]::new($A::ControlTypeProperty, [Windows.Automation.ControlType]::RadioButton))) }
+function Set-Choice($name) { (Until $name { Choice $name }).GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select() }
+function Chosen($name) { $e = Choice $name; [bool]($e -and $e.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected) }
 function Send($cmd, $more = @{}) {
     $script:id++
     $node.StandardInput.WriteLine((@{ id = "$script:id"; cmd = $cmd } + $more | ConvertTo-Json -Compress -Depth 5))
@@ -83,35 +94,46 @@ try {
     $node = [Diagnostics.Process]::Start($si)
     do { $started = $node.StandardOutput.ReadLine() | ConvertFrom-Json } until ($started.event -eq 'started')
     $p = StartApp
+    $win = Until 'role' { $p.Refresh(); if ($p.MainWindowTitle -like '役割の選択*') { $p.MainWindowHandle } }
+    Check '起動すると役割を選ばせ、選ぶまで通信も撮影も始めない' ((Until 'roles' { (Shown '送受信') -and (Shown '送信') -and (Shown '受信') -and (Shown '表示') }) -and -not (Test-Path (Join-Path $data 'identity')))
+    if ($KeepImage) { Start-Sleep -Milliseconds 300; Picture (Root) ($KeepImage -replace '\.png$', '-role.png') }
+    $null = (StartApp).WaitForExit(10000)
     $win = Window $p
     Check 'ウィンドウ名' ($p.MainWindowTitle -match '^メイン - LanCamera - v\d+\.\d+\.\d+$') $p.MainWindowTitle
-    Check '使用がないとき本番と切替を隠す' ((Until 'tiles' { Tile '画面試験 自席1（この端末）' }) -and -not (Shown '本番') -and -not (Shown 'プレビュー') -and -not (Shown '本番に反映'))
+    Check '使用がないとき本番と切替を隠す' ((Until 'tiles' { Tile '画面試験 自席1（この端末）' }) -and -not (Shown '本番') -and -not (Shown 'プレビュー') -and -not (Shown '反映'))
     Check 'カメラは起動時に撮影され、本番にも配信にも入れない' ((Until 'capture' { FindLike '*撮影中 2台*' }) -and -not (Used '画面試験 自席1（この端末）') -and -not (IsOn '配信 画面試験 自席1（この端末）'))
 
     if ($KeepImage) { Picture (Root) ($KeepImage -replace '\.png$', '-initial.png') }
     # 「＋」: another PC
     Press 'カメラや端末を追加'
-    Check '「＋」は3つの入口だけ' ((Until 'menu' { Shown 'デスクトップアプリへ接続する' }) -and (Shown 'デスクトップアプリからの接続を待つ') -and (Shown 'ブラウザーからの接続を待つ') -and (Shown '自分から接続する') -and (Shown '相手からの接続を受ける') -and -not (Shown 'PIN') -and -not (Shown '戻る'))
-    Press 'デスクトップアプリへ接続する'
-    Check '接続する画面に PIN の表示はなく、カメラがあれば QR を読み取れる' ((Until 'connect' { Find 'カメラで QR コードを読み取る' }) -and (Find 'カメラで QR コードを読み取る').Current.IsEnabled -and -not (FindLike 'PIN ??????'))
-    Press 'カメラで QR コードを読み取る'
-    Check 'カメラが2台なら選んでから読み取る' ([bool](Until 'choose' { Shown '読み取りに使うカメラを選ぶ' }))
-    Press '自席1'
-    Check '読み取りの画面にカメラの映像を出す' ((Until 'scan' { Shown '相手の PC の QR コードを映す' }) -and (Shown '読み取り用のカメラの映像'))
-    Press '戻る'
-    $null = Until 'choose again' { Shown '接続する PC を選ぶ' }
-    Press '戻る'
-    $null = Until 'menu again' { Shown 'デスクトップアプリからの接続を待つ' }
-    Press 'デスクトップアプリからの接続を待つ'
+    $lan = 'このPCにLAN経由で直接'; $page = 'SharePointのページから'; $joinLan = '「＋」に出すQRコード LAN'; $joinPage = '「＋」に出すQRコード SharePoint'
     function Pin { $e = FindLike 'PIN ??????'; if ($e) { $e.Current.Name -replace '\D' } }
+    function Code { $e = FindLike 'コード ??????'; if ($e) { $e.Current.Name -replace '\D' } }
+    function Beside($one, $two) { $1, $2 = (Find $one), (Find $two); $1 -and $2 -and [Math]::Abs($1.Current.BoundingRectangle.Top - $2.Current.BoundingRectangle.Top) -lt 2 -and $1.Current.BoundingRectangle.Right -le $2.Current.BoundingRectangle.Left }
+    Check '「＋」は「別端末のカメラを追加する」を開き、自分から接続するボタンはない' ((Until 'add' { Shown '別端末のカメラを追加する' }) -and (Shown 'このPCにLAN経由で直接') -and (Shown 'デスクトップアプリから') -and -not (Find 'デスクトップアプリへ接続する') -and -not (Shown '戻る'))
+    Check 'ブラウザーからの接続がオフなら、開いただけでは待ち受けを始めない' ((Chosen "$lan 無効") -and -not (Shown '登録用の QR コード') -and -not (Code))
+    Set-Choice "$lan 有効"
+    $code = Until 'code' { Code }
+    Check 'LANのQR・コード・アドレスを出し、デスクトップアプリのQRと横に並ぶ' ($code -and (Shown 'ブラウザーで開くアドレス') -and (Beside '登録用の QR コード' '接続用の QR コード'))
+    if ($KeepImage) { Picture (Root) ($KeepImage -replace '\.png$', '-add.png') }
+    Press 'QRコードを再発行'
+    Check '「QRコードを再発行」で新しいコードになり、QRは出たまま' ([bool](Until 'reissued' { (Code) -and (Code) -ne $code -and (Shown '登録用の QR コード') }))
+    $origin = ([uri](Find 'ブラウザーで開くアドレス').GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value).GetLeftPart('Authority')
+    foreach ($i in 1..5) { $null = Invoke-WebRequest "$origin/api/pair" -Method Post -ContentType 'application/json' -Headers @{ Origin = $origin } -Body '{"code":"x","label":"x"}' -SkipHttpErrorCheck }
+    Check 'コードを5回間違えられたら止まり、再発行するまで出さない' ((Until 'guarded' { Shown 'コードの間違いが続いたため、受付を終了しました' }) -and -not (Shown '登録用の QR コード') -and -not (Code))
+    Press 'QRコードを再発行'
+    $null = Until 'code again' { Code }
+
     $pin = Until 'PIN' { Pin }
-    $port = if ((Until 'here' { FindLike 'この PC：*' }).Current.Name -match 'ポート (\d+)') { [int]$Matches[1] }
-    Check '待つ画面を開くと PIN・QR・残り時間を出す' ($pin -and (Shown '接続用の QR コード') -and (FindLike '残り *分*秒'))
-    Press '戻る'
-    $null = Until 'menu again' { Shown 'デスクトップアプリへ接続する' }
+    $port = if ((Until 'here' { FindLike '画面試験　*ポート *' }).Current.Name -match 'ポート (\d+)') { [int]$Matches[1] }
+    Check 'デスクトップアプリ用のPIN・QR・残り時間を出す' ($pin -and (Shown '接続用の QR コード') -and (FindLike '残り *分*秒'))
+    Press '閉じる'
     $refused = try { $null = Send 'pair' @{ host = '127.0.0.1'; port = $port; pin = $pin }; '' } catch { $_.Exception.Message }
-    Check '「戻る」で待ち受けを終える' ($refused -ne '')
-    Press 'デスクトップアプリからの接続を待つ'
+    Check '閉じると待ち受けを終える' ($refused -ne '')
+    Press '設定'
+    Press '接続'
+    Press '別端末のカメラを追加する'
+    Check '設定の「別端末のカメラを追加する」も同じ画面を開く' ((Until 'same' { (Code) -and (Pin) }) -and (Shown '戻る') -and (Beside '登録用の QR コード' '接続用の QR コード'))
     $pin = Until 'PIN' { Pin }
     $null = Send 'pair' @{ host = '127.0.0.1'; port = $port; pin = $pin }
     Check '待つ画面の PIN で別の端末を登録し、名前を出す' ([bool](Until 'paired' { Shown '別室 を登録しました' }))
@@ -127,17 +149,41 @@ try {
     $refused = try { $null = Send 'pair' @{ host = '127.0.0.1'; port = $port; pin = $pin }; '' } catch { $_.Exception.Message }
     $null = (StartApp).WaitForExit(10000)
     Check 'ウィンドウを隠すと待ち受けを終える' ($refused -ne '' -and (Until 'shown' { [T.W]::IsWindowVisible($win) }) -and -not (FindLike 'PIN ??????'))
-    Press 'カメラや端末を追加'
-    Press 'ブラウザーからの接続を待つ'
-    Check '「＋」で QR・コード・アドレスを表示' ((Until 'code' { FindLike 'コード ??????　残り*' }) -and (Shown '登録用の QR コード') -and (Shown 'ブラウザーで開くアドレス'))
+
+    # connecting to another PC: from the settings only
+    Press '設定'
+    Press '接続'
+    Press 'デスクトップアプリへ接続する'
+    Check '接続する画面に PIN の表示はなく、カメラがあれば QR を読み取れる' ((Until 'connect' { Find 'カメラで QR コードを読み取る' }) -and (Find 'カメラで QR コードを読み取る').Current.IsEnabled -and -not (FindLike 'PIN ??????'))
+    Press 'カメラで QR コードを読み取る'
+    Check 'カメラが2台なら選んでから読み取る' ([bool](Until 'choose' { Shown '読み取りに使うカメラを選ぶ' }))
+    Press '自席1'
+    Check '読み取りの画面にカメラの映像を出す' ((Until 'scan' { Shown '相手の PC の QR コードを映す' }) -and (Shown '読み取り用のカメラの映像'))
+    Press '戻る'
+    $null = Until 'choose again' { Shown '接続する PC を選ぶ' }
     Press '閉じる'
 
     # QR below 「＋」
     Check '「＋」の下に LAN の QR を出し、種類がわかる' ([bool](Until 'join code' { (Shown 'スマホで読み取る QR コード') -and (Below 'LAN' 'スマホで読み取る QR コード') }))
+    Press 'カメラや端末を追加'
+    Check 'SharePointは無効で始まり、「＋」のQRも選べない。LANは選べる' ((Until 'page' { Choice "$page 有効" }) -and (Chosen "$page 無効") -and -not (Choice "$joinPage 有効").Current.IsEnabled -and (Chosen "$joinLan 有効"))
+    Set-Choice "$page 有効"
+    Check 'アドレスがなければ有効にせず、理由を出す' ((Until 'address' { FindLike 'SpLanCamera のページのアドレス*' }) -and (Until 'off again' { Chosen "$page 無効" }))
+    Set-Choice "$joinLan 無効"
+    Press '閉じる'
+    Check '「＋」のQRを無効にすると消える' ([bool](Until 'no join code' { -not (Shown 'スマホで読み取る QR コード') }))
+    Press 'カメラや端末を追加'
+    $kept = [bool](Until 'kept' { Chosen "$joinLan 無効" })
+    Set-Choice "$lan 無効"
+    Check 'LANを無効にするとQRが消えて受付も止まり、「＋」のQRも選べない' ($kept -and (Until 'lan off' { -not (Shown '登録用の QR コード') -and -not (Code) -and -not (Choice "$joinLan 有効").Current.IsEnabled }) -and -not (Get-Content (Join-Path $data 'profile.json') -Raw | ConvertFrom-Json).RemoteControlEnabled)
+    Set-Choice "$lan 有効"
+    $null = Until 'lan on' { (Code) -and (Choice "$joinLan 有効").Current.IsEnabled }
+    Set-Choice "$joinLan 有効"
+    Press '閉じる'
+    Check '有効に戻すと「＋」のQRも戻る' ([bool](Until 'join code again' { Shown 'スマホで読み取る QR コード' }))
     Press '設定'
     Press '接続'
-    $lan = Until 'choice' { Choice 'LAN' }
-    Check 'SharePoint が未設定なら「＋」の QR は LAN で、SharePoint は選べない' ($lan.GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected -and -not (Choice 'SharePoint').Current.IsEnabled)
+    Check '設定の「接続」には、移した項目を残さない' ((Until 'connect' { Shown '別端末のカメラを追加する' }) -and -not (Find 'ブラウザーからの接続を使う') -and -not (Find 'このページで待機する') -and -not (Find '「＋」に出す QR コード'))
     Press '閉じる'
 
     # 映像を受信
@@ -147,7 +193,7 @@ try {
 
     # arriving cameras
     Check '届いたカメラが自動で使用になり本番に出る' ((Until 'auto' { (Used '別室 X1') -and (Used '別室 X2') }) -and (Shown '本番'))
-    Check '即時反映ではプレビューと「本番に反映」を出さない' (-not (Shown 'プレビュー') -and -not (Shown '本番に反映'))
+    Check '即時反映ではプレビューと「反映」を出さない' (-not (Shown 'プレビュー') -and -not (Shown '反映'))
     Check '自分のカメラは自動で使用にしない' (-not (Used '画面試験 自席1（この端末）'))
     Check '番号は使用にした順' ((FindLike '`[1`] 別室 X1*') -and (FindLike '`[2`] 別室 X2*'))
     Use '画面試験 自席1（この端末）'
@@ -178,6 +224,15 @@ try {
     Check '上の一覧に「配信オフ」を付ける' ([bool](FindLike '*別室（配信オフ）*'))
     $null = Send 'resume-sending'
     $null = Until 'back' { (Tile '別室 X1') -and -not (FindLike '*：相手の配信がオフです*') }
+
+    # The compact view shares selection with the normal studio.
+    Press '簡易表示'
+    Check '簡易表示で会議出力の状態を表示' ([bool](Until 'simple' { (Shown '詳細操作') -and (Shown '使用するカメラ') -and (FindLike '*試験用*会議*') }))
+    Press '選択 画面試験 自席1（この端末）'
+    Check '簡易表示でカメラを変更し、映像の状態を表示' ([bool](Until 'input' { FindLike '*自席1*映像受信中*' }))
+    if ($KeepImage) { Start-Sleep -Milliseconds 650; Picture (Root) ($KeepImage -replace '\.png$', '-meeting.png') }
+    Press '詳細操作'
+    Check '詳細に戻っても選択維持' ([bool](Until 'return' { (Used '画面試験 自席1（この端末）') -and -not (Used '別室 X1') }))
 
     # one camera at once
     Press '単一 画面試験 自席1（この端末）'
@@ -260,14 +315,14 @@ try {
 
     # confirm mode
     Press '設定'
-    Toggle '本番前に確認する（「本番に反映」を押すまで切り替えない）'
+    Toggle 'スタジオモード（プレビュー画面で確認して「反映」を押したら配信に反映する）'
     Press '閉じる'
-    Check '「本番前に確認する」でプレビューと「本番に反映」を出す' ([bool](Until 'confirm' { (Shown 'プレビュー') -and (Shown '本番に反映') }))
+    Check 'スタジオモードでプレビューと「反映」を出す' ([bool](Until 'confirm' { (Shown 'プレビュー') -and (Shown '反映') }))
     Use '画面試験 自席1（この端末）'
     # Names over プレビュー and 本番: both show one camera only after the take.
     Check '反映するまで本番は変わらない' ([bool](Until 'kept' { (Shown '別室 X1') -and (Shown '別室 X1＋画面試験 自席1') }))
-    Press '本番に反映'
-    Check '「本番に反映」で変わる' ([bool](Until 'taken' { -not (Shown '別室 X1＋画面試験 自席1') }))
+    Press '反映'
+    Check '「反映」で変わる' ([bool](Until 'taken' { -not (Shown '別室 X1＋画面試験 自席1') }))
 
     # tray: only used cameras keep running
     $before = Until 'both' { (Capturing) -eq 2 }
@@ -297,7 +352,7 @@ try {
     Check '停止したまま再起動しても再開しない' ([bool](Until 'still stopped' { (FindLike '*配信停止中') -and (Shown '配信を再開') }))
     Press '配信を再開'
     Check '再起動後に使用と配信を復元' ([bool](Until 'restored' { (Used '別室 X1') -and -not (Used '別室 X2') -and (IsOn '配信 画面試験 自席2（この端末）') }))
-    Check '確認の設定も残る' ([bool](Until 'confirm kept' { Shown '本番に反映' }))
+    Check '確認の設定も残る' ([bool](Until 'confirm kept' { Shown '反映' }))
 
     # receiving switched off for one PC, a camera switched off
     Press '設定'
@@ -313,7 +368,8 @@ try {
     Check '無効にしたカメラは枠からも相手の一覧からも消え、設定には残る' ((Until 'gone' { -not (Tile '画面試験 自席2（この端末）') -and @((Send 'status').Peers[0].Inputs).Count -eq 0 }) -and (Shown '有効 自席2'))
     if ($KeepImage) { Picture (Root) ($KeepImage -replace '\.png$', '-camera.png') }
     Press '閉じる'
-    Press 'カメラや端末を追加'
+    Press '設定'
+    Press '接続'
     Press 'デスクトップアプリへ接続する'
     Press 'カメラで QR コードを読み取る'
     Check '無効のカメラは QR の読み取りに出さない' ((Until 'scan at once' { Shown '相手の PC の QR コードを映す' }) -and -not (Shown '自席2'))
@@ -330,8 +386,22 @@ try {
     Check '再起動しても無効のままで、戻すと配信も元に戻る' ($kept -and (Until 'enabled' { (Shown '配信 画面試験 自席2（この端末）') -and (IsOn '配信 画面試験 自席2（この端末）') }) -and -not (Used '画面試験 自席2（この端末）'))
 
     # as a display PC: the program of the other PC, and nothing else
-    function Role($name) { Press '設定'; Press '詳細'; (Until $name { Find $name }).GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select(); Press '今すぐ再起動'; $null = $script:p.WaitForExit(10000); $script:p = Until 'restarted' { Running | Select-Object -First 1 }; $null = $script:p.Handle; $script:win = Window $script:p }
-    Role '表示'
+    function Pick($name) { Press '設定'; Press '詳細'; (Until $name { Choice $name }).GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Select() }
+    function Changed($name) { $h = Window $script:p $script:win; if ($h) { $script:win = $h; $script:role = $name }; [bool]$h }
+    $kept = $p.Id
+    $null = Until 'receiving' { FindLike '*中*' -and (Capturing) -gt 0 }
+    Pick '表示'
+    Check '受信中に役割を変えると、切れるものを示して確認する' ((Until 'asked' { FindLike '*いったん切断されます：*別室*を受信中*' }) -and (Shown '切断して切り替える'))
+    if ($KeepImage) { Picture (Root) ($KeepImage -replace '\.png$', '-role-ask.png') }
+    Press 'やめる'
+    Check '「やめる」で元の役割のまま続ける' ((Until 'kept' { -not (Shown '切断して切り替える') }) -and (Choice '送受信').GetCurrentPattern([Windows.Automation.SelectionItemPattern]::Pattern).Current.IsSelected -and (Capturing) -gt 0)
+    Press '閉じる'
+    Pick '表示'
+    $began = Get-Date
+    Press '切断して切り替える'
+    $done = Changed '表示'
+    Check '確認するとアプリを終了せずに画面が変わる' ($done -and -not $p.HasExited -and $p.Id -eq $kept -and (Until 'display' { Shown '受信機の本番' }) -and (Get-Content (Join-Path $data 'profile.json') -Raw | ConvertFrom-Json).Role -eq 'Display') ('{0:0.0}秒' -f ((Get-Date) - $began).TotalSeconds)
+    Check '切り替えた後、登録した相手とつながり直す' ([bool](Until 'reconnected' { (Send 'status').Peers[0].Connected }))
     $null = Send 'select' @{ input = "$((Send 'status').DeviceId)/test-1" }
     $null = Until 'program' { $null = Send 'cut'; (Send 'status').Program }
     Check '表示機は許可されるまで、することを案内する' ((Until 'told' { Shown '受信機で「本番の映像を送る」をオンにしてください' }) -and (Shown '受信機の本番') -and -not (Shown 'カメラや端末を追加') -and -not (Shown '配信を停止') -and -not (Shown 'シーンを保存'))
@@ -355,12 +425,13 @@ try {
     Press '閉じる'
     $null = Send 'program-to' @{ deviceId = $me; on = $false }
     Check '許可を取り消すと止まる' ([bool](Until 'ended' { Shown '受信機で「本番の映像を送る」をオンにしてください' }))
-    Role '送受信'
+    Pick '送受信'
+    Check '送受信がないときは、確認せずにすぐ変わる' ((Changed '送受信') -and (Until 'both' { Shown 'カメラや端末を追加' }))
     $null = Until 'tiles' { Tile '画面試験 自席1（この端末）' }
 
     # settings: four parts, 解除 in two steps, registration by address
     Press '設定'
-    Check '設定は「基本」から' ((Until 'basic' { Shown '本番前に確認する（「本番に反映」を押すまで切り替えない）' }) -and -not (FindLike '端末ID*'))
+    Check '設定は「基本」から' ((Until 'basic' { Shown 'スタジオモード（プレビュー画面で確認して「反映」を押したら配信に反映する）' }) -and -not (FindLike '端末ID*'))
     Press '詳細'
     Check '端末IDは「詳細」にある' ([bool](Until 'detail' { FindLike '端末ID*' }))
     Press '接続'
@@ -383,7 +454,7 @@ try {
     Check '6桁でない PIN は送らずに案内' ([bool](Until 'format' { FindLike '*6桁の PIN を入力*' }))
     Enter 'PIN' '１２３ ４５６'
     Press '登録する'
-    Check 'PIN の受付がないと日本語で案内' ([bool](Until 'closed' { FindLike '相手の PC で「デスクトップアプリからの接続を待つ」*' }))
+    Check 'PIN の受付がないと日本語で案内' ([bool](Until 'closed' { FindLike '相手の PC で「別端末のカメラを追加する」*' }))
     Enter 'PIN' (Send 'pair-open').pin
     Press '登録する'
     Check 'アドレスと PIN で登録できる' ([bool](Until 'registered' { FindLike '* を登録しました' }))
@@ -393,11 +464,11 @@ try {
 
     # a phone that tells its lenses (made here, loopback only): the adjust window offers them instead of the motor buttons
     Press 'カメラや端末を追加'
-    Press 'ブラウザーからの接続を待つ'
-    $code = Until 'code' { $e = FindLike 'コード ??????　残り*'; if ($e) { $e.Current.Name -replace '^コード (\d{6}).*$', '$1' } }
+    $code = Until 'code' { Code }
     $url = [uri](Find 'ブラウザーで開くアドレス').GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value
     $origin = $url.GetLeftPart('Authority')
     $r = Invoke-WebRequest "$origin/api/pair" -Method Post -ContentType 'application/json' -Headers @{ Origin = $origin } -Body (@{ code = $code; label = '試験スマホ' } | ConvertTo-Json)
+    Check '登録に使われたら名前を出し、次のQRに替わる' ([bool](Until 'phone added' { (Shown '試験スマホ を登録しました') -and (Code) -and (Code) -ne $code -and (Shown '登録用の QR コード') }))
     Press '閉じる'
     $phone = [Net.WebSockets.ClientWebSocket]::new()
     $phone.Options.SetRequestHeader('Origin', $origin)

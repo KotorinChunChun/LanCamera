@@ -123,7 +123,7 @@ canvas, video { object-fit: contain; }
 #stage canvas { --shape: 1.7778; width: min(100cqw, 100cqh * var(--shape)); height: auto; aspect-ratio: var(--shape); }
 
 @media (max-width: 899px) and (orientation: portrait) {
-  .pinned .main > .frame { position: sticky; top: var(--top); z-index: 5; }
+  .pinned .main > .frame.pg { position: sticky; top: var(--top); z-index: 5; }
   .main { display: contents; }
 }
 @media (min-width: 900px), (min-width: 700px) and (orientation: landscape) {
@@ -133,3 +133,21 @@ canvas, video { object-fit: contain; }
   #ctl { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); align-items: start; }
   .pinned .main { position: sticky; top: var(--top); max-height: calc(100dvh - var(--top) - var(--tabs) - 6px - env(safe-area-inset-bottom)); overflow: auto; }
 }
+
+.planned { outline: 2px solid #22c55e; outline-offset: -2px; }
+.signal { position: absolute; inset: auto 0 0; padding: 6px; background: #191301ed; color: #fde68a; text-align: center; }
+#main .frame { min-width: 0; }
+#confirm .pair button { padding-inline: 4px; }
+#confirm .pair .take { flex: 1.7; }
+@media (min-width: 900px), (min-width: 700px) and (orientation: landscape) {
+  #main.studio { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #main.studio > :not(.frame) { grid-column: 1 / -1; }
+  #main.studio .frame { width: 100%; }
+}
+
+#publisher { padding: 10px; gap: 12px; }
+#publisher h1 { margin: 0; font-size: 22px; }
+#publisher a { color: #93c5fd; }
+#publisher strong { color: #7dd3fc; direction: ltr; unicode-bidi: isolate; }
+#publisher #status { color: #fde68a; }
+#publisher canvas { aspect-ratio: 16/9; height: auto; border-radius: 6px; }

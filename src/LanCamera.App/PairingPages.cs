@@ -28,13 +28,6 @@ internal abstract class PairingPage : StackPanel
     public virtual void Refresh() { }
     public virtual void Leave() { }
 
-    protected static Button Choice(string text, Action act)
-    {
-        var button = new Button { Content = text, MinWidth = 360, FontSize = 20, Padding = new Thickness(20, 14, 20, 14), HorizontalAlignment = HorizontalAlignment.Left };
-        button.Click += (_, _) => act();
-        return button;
-    }
-
     protected static Button Small(string text, Action act)
     {
         var button = new Button { Content = text, HorizontalAlignment = HorizontalAlignment.Left };
@@ -43,99 +36,182 @@ internal abstract class PairingPage : StackPanel
     }
 
     /// <summary>Said after a registration: it only allows the connection. Receiving is a choice of its own, off at first.</summary>
-    protected static UIElement ReceiveChoice(LanCameraNode node, TrustedPeer peer) => node.Switcher is null ? new Border()
+    internal static UIElement ReceiveChoice(LanCameraNode node, TrustedPeer peer) => node.Switcher is null ? new Border()
         : new CheckBox { Content = $"{peer.DisplayName} の映像を受信する", IsChecked = node.IsReceiving(peer.DeviceId), HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 8, 0, 8) }
             .OnTicked(on => node.SetReceiving(peer.DeviceId, on));
 }
 
-/// <summary>The three ways to add something.</summary>
-internal sealed class AddMenu : PairingPage
+/// <summary>
+/// 「別端末のカメラを追加する」, the same screen from 「＋」 and from the settings: everything that waits for others, side by side,
+/// with its own 有効 / 無効. It accepts registrations as long as it is open.
+/// </summary>
+internal sealed class AddPage : PairingPage
 {
+    public const string ScreenName = "別端末のカメラを追加する";
     public const string ConnectName = "デスクトップアプリへ接続する";
-    public const string WaitName = "デスクトップアプリからの接続を待つ";
-    public const string BrowserName = "ブラウザーからの接続を待つ";
+    private readonly BrowserPairingPanel? _browser;
+    private readonly WaitPanel _wait;
+    private readonly SharePointPanel? _page;
+    private readonly List<Action> _states = [];
 
-    public AddMenu(Action connect, Action wait, Action? browser)
+    /// <param name="sample">Verification aid: made-up PINs instead of a real window.</param>
+    public AddPage(NodeHost host, SharePointPage? page, Func<IReadOnlyList<(string, DateTimeOffset)>>? sample = null)
     {
-        Head("追加");
-        Children.Add(Ui.Heading("自分から接続する"));
-        Children.Add(Choice(ConnectName, connect));
-        Children.Add(Ui.Heading("相手からの接続を受ける"));
-        Children.Add(Choice(WaitName, wait));
-        if (browser is not null) Children.Add(Choice(BrowserName, browser));
-    }
-}
-
-internal sealed class BrowserPage : PairingPage
-{
-    private readonly BrowserPairingPanel _panel;
-
-    public BrowserPage(NodeHost host)
-    {
-        Head(AddMenu.BrowserName);
-        _panel = new BrowserPairingPanel(host);
-        if (host.Node.JoinLink is not { } link)
+        Head(ScreenName);
+        var node = host.Node;
+        var columns = new Grid();
+        // Titles, 有効 / 無効 and the codes stand in rows, so that the codes are level. Shown is what the settings say.
+        for (var row = 0; row < 4; row++) columns.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        void Column(string title, UIElement content, JoinQr? way = null, Func<bool>? on = null, Action<bool>? set = null)
         {
-            Children.Add(_panel);
-            _ = _panel.ShowAsync();
-            return;
+            var at = columns.ColumnDefinitions.Count;
+            columns.ColumnDefinitions.Add(new ColumnDefinition { MaxWidth = 460 });
+            void Put(UIElement element, int row)
+            {
+                var cell = new Border { Padding = new Thickness(at == 0 ? 0 : 20, 0, 0, 0), Child = element };
+                Grid.SetColumn(cell, at);
+                Grid.SetRow(cell, row);
+                columns.Children.Add(cell);
+            }
+            Put(Ui.Heading(title), 0);
+            Put(content, 2);
+            if (way is null) return;
+            var use = Ui.OnOff(title, on!(), set!);
+            Put(use.Element, 1);
+            // One code at most: the other one goes when this one comes.
+            var below = Ui.OnOff($"「＋」に出すQRコード {(way == JoinQr.Lan ? "LAN" : "SharePoint")}", node.Profile.ShownJoinQr == way,
+                show => node.UpdateProfile(p => show ? p with { JoinQr = way, JoinQrOff = false } : p with { JoinQrOff = true }));
+            Put(new StackPanel { Children = { Ui.Heading("「＋」に出すQRコード"), below.Element } }, 3);
+            _states.Add(() =>
+            {
+                use.Show(on());
+                below.Element.IsEnabled = on();
+                below.Show(on() && node.Profile.ShownJoinQr == way);
+            });
         }
-        var qr = new Image { Source = Ui.Draw(QrCode.Encode(link)), Width = 280, Height = 280, HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 4, 0, 8) }.Named("SharePoint の QR コード");
-        RenderOptions.SetBitmapScalingMode(qr, BitmapScalingMode.NearestNeighbor);
-        Children.Add(Ui.Heading("SharePoint のページから"));
-        Children.Add(qr);
-        Children.Add(Ui.Line("スマホで読み取り、会社のアカウントでサインインします", sub: true));
-        Children.Add(Ui.Heading("この PC に直接"));
-        Children.Add(_panel);
+        if (host.ReceivesPhones && page is not null)
+        {
+            _page = new SharePointPanel(host, page);
+            Column("SharePointのページから", _page, JoinQr.SharePoint, () => node.Profile.SharePointEnabled, async show => { await _page.SetAsync(show); Refresh(); });
+        }
+        if (host.ReceivesPhones)
+        {
+            _browser = new BrowserPairingPanel(host);
+            Column("このPCにLAN経由で直接", _browser, JoinQr.Lan, () => node.Profile.RemoteControlEnabled, async show => { await _browser.SetEnabledAsync(show); Refresh(); });
+        }
+        Column("デスクトップアプリから", _wait = new WaitPanel(node, sample));
+        Children.Add(columns);
+        Refresh();
     }
 
-    public override void Refresh() => _panel.Refresh();
+    public override void Refresh()
+    {
+        _page?.Refresh();
+        _browser?.Refresh();
+        _wait.Refresh();
+        foreach (var show in _states) show();
+    }
+
+    public override void Leave()
+    {
+        _browser?.Close();
+        _wait.Close();
+    }
 }
 
-/// <summary>A PIN and a QR code for another PC. The waiting lasts as long as this screen.</summary>
-internal sealed class WaitPage : PairingPage
+/// <summary>The page in SharePoint where this PC waits: its QR code, its state and its address.</summary>
+internal sealed class SharePointPanel : StackPanel
+{
+    private readonly NodeHost _host;
+    private readonly SharePointPage _page;
+    private readonly Image _qr = Ui.QrImage("SharePoint の QR コード");
+    private readonly TextBlock _state = Ui.Line("", sub: true);
+    private readonly Button _signIn = new() { Content = "サインインの画面を開く", HorizontalAlignment = HorizontalAlignment.Left };
+    private readonly TextBox _url;
+    private readonly TextBlock _problem = Ui.Line("");
+    private string? _drawn;
+
+    public SharePointPanel(NodeHost host, SharePointPage page)
+    {
+        (_host, _page) = (host, page);
+        _url = new TextBox { Text = host.Node.Profile.SharePointUrl ?? "", MaxLength = 1024 }.Named("SharePoint のページのアドレス");
+        _url.LostKeyboardFocus += async (_, _) => { if (_url.Text.Trim() != (host.Node.Profile.SharePointUrl ?? "")) await SetAsync(host.Node.Profile.SharePointEnabled); };
+        _signIn.Click += (_, _) => page.ShowWindow();
+        _problem.Foreground = Ui.Res("Warn");
+        Children.Add(_qr);
+        Children.Add(_state);
+        Children.Add(_signIn);
+        Children.Add(Ui.Line("ページのアドレス", sub: true));
+        Children.Add(_url);
+        Children.Add(_problem);
+        Refresh();
+    }
+
+    /// <summary>Without a usable address nothing changes and the reason is shown.</summary>
+    public async Task SetAsync(bool on)
+    {
+        var text = _url.Text.Trim();
+        var address = SharePointLink.PageAddress(text, _host.Node.Profile.TestProfile);
+        var missing = address is null && (on || text.Length > 0);
+        _problem.Text = missing ? "SpLanCamera のページのアドレス（https://…sharepoint.com/…/….aspx）を入れてください" : "";
+        if (missing && on) return;
+        // Switched off in spite of a wrong address: the last good one stays.
+        var kept = missing ? _host.Node.Profile.SharePointUrl : address?.ToString();
+        if (!missing) _url.Text = kept ?? "";
+        try { await _host.SetSharePointAsync(on, kept); }
+        catch (Exception ex) when (ex is InvalidOperationException or System.IO.IOException or System.Security.Cryptography.CryptographicException) { RuntimeLog.Error("sharepoint", ex); }
+        _page.Apply();
+        Refresh();
+    }
+
+    public void Refresh()
+    {
+        var link = _host.Node.Profile.SharePointEnabled ? _host.Node.JoinLink : null; // also null until the page is open
+        var (text, signIn) = _page.Status;
+        _state.Text = text;
+        _state.Visibility = text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        _signIn.Visibility = signIn ? Visibility.Visible : Visibility.Collapsed;
+        _problem.Visibility = _problem.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (link == _drawn) return;
+        _drawn = link;
+        _qr.Source = link is null ? null : Ui.Draw(QrCode.Encode(link));
+    }
+}
+
+/// <summary>A QR code and a PIN for another PC. The waiting lasts until it is closed.</summary>
+internal sealed class WaitPanel : StackPanel
 {
     private readonly LanCameraNode _node;
     private readonly Func<IReadOnlyList<(string Pin, DateTimeOffset End)>>? _sample;
-    private readonly TextBlock _pin = new() { FontSize = 48, FontWeight = FontWeights.SemiBold };
+    private readonly TextBlock _pin = new() { FontSize = 28, FontWeight = FontWeights.SemiBold };
     private readonly TextBlock _left = Ui.Line("", sub: true);
-    private readonly TextBlock _oldPin = new() { FontSize = 22, Margin = new Thickness(0, 14, 0, 0) };
-    private readonly TextBlock _oldLeft = Ui.Line("", sub: true);
-    private readonly TextBlock _here = Ui.Line("");
-    private readonly Image _qr = new() { Width = 280, Height = 280, Margin = new Thickness(0, 0, 24, 8) };
-    private readonly DockPanel _open;
+    private readonly TextBlock _oldPin = Ui.Line("");
+    private readonly TextBlock _here = Ui.Line("", sub: true);
+    private readonly Image _qr = Ui.QrImage("接続用の QR コード");
+    private readonly StackPanel _open;
     private readonly StackPanel _ended = new() { Visibility = Visibility.Collapsed };
-    private readonly TextBlock _result = new() { FontSize = 22, TextWrapping = TextWrapping.Wrap };
+    private readonly TextBlock _result = new() { FontSize = 20, TextWrapping = TextWrapping.Wrap };
     private readonly ContentControl _receive = new() { Focusable = false };
-    private readonly Button _again;
+    private readonly Button _again = new() { HorizontalAlignment = HorizontalAlignment.Left };
     private PairingWindow? _window;
     private string? _drawn;
 
-    /// <param name="sample">Verification aid: made-up PINs instead of a real window.</param>
-    public WaitPage(LanCameraNode node, Func<IReadOnlyList<(string, DateTimeOffset)>>? sample = null)
+    public WaitPanel(LanCameraNode node, Func<IReadOnlyList<(string, DateTimeOffset)>>? sample)
     {
         _node = node;
         _sample = sample;
-        RenderOptions.SetBitmapScalingMode(_qr, BitmapScalingMode.NearestNeighbor);
-        _qr.Named("接続用の QR コード");
-        DockPanel.SetDock(_qr, Dock.Left);
-        _open = new DockPanel // the text wraps beside the code, so that both PINs are seen in the smallest window
-        {
-            Children = { _qr, new StackPanel { VerticalAlignment = VerticalAlignment.Center, Children = { Ui.Line($"相手の PC の「{AddMenu.ConnectName}」で、QR コードを読み取るか PIN を入力します", sub: true), _pin, _left, _oldPin, _oldLeft } } },
-        };
-        _again = Small("もう 1 台登録する", Begin);
+        _open = new StackPanel { Children = { _qr, _pin, _left, _oldPin, _here } };
+        _again.Click += (_, _) => Begin();
         _ended.Children.Add(_result);
         _ended.Children.Add(_receive);
         _ended.Children.Add(_again);
         Children.Add(_open);
         Children.Add(_ended);
-        Children.Add(_here);
         Begin();
     }
 
     private void Begin()
     {
-        Head("デスクトップアプリからの接続を待っています");
         if (_sample is null) _window = _node.WaitForPairing();
         _drawn = null;
         _open.Visibility = Visibility.Visible;
@@ -143,25 +219,25 @@ internal sealed class WaitPage : PairingPage
         Refresh();
     }
 
-    public override void Refresh()
+    public void Refresh()
     {
+        if (_open.Visibility != Visibility.Visible) return;
         var pins = _sample?.Invoke() ?? [.. _window!.Pins.Select(p => (p.Pin, p.ExpiresAt))];
         if (pins.Count == 0) { End(); return; }
-        _pin.Text = Group(pins[0].Pin);
+        _pin.Text = "PIN " + Group(pins[0].Pin);
         _pin.Named($"PIN {pins[0].Pin}");
-        _left.Text = "残り " + Left(pins[0].End);
+        _left.Text = "残り " + Ui.Left(pins[0].End);
         var old = pins.Count > 1;
-        _oldPin.Visibility = _oldLeft.Visibility = old ? Visibility.Visible : Visibility.Collapsed;
+        _oldPin.Visibility = old ? Visibility.Visible : Visibility.Collapsed;
         if (old)
         {
-            _oldPin.Text = $"前の PIN {Group(pins[1].Pin)}";
+            _oldPin.Text = $"前の PIN {Group(pins[1].Pin)}　残り {Ui.Left(pins[1].End)}";
             _oldPin.Named($"前の PIN {pins[1].Pin}");
-            _oldLeft.Text = "残り " + Left(pins[1].End);
         }
         var port = _node.ControlEndPoint?.Port;
         var addresses = NodeHost.LanAddresses(_node.Profile);
         _here.Text = addresses.Count == 0 ? "ネットワークに接続されていません"
-            : $"この PC：{_node.Profile.Name}　{string.Join("　", addresses)}{(port is null or 47600 ? "" : $"　ポート {port}")}";
+            : $"{_node.Profile.Name}　{string.Join("　", addresses)}{(port is null or 47600 ? "" : $"　ポート {port}")}";
         var link = _window is null ? "LANCAMERA:sample" : _node.PairingLinkText(_window);
         if (link == _drawn) return;
         _drawn = link;
@@ -174,29 +250,19 @@ internal sealed class WaitPage : PairingPage
         var peer = _window!.PairedPeer;
         _open.Visibility = Visibility.Collapsed;
         _ended.Visibility = Visibility.Visible;
-        _drawn = null;
         _qr.Source = null;
-        _here.Text = "";
-        if (peer is not null) Head("登録が終わりました");
-        else Head("受付を終了しました");
         _result.Text = peer is not null ? $"{peer.DisplayName} を登録しました" : _window.ClosedReason == "attempts-exhausted" ? $"PIN の間違いが {PairingWindow.MaxAttempts} 回になったため、受付を終了しました" : "受付を終了しました";
         _result.Foreground = Ui.Res(peer is not null ? "Preview" : "Warn");
-        _receive.Content = peer is null ? null : ReceiveChoice(_node, peer);
+        _receive.Content = peer is null ? null : PairingPage.ReceiveChoice(_node, peer);
         _again.Content = peer is not null ? "もう 1 台登録する" : "もう一度待つ";
     }
 
-    public override void Leave()
+    public void Close()
     {
         if (_window is { IsOpen: true }) _node.ClosePairing();
     }
 
     private static string Group(string pin) => $"{pin[..3]} {pin[3..]}";
-
-    private static string Left(DateTimeOffset end)
-    {
-        var s = Ui.SecondsLeft(end);
-        return s >= 60 ? $"{s / 60}分{s % 60:00}秒" : $"{s}秒";
-    }
 }
 
 /// <summary>Connects to a waiting PC: chosen from the list, by its address, or by the QR code on its screen.</summary>
@@ -263,7 +329,7 @@ internal sealed class ConnectPage : PairingPage
                 Head("接続する PC を選ぶ");
                 _selected = null;
                 _listed = "-";
-                Children.Add(Ui.Line($"相手の PC で「{AddMenu.WaitName}」を開いておきます", sub: true));
+                Children.Add(Ui.Line($"相手の PC で「{AddPage.ScreenName}」を開いておきます", sub: true));
                 if (_searches) Children.Add(_searching);
                 Children.Add(_list);
                 Children.Add(new Border { Height = 12 });
@@ -394,7 +460,7 @@ internal sealed class ConnectPage : PairingPage
         "no-address" => "QR コードに接続先がありません",
         _ when byCode => "QR コードの期限が切れています。相手の PC の画面で新しい QR コードを読み取ってください",
         "wrong-pin" => $"PIN が違います（残り {ex.RemainingAttempts} 回）",
-        _ => $"相手の PC で「{AddMenu.WaitName}」を開いてから、もう一度押してください",
+        _ => $"相手の PC で「{AddPage.ScreenName}」を開いてから、もう一度押してください",
     };
 
     // ---------------------------------------------------------------- QR code

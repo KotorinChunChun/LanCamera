@@ -75,6 +75,8 @@ public sealed record NodeProfile
     public string? DisplaySource { get; init; }
     /// <summary>Chosen in the settings; null: see <see cref="ShownJoinQr"/>.</summary>
     public JoinQr? JoinQr { get; init; }
+    /// <summary>No code below 「＋」. A setting of its own: an older version cannot read a new value of <see cref="JoinQr"/>.</summary>
+    public bool JoinQrOff { get; init; }
     /// <summary>The order of the cameras in the lists of the window and of the pages; the others follow behind.</summary>
     public List<string> InputOrder { get; init; } = [];
     /// <summary>配信を停止 was pressed: nothing is sent, also after a restart, until 配信を再開.</summary>
@@ -89,9 +91,9 @@ public sealed record NodeProfile
     public List<PeerEndpoint> ManualPeers { get; init; } = [];
     public BrokerSettings Broker { get; init; } = new();
 
-    /// <summary>Not chosen: SharePoint when its page is used, otherwise the LAN page.</summary>
+    /// <summary>Null: none. Not chosen: SharePoint when its page is used, otherwise the LAN page.</summary>
     [JsonIgnore]
-    public JoinQr ShownJoinQr => !SharePointEnabled ? Runtime.JoinQr.Lan : JoinQr ?? Runtime.JoinQr.SharePoint;
+    public JoinQr? ShownJoinQr => JoinQrOff ? null : !SharePointEnabled ? Runtime.JoinQr.Lan : JoinQr ?? Runtime.JoinQr.SharePoint;
 
     [JsonIgnore]
     public IPAddress BindAddress => TestProfile ? IPAddress.Loopback : IPAddress.Any;

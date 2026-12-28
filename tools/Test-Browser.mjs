@@ -1,5 +1,5 @@
-// Browser page end to end on this PC (v0.1.13): two test nodes on loopback, headless Edge with its built-in fake camera.
-// Usage: node tools/Test-Browser.mjs [--keep-images DIR] [--part 1|2]     Both parts run side by side, each with its own nodes and browser.
+// Browser page end to end on this PC (v0.1.16): two test nodes on loopback, headless Edge with its built-in fake camera.
+// Usage: node tools/Test-Browser.mjs [--keep-images DIR] [--part 1|2|sdk]     Both parts run side by side, each with its own nodes and browser.
 // Needs a Release build. Uses no external connection, no physical camera and no saved profile.
 import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync, existsSync, readFileSync, realpathSync } from "node:fs";
@@ -25,7 +25,7 @@ if (!part) {
   console.log(codes.every((c) => c === 0) ? "すべて合格" : "不合格あり");
   process.exit(codes.every((c) => c === 0) ? 0 : 1);
 }
-if (part !== "1" && part !== "2") throw new Error("--part 1|2");
+if (part !== "1" && part !== "2" && part !== "sdk") throw new Error("--part 1|2|sdk");
 const work = realpathSync.native(mkdtempSync(join(tmpdir(), "lancamera-browser-")));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const children = [];
@@ -228,7 +228,10 @@ try {
   const like = (c, x, y, w, h) => Math.abs(c.x - x) < 0.012 && Math.abs(c.y - y) < 0.012 && Math.abs(c.w - w) < 0.012 && Math.abs(c.h - h) < 0.012;
   const becomes = (what, name, ...want) => until(what, async () => like(await crop(name), ...want), 4000).catch(async () => { console.log("  " + what + " " + JSON.stringify(await crop(name))); return false; });
 
-  if (part === "1") {
+  if (part === "sdk") {
+    const { testPublisher } = await import("./Test-Publisher.mjs");
+    await testPublisher({ B, browser, status, until, check, sleep, images });
+  } else if (part === "1") {
   // --- nothing is sent or received until it is chosen on the device
   await sleep(500);
   check("登録直後は選ぶ画面だけで、送信も受信もしない", await phone.eval(`${shown("choose")} && !${shown("ctl")} && !${shown("cam")} && window.made === 0`) && (await status()).Browsers.length === 0);
@@ -842,7 +845,30 @@ try {
     if (s.Instant || s.Transition || JSON.stringify(s.Program) !== JSON.stringify(before)) held = false;
     await sleep(150);
   }
+  const studioReady = `!document.getElementById("planned").hidden && !document.getElementById("preview").hidden &&
+    document.getElementById("pvLost").hidden && document.getElementById("pgLost").hidden &&
+    document.getElementById("preview").getBoundingClientRect().width > 0`;
+  await until("studio images", () => pc.eval(studioReady));
+  check("合成プレビューを本番の隣に受信", await pc.eval(`document.getElementById("preview").getBoundingClientRect().left > document.getElementById("program").getBoundingClientRect().left`));
   await pc.shot("pc-confirm");
+  await pc.cdp("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+  await sleep(350);
+  check("スマホ縦でプレビューが本番の下に収まる", await pc.eval(`document.getElementById("preview").getBoundingClientRect().top >= document.getElementById("program").getBoundingClientRect().bottom && document.documentElement.scrollWidth <= innerWidth`));
+  await pc.shot("mobile-studio");
+  await pc.cdp("Emulation.setDeviceMetricsOverride", { width: 1366, height: 768, deviceScaleFactor: 1, mobile: false });
+  await pc.eval(click("#cancel"));
+  await until("cancel preview", async () => JSON.stringify((await status()).Preview) === JSON.stringify(before));
+  check("取消で本番を変えずに構図を戻す", JSON.stringify((await status()).Program) === JSON.stringify(before));
+  await until("can select again", () => pc.eval(`!${tile("A2")}.querySelector(".pick").disabled`));
+  await pc.eval(`${tile("A2")}.querySelector(".pick").click()`);
+  await until("edited", async () => (await status()).Preview[0] === selected && (await status()).Preview.length === 1);
+  await B.cmd("stop-sending");
+  await until("monitor paused", () => pc.eval(`!document.getElementById("pgLost").hidden && document.getElementById("pgLost").textContent.includes("更新停止")`));
+  check("映像の停止中も操作は接続中でプレビューも停止", await pc.eval(`document.getElementById("conn").hidden && !document.getElementById("pvLost").hidden`));
+  await pc.shot("pc-stopped");
+  await B.cmd("resume-sending");
+  await until("monitor back", () => pc.eval(studioReady));
+  check("再開後は映像の警告が消える", await pc.eval(studioReady));
   await pc.eval(click("#take"));
   await until("take", async () => {
     const s = await status();

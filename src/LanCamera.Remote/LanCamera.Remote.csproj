@@ -11,6 +11,8 @@
   </ItemGroup>
   <ItemGroup>
     <EmbeddedResource Include="wwwroot\index.html" LogicalName="LanCamera.Remote.index.html" />
+    <EmbeddedResource Include="wwwroot\publish.html" LogicalName="LanCamera.Remote.publish.html" />
+    <EmbeddedResource Include="wwwroot\publish.js" LogicalName="LanCamera.Remote.publish.js" />
     <EmbeddedResource Include="wwwroot\app.js" LogicalName="LanCamera.Remote.app.js" />
     <EmbeddedResource Include="wwwroot\app.css" LogicalName="LanCamera.Remote.app.css" />
   </ItemGroup>

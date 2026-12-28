@@ -20,7 +20,7 @@ internal sealed class JoinCode(NodeHost host)
             Close();
             return host.Node.JoinLink;
         }
-        if (!seen || host.Remote is not { } remote || host.RemoteAddresses() is not { Count: > 0 } addresses)
+        if (!seen || host.Node.Profile.ShownJoinQr is null || host.Remote is not { } remote || host.RemoteAddresses() is not { Count: > 0 } addresses)
         {
             Close();
             return null;

@@ -259,6 +259,15 @@ public sealed partial class RemoteControlHost : IAsyncDisposable
                 if (!RequireGet(ctx)) return;
                 await ServeResourceAsync(ctx, "index.html", "text/html; charset=utf-8").ConfigureAwait(false);
                 return;
+            case "/publish":
+                if (!RequireGet(ctx)) return;
+                res.Headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()";
+                await ServeResourceAsync(ctx, "publish.html", "text/html; charset=utf-8").ConfigureAwait(false);
+                return;
+            case "/publish.js":
+                if (!RequireGet(ctx)) return;
+                await ServeResourceAsync(ctx, "publish.js", "text/javascript; charset=utf-8").ConfigureAwait(false);
+                return;
             case "/app.js":
                 if (!RequireGet(ctx)) return;
                 await ServeResourceAsync(ctx, "app.js", "text/javascript; charset=utf-8").ConfigureAwait(false);
@@ -288,7 +297,7 @@ public sealed partial class RemoteControlHost : IAsyncDisposable
             case "/ws/camera":
                 await CameraAsync(ctx).ConfigureAwait(false);
                 return;
-            case "/api/select" or "/api/use" or "/api/crop" or "/api/lens" or "/api/recall" or "/api/take" or "/api/cut" or "/api/qr" or "/api/layout" or "/api/move" or "/api/save" or "/api/logout":
+            case "/api/select" or "/api/use" or "/api/crop" or "/api/lens" or "/api/recall" or "/api/take" or "/api/cut" or "/api/cancel" or "/api/qr" or "/api/layout" or "/api/move" or "/api/save" or "/api/logout":
                 if (!HttpMethods.IsPost(method)) { MethodNotAllowed(ctx, "POST"); return; }
                 await CommandAsync(ctx, path[5..]).ConfigureAwait(false);
                 return;
@@ -413,6 +422,7 @@ public sealed partial class RemoteControlHost : IAsyncDisposable
             control,
             control && _target.Video is not null,
             snap.Instant,
+            control && _target.Video is not null && !snap.Instant,
             _target.BrowserInputRef(e.Id),
             control ? _target.ProgramQr : null,
             snap.AutoLayout ? Layouts.IdOf(null) : Layouts.IdOf(snap.Preview.Layout),
@@ -652,6 +662,9 @@ public sealed partial class RemoteControlHost : IAsyncDisposable
                 command = _target.NewSceneName is { } sceneName ? new SavePreviewCommand(requestId, CommandSource.Remote, null, sceneName) : null;
                 invalid = "保存する配置がありません";
                 break;
+            case "cancel":
+                command = new CancelPreviewCommand(requestId, CommandSource.Remote);
+                break;
             case "take" or "cut":
                 command = body.ExpectedStateVersion is { } v
                     ? new TakeCommand(requestId, CommandSource.Remote, op == "cut" ? Transition.Cut : null) { ExpectedStateVersion = v }
@@ -765,6 +778,7 @@ public sealed partial class RemoteControlHost : IAsyncDisposable
         bool CanControl,
         bool HasVideo,
         bool Instant,
+        bool CanPreview,
         string SelfInput,
         bool? ProgramQr,
         string Layout,

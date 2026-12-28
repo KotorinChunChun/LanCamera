@@ -25,13 +25,15 @@ public sealed record RemoteInputInfo(string InputRef, string Name, string State,
 public sealed record RemoteLens(string Id, string Name);
 
 /// <summary>One JPEG; <paramref name="Version"/> grows with every new picture of the same source.</summary>
-public sealed record RemotePicture(long Version, ReadOnlyMemory<byte> Jpeg);
+public sealed record RemotePicture(long Version, ReadOnlyMemory<byte> Jpeg, long StateVersion = 0);
 
 /// <summary>Pictures for the controller page. Implementations share one encoded picture between all viewers.</summary>
 public interface IRemoteVideoSource
 {
     /// <summary>Keeps the program pictures coming until disposed.</summary>
     IDisposable WatchProgram();
+    IDisposable? WatchPreview() => null;
+    RemotePicture? Preview(long after) => null;
 
     /// <summary>Keeps one input captured/received for viewing until disposed; null: all of them.</summary>
     IDisposable WatchInputs(string? inputRef);

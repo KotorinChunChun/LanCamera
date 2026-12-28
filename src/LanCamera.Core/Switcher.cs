@@ -30,6 +30,7 @@ public sealed record SetLayoutCommand(string RequestId, CommandSource Source, La
 public sealed record ReorderInputsCommand(string RequestId, CommandSource Source, IReadOnlyList<InputRef> Order) : SwitcherCommand(RequestId, Source);
 /// <summary>Changes the crop and/or colour of one input, whether or not it is placed now; other inputs are untouched.</summary>
 public sealed record AdjustInputCommand(string RequestId, CommandSource Source, InputRef Input, RectF? Crop, ColorAdjust? Adjust) : SwitcherCommand(RequestId, Source);
+public sealed record CancelPreviewCommand(string RequestId, CommandSource Source) : SwitcherCommand(RequestId, Source);
 public sealed record SavePreviewCommand(string RequestId, CommandSource Source, string? SceneId, string? Name) : SwitcherCommand(RequestId, Source);
 
 public enum CommandStatus
@@ -68,6 +69,7 @@ public sealed record SwitcherSnapshot(
     /// <summary>Instant mode: the program has not caught up with the preview yet (waiting for video).</summary>
     public bool Pending { get; init; }
 
+    public IReadOnlyList<InputRef> Recovering { get; init; } = [];
     internal Scene? Arranged { get; init; }
     internal Scene? ArrangedTarget { get; init; }
 
@@ -121,12 +123,18 @@ public sealed class Switcher
     private readonly Dictionary<InputRef, InputLook> _looks = [];
     private bool _instant;
     private bool _autoLayout = true;
+    private bool _programAutoLayout = true, _targetAutoLayout;
     private bool _follow;
     private long _followSince;
     private List<InputRef> _aside = [];
     private HashSet<InputRef> _absent = []; // inputs already missing when a partial take started
     private readonly Dictionary<InputRef, long> _missingSince = [];
     private readonly HashSet<InputRef> _away = [];
+    private readonly Dictionary<InputRef, long> _returned = [];
+    private readonly Dictionary<InputRef, long> _checking = [];
+    private static readonly TimeSpan RelapseWindow = TimeSpan.FromSeconds(6);
+    // Longer than the compositor's 1s freshness limit: one isolated frame cannot pass.
+    private static readonly TimeSpan SteadyFor = TimeSpan.FromMilliseconds(1500);
     private IReadOnlyList<SceneLayer>? _motionFrom;
     private long _motionStart;
 
@@ -346,6 +354,11 @@ public sealed class Switcher
                     _stateVersion++;
                     return Done("シーンを保存しました");
                 }
+            case CancelPreviewCommand:
+                if (_instant || _active is not null) return new(CommandStatus.Busy, _stateVersion, "現在は取り消せません", []);
+                SetPreviewLocked(_program);
+                _autoLayout = _programAutoLayout;
+                return Done("本番と同じ構図に戻しました");
             case TakeCommand take:
                 return TakeLocked(take.Override);
             default:
@@ -361,12 +374,14 @@ public sealed class Switcher
         var transition = (overrideTransition ?? _preview.Transition).Clamp();
         if (transition.Kind == TransitionKind.Cut || transition.DurationMs <= 0)
         {
+            _programAutoLayout = _autoLayout;
             _program = _preview;
             _motionFrom = null;
             _programVersion++;
         }
         else
         {
+            _targetAutoLayout = _autoLayout;
             _target = _preview;
             _absent = [.. missing];
             _active = transition;
@@ -470,6 +485,7 @@ public sealed class Switcher
             // Only crops or colours differ: glide there instead of cross-fading a camera with itself.
             _motionFrom = ProgramLayersLocked();
             _motionStart = _time.GetTimestamp();
+            _programAutoLayout = _autoLayout;
             _program = _preview;
             _programVersion++;
             _stateVersion++;
@@ -530,6 +546,7 @@ public sealed class Switcher
             return true;
         }
         if (_time.GetElapsedTime(_transitionStart).TotalMilliseconds < _active.DurationMs) return false;
+        _programAutoLayout = _targetAutoLayout;
         _program = _target;
         _motionFrom = null;
         _programVersion++;
@@ -545,15 +562,40 @@ public sealed class Switcher
         var watched = _program.Inputs.Concat(_preview.Inputs).Concat(_target?.Inputs ?? []).ToHashSet();
         foreach (var i in _missingSince.Keys.Where(i => !watched.Contains(i)).ToList()) _missingSince.Remove(i);
         var changed = _away.RemoveWhere(i => !watched.Contains(i)) > 0;
+        foreach (var i in _returned.Keys.Where(i => !watched.Contains(i)).ToList()) _returned.Remove(i);
+        foreach (var i in _checking.Keys.Where(i => !watched.Contains(i)).ToList()) changed |= _checking.Remove(i);
         foreach (var i in watched)
         {
             if (_isReady(i))
             {
-                _missingSince.Remove(i);
+                if (_missingSince.Remove(i))
+                {
+                    if (_away.Contains(i) && _returned.ContainsKey(i))
+                    {
+                        _checking[i] = _time.GetTimestamp();
+                        changed = true;
+                    }
+                    _returned[i] = _time.GetTimestamp();
+                }
+                if (_checking.TryGetValue(i, out var start))
+                {
+                    if (_time.GetElapsedTime(start) < SteadyFor) continue;
+                    changed |= _checking.Remove(i);
+                }
                 changed |= _away.Remove(i);
+                if (_returned.TryGetValue(i, out var back) && _time.GetElapsedTime(back) >= RelapseWindow)
+                    _returned.Remove(i);
             }
-            else if (!_missingSince.TryGetValue(i, out var since)) _missingSince[i] = _time.GetTimestamp();
-            else if (_time.GetElapsedTime(since) >= AwayAfter) changed |= _away.Add(i);
+            else
+            {
+                changed |= _checking.Remove(i);
+                if (!_missingSince.TryGetValue(i, out var since))
+                {
+                    _missingSince[i] = _time.GetTimestamp();
+                    if (_returned.ContainsKey(i)) changed |= _away.Add(i);
+                }
+                else if (_time.GetElapsedTime(since) >= AwayAfter) changed |= _away.Add(i);
+            }
         }
         if (changed) _stateVersion++;
         return changed;
@@ -577,7 +619,8 @@ public sealed class Switcher
             mix = (float)Math.Clamp(_time.GetElapsedTime(_transitionStart).TotalMilliseconds / _active.DurationMs, 0, 1);
         var program = _motionFrom is null ? _program : _program.WithLayers(ProgramLayersLocked());
         return new(_stateVersion, _preview, _previewVersion, program, _programVersion, _target, mix, _active)
-            { Instant = _instant, AutoLayout = _autoLayout, Pending = _follow, Arranged = ArrangeLocked(program), ArrangedTarget = ArrangeLocked(_target) };
+            { Instant = _instant, AutoLayout = _autoLayout, Pending = _follow, Arranged = ArrangeLocked(program), ArrangedTarget = ArrangeLocked(_target),
+                Recovering = _checking.Count == 0 ? [] : [.. _checking.Keys] };
     }
 
     private void Remember(string requestId, CommandResult result)

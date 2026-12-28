@@ -100,6 +100,71 @@ public class InstantSwitchTests
     }
 
     [Fact]
+    public void Cancel_restores_program_only_in_studio_and_rejects_stale_requests()
+    {
+        var rig = new Rig(false);
+        rig.Use(A);
+        rig.Do(r => new TakeCommand(r, CommandSource.Remote, Transition.Cut));
+        var original = rig.Sw.Snapshot();
+        rig.Use(B);
+        Assert.Equal(CommandStatus.StaleVersion, rig.Do(r => new CancelPreviewCommand(r, CommandSource.Remote)
+            { ExpectedStateVersion = original.StateVersion }).Status);
+        Assert.True(rig.Do(r => new CancelPreviewCommand(r, CommandSource.Remote)).Ok);
+        Assert.Equal(original.Program, rig.Sw.Snapshot().Preview);
+        Assert.Equal(original.ProgramVersion, rig.Sw.Snapshot().ProgramVersion);
+        rig.Sw.Instant = true;
+        Assert.False(rig.Do(r => new CancelPreviewCommand(r, CommandSource.Remote)).Ok);
+    }
+
+    [Fact]
+    public void Flapping_input_must_stabilize_but_a_normal_return_is_immediate()
+    {
+        var rig = new Rig();
+        rig.Use(A);
+        rig.Use(B);
+        rig.Run(1000);
+        rig.Ready.Remove(B);
+        Assert.Equal([A], rig.Run(11000).Shown.Inputs);
+        rig.Ready.Add(B);
+        Assert.Equal([A, B], rig.Run(50).Shown.Inputs);
+        rig.Ready.Remove(B);
+        Assert.Equal([A], rig.Run(50).Shown.Inputs);
+        for (var n = 0; n < 3; n++)
+        {
+            rig.Ready.Add(B);
+            var snap = rig.Run(1100);
+            Assert.Equal([A], snap.Shown.Inputs);
+            Assert.Equal([B], snap.Recovering);
+            Assert.Equal([A, B], snap.Program.Inputs);
+            rig.Ready.Remove(B);
+            Assert.Empty(rig.Run(300).Recovering);
+        }
+        rig.Ready.Add(B);
+        Assert.Equal([A, B], rig.Run(1600).Shown.Inputs);
+        Assert.Empty(rig.Run(6500).Recovering);
+        rig.Ready.Remove(B);
+        Assert.Equal([A, B], rig.Run(500).Shown.Inputs);
+    }
+
+    [Fact]
+    public void Flapping_cannot_blank_the_only_input_or_revive_a_removed_one()
+    {
+        var rig = new Rig();
+        rig.Use(A);
+        rig.Run(1200);
+        for (var n = 0; n < 2; n++)
+        {
+            rig.Ready.Remove(A);
+            rig.Run(2000);
+            rig.Ready.Add(A);
+            Assert.Equal([A], rig.Run(100).Shown.Inputs);
+        }
+        rig.Use(A, false);
+        Assert.Empty(rig.Run(2200).Program.Inputs);
+        Assert.Empty(rig.Sw.Snapshot().Recovering);
+    }
+
+    [Fact]
     public void Leaving_out_a_camera_keeps_the_crop_of_the_others_and_a_chosen_layout()
     {
         var rig = new Rig();

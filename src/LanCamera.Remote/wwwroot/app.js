@@ -156,6 +156,9 @@ function lanCameraPage(env) {
     $("pv").textContent = names(s.preview) || "なし";
     $("tr").hidden = !s.transitioning;
     $("confirm").hidden = s.instant;
+    const planned = !s.instant && s.canPreview === true && s.hasVideo;
+    $("planned").hidden = $("cancel").hidden = !planned;
+    $("main").classList.toggle("studio", planned);
     $("qr").hidden = typeof s.programQr !== "boolean"; // a PC of an older version does not tell
     $("qr").className = s.programQr ? "on" : "";
     $("qr").setAttribute("aria-pressed", String(!!s.programQr));
@@ -332,6 +335,7 @@ function lanCameraPage(env) {
       t.info = i;
       const at = order.indexOf(i.inputRef);
       t.name.textContent = (at >= 0 ? `[${at + 1}] ` : "") + (i.inputRef === s.selfInput ? i.name.replace(/（ブラウザー）$/, "") + "（この端末）" : i.name);
+      if (i.state === "復帰確認中") t.name.textContent += "（復帰確認中）";
       t.name.title = i.name;
       t.label.textContent = t.name.textContent + (i.pcNotReceiving ? "（PCの受信がオフ）" : "");
       t.label.setAttribute("aria-label", `${i.name} を拡大`);
@@ -362,7 +366,7 @@ function lanCameraPage(env) {
     for (const b of root.querySelectorAll("#ctl button:not(.fold):not(.mode):not(#pin), .lens")) b.disabled = v || connLost;
     // Nothing would be seen of it; one that is used can still be taken out.
     for (const t of tiles.values()) if (t.info.pcNotReceiving) { t.pick.disabled = true; if (!t.info.used) t.use.disabled = true; }
-    if (state && state.transitioning) { $("take").disabled = true; $("cut").disabled = true; }
+    if (state && state.transitioning) $("take").disabled = $("cut").disabled = $("cancel").disabled = true;
   }
 
   async function post(path, body) {
@@ -499,9 +503,29 @@ function lanCameraPage(env) {
     /** Only what is on the screen is asked for. */
     function wish() {
       const on = !!state && state.canControl && state.hasVideo && control && !document.hidden && !$("ctl").hidden;
-      return { program: on && open_("main"), tiles: on && mode !== "list" && open_("cameras"), large: on && zoom ? zoom.ref : "" };
+      const program = on && open_("main") && !zoom;
+      return { program, preview: program && !$("planned").hidden, tiles: on && mode !== "list" && open_("cameras"), large: on && zoom ? zoom.ref : "" };
     }
     let told = "";
+    const clocks = { program: {}, preview: {} };
+    function checkSignal() {
+      const w = wish(), now = performance.now();
+      for (const key of ["program", "preview"]) {
+        const c = clocks[key], label = $(key === "program" ? "pgLost" : "pvLost");
+        const id = key === "preview" ? state?.stateVersion : 0;
+        if (!w[key] || c.version !== id) {
+          if (c.start) $(key).getContext("2d").clearRect(0, 0, 640, 360);
+          c.start = c.last = 0;
+          c.version = id;
+        }
+        if (!w[key]) { label.hidden = true; continue; }
+        if (!c.start) c.start = now;
+        const age = Math.floor((now - (c.last || c.start)) / 1000);
+        label.hidden = !!c.last && age < 3;
+        label.textContent = age >= 3 ? "映像更新停止・" + age + "秒経過" : "映像を待っています";
+      }
+    }
+    setInterval(checkSignal, 500);
     const text = new TextDecoder();
 
     function paint(canvas, image) {
@@ -520,6 +544,14 @@ function lanCameraPage(env) {
           if (!w.program) { image.close(); if (from.readyState === 1) from.send('{"ack":true}'); return; }
           programShape = image.width / image.height;
           $("program").getContext("2d").drawImage(image, 0, 0, 640, 360);
+          clocks.program.last = performance.now();
+          $("pgLost").hidden = true;
+        } else if (head[0] === 3) {
+          if (w.preview && ref === String(state.stateVersion)) {
+            $("preview").getContext("2d").drawImage(image, 0, 0, 640, 360);
+            clocks.preview.last = performance.now();
+            $("pvLost").hidden = true;
+          }
         }
         else if (head[0] === 1) {
           const t = tiles.get(ref);
@@ -528,7 +560,7 @@ function lanCameraPage(env) {
           if (zoom.image) zoom.image.close();
           zoom.image = image;
           zoom.last = performance.now();
-          if (zoom.lost && known()) watchZoom();
+          if ((zoom.lost || !$("lost").hidden) && known()) watchZoom();
           drawZoom();
           image.keep = true;
         }
@@ -556,6 +588,7 @@ function lanCameraPage(env) {
     }
     const api = {
       update() {
+        checkSignal();
         const w = wish();
         if (w.program || w.tiles || w.large) { if (ws) tell(); else if (!retry) open(); }
         else if (ws) { const s = ws; ws = null; s.close(); }
@@ -568,7 +601,7 @@ function lanCameraPage(env) {
   /** What is no longer received leaves no old picture behind. */
   function wipe(program, list) {
     const clear = (c) => c.getContext("2d").clearRect(0, 0, c.width, c.height);
-    if (program) clear($("program"));
+    if (program) { clear($("program")); clear($("preview")); }
     if (list) for (const t of tiles.values()) { clear(t.canvas); t.last = 0; t.none.hidden = false; }
   }
 
@@ -1355,6 +1388,7 @@ function lanCameraPage(env) {
   $("tabCam").addEventListener("click", openCamera);
   $("take").addEventListener("click", () => send("/api/take"));
   $("cut").addEventListener("click", () => send("/api/cut"));
+  $("cancel").addEventListener("click", () => send("/api/cancel"));
   $("qr").addEventListener("click", () => send("/api/qr", { show: !state.programQr }));
   $("saveScene").addEventListener("click", () => send("/api/save"));
   $("logout").addEventListener("click", logout);

@@ -20,7 +20,6 @@ internal sealed class SettingsBuilder(MainWindow owner, NodeHost host, StackPane
     private string _peerSig = "-";
     private string _camSig = "-";
     private StackPanel? _browsers;
-    private readonly StackPanel _addresses = new();
     private readonly Dictionary<string, (TextBlock State, TextBlock Detail)> _cameraLines = [];
     private string _browserSig = "-";
 
@@ -40,7 +39,7 @@ internal sealed class SettingsBuilder(MainWindow owner, NodeHost host, StackPane
         if (host.ReceivesPhones)
         {
             basic.Children.Add(Ui.Heading("本番"));
-            basic.Children.Add(Check("本番前に確認する（「本番に反映」を押すまで切り替えない）", _node.Profile.ConfirmBeforeProgram, _node.SetConfirmBeforeProgram));
+            basic.Children.Add(Check("スタジオモード（プレビュー画面で確認して「反映」を押したら配信に反映する）", _node.Profile.ConfirmBeforeProgram, _node.SetConfirmBeforeProgram));
             basic.Children.Add(Check("他の端末から届いたカメラを自動で追加する", _node.Profile.AutoUseReceived, on => _node.UpdateProfile(p => p with { AutoUseReceived = on })));
         }
         basic.Children.Add(Ui.Heading("会議アプリへの出力"));
@@ -54,31 +53,11 @@ internal sealed class SettingsBuilder(MainWindow owner, NodeHost host, StackPane
         connect.Children.Add(_permissionError);
         connect.Children.Add(_peers);
         if (host.ReceivesPhones) connect.Children.Add(_browsers = new StackPanel());
-        connect.Children.Add(Ui.Heading("自分から接続する"));
-        connect.Children.Add(new WrapPanel { Children = { Press(AddMenu.ConnectName, () => owner.ShowConnect(Back)) } });
         connect.Children.Add(Ui.Heading("相手からの接続を受ける"));
-        var wait = new WrapPanel { Children = { Press(AddMenu.WaitName, () => owner.ShowWait(Back)) } };
-        if (host.ReceivesPhones) wait.Children.Add(Press(AddMenu.BrowserName, () => owner.ShowBrowser(Back)));
-        connect.Children.Add(wait);
-        if (host.ReceivesPhones)
-        {
-            connect.Children.Add(Check("ブラウザーからの接続を使う", _node.Profile.RemoteControlEnabled, async on =>
-            {
-                try { if (on) await host.EnableRemoteAsync(); else await host.DisableRemoteAsync(); }
-                catch (Exception ex) when (ex is InvalidOperationException or System.IO.IOException or System.Security.Cryptography.CryptographicException) { RuntimeLog.Error("browser page", ex); }
-                _browserSig = "";
-                Refresh();
-            }));
-            connect.Children.Add(_addresses);
-            if (owner.SharePoint is { } page) AddSharePoint(connect, page);
-            connect.Children.Add(Ui.Heading("「＋」に出す QR コード"));
-            connect.Children.Add(_joinQr = Choices("QR", [(JoinQr.SharePoint, "SharePoint"), (JoinQr.Lan, "LAN")], _node.Profile.ShownJoinQr, qr =>
-            {
-                if (!_showing) _node.UpdateProfile(p => p with { JoinQr = qr });
-                Refresh();
-            }));
-            connect.Children.Add(_joinNote);
-        }
+        connect.Children.Add(new WrapPanel { Children = { Press(AddPage.ScreenName, () => owner.ShowAdd(Back)) } });
+        connect.Children.Add(Ui.Heading("自分から接続する"));
+        connect.Children.Add(new WrapPanel { Children = { Press(AddPage.ConnectName, () => owner.ShowConnect(Back)) } });
+
         // ---- カメラ
         if (!_node.IsDisplay)
         {
@@ -93,12 +72,7 @@ internal sealed class SettingsBuilder(MainWindow owner, NodeHost host, StackPane
         }));
 
         // ---- 詳細
-        detail.Children.Add(Ui.Heading("役割（次回起動時）"));
-        detail.Children.Add(Choices("役割", [(NodeRole.Both, "送受信"), (NodeRole.Sender, "送信"), (NodeRole.Receiver, "受信"), (NodeRole.Display, "表示")], _node.Profile.RoleOnRestart ?? _node.Profile.Role,
-            role => { _node.UpdateProfile(p => p with { RoleOnRestart = role }); ShowRestart(); }));
-        detail.Children.Add(_restart);
-        _restart.Click += (_, _) => ((App)Application.Current).Restart();
-        ShowRestart();
+        AddRole(detail);
         AddBroker(detail);
         if (!_node.Profile.TestProfile)
         {
@@ -117,9 +91,36 @@ internal sealed class SettingsBuilder(MainWindow owner, NodeHost host, StackPane
         Refresh();
     }
 
-    private readonly Button _restart = new() { Content = "今すぐ再起動", HorizontalAlignment = HorizontalAlignment.Left };
-
-    private void ShowRestart() => _restart.Visibility = _node.Profile.RoleOnRestart is { } next && next != _node.Profile.Role ? Visibility.Visible : Visibility.Collapsed;
+    /// <summary>Changes at once. What is sent or received now would be cut: then only after a yes.</summary>
+    private void AddRole(StackPanel panel)
+    {
+        var current = _node.Profile.Role;
+        var running = Line("");
+        running.Foreground = Ui.Res("Warn");
+        var ask = new StackPanel { Visibility = Visibility.Collapsed };
+        var chosen = current;
+        WrapPanel choices = null!;
+        choices = Choices("役割", Roles.All.Select(r => (r.Role, r.Name)), current, role =>
+        {
+            chosen = role;
+            var now = role == current ? [] : owner.Running();
+            running.Text = $"切り替えると、いったん切断されます：{string.Join("　", now)}";
+            ask.Visibility = now.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            if (role != current && now.Count == 0) App.Here.ChangeRole(role);
+        });
+        ask.Children.Add(running);
+        ask.Children.Add(new WrapPanel
+        {
+            Children =
+            {
+                Press("切断して切り替える", () => App.Here.ChangeRole(chosen)),
+                Press("やめる", () => ((RadioButton)choices.Children[Array.FindIndex(Roles.All, r => r.Role == current)]).IsChecked = true),
+            },
+        });
+        panel.Children.Add(Ui.Heading("役割"));
+        panel.Children.Add(choices);
+        panel.Children.Add(ask);
+    }
 
     private void AddName(StackPanel panel)
     {
@@ -130,23 +131,6 @@ internal sealed class SettingsBuilder(MainWindow owner, NodeHost host, StackPane
         name.KeyDown += (_, e) => { if (e.Key == System.Windows.Input.Key.Enter && save.IsEnabled) { e.Handled = true; if (host.Rename(name.Text)) name.Text = _node.Profile.Name; save.IsEnabled = false; } };
         save.Click += (_, _) => save.IsEnabled = false;
         panel.Children.Add(new WrapPanel { Children = { name, save } });
-    }
-
-    private WrapPanel? _joinQr;
-    private readonly TextBlock _joinNote = Ui.Line("", sub: true);
-    private bool _showing;
-
-    /// <summary>The choice follows the SharePoint setting until it is made here.</summary>
-    private void ShowJoinQr()
-    {
-        if (_joinQr is null) return;
-        var (sharePoint, lan) = ((RadioButton)_joinQr.Children[0], (RadioButton)_joinQr.Children[1]);
-        _showing = true;
-        sharePoint.IsEnabled = _node.Profile.SharePointEnabled;
-        (_node.Profile.ShownJoinQr == JoinQr.Lan ? lan : sharePoint).IsChecked = true;
-        _showing = false;
-        _joinNote.Text = _node.Profile.ShownJoinQr == JoinQr.Lan && !_node.Profile.RemoteControlEnabled ? "「ブラウザーからの接続を使う」がオフのため、出していません" : "";
-        _joinNote.Visibility = _joinNote.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private StackPanel Tab(string name)
@@ -177,41 +161,6 @@ internal sealed class SettingsBuilder(MainWindow owner, NodeHost host, StackPane
         }
         return panel;
     }
-
-    private void AddSharePoint(StackPanel panel, SharePointPage page)
-    {
-        panel.Children.Add(Ui.Heading("SharePoint のページで受ける"));
-        var use = new CheckBox { Content = "このページで待機する", IsChecked = _node.Profile.SharePointEnabled, VerticalAlignment = VerticalAlignment.Center };
-        var url = new TextBox { Text = _node.Profile.SharePointUrl ?? "", MinWidth = 420, MaxLength = 1024 }.Named("SharePoint のページのアドレス");
-        var result = Line("", sub: true);
-        async Task Save()
-        {
-            var text = url.Text.Trim();
-            var address = SharePointLink.PageAddress(text, _node.Profile.TestProfile);
-            if (address is null && (use.IsChecked == true || text.Length > 0))
-            {
-                result.Text = "SpLanCamera のページのアドレス（https://…sharepoint.com/…/….aspx）を入れてください";
-                use.IsChecked = _node.Profile.SharePointEnabled;
-                return;
-            }
-            result.Text = "";
-            url.Text = address?.ToString() ?? "";
-            try { await host.SetSharePointAsync(use.IsChecked == true, address?.ToString()); }
-            catch (Exception ex) when (ex is InvalidOperationException or System.IO.IOException or System.Security.Cryptography.CryptographicException) { RuntimeLog.Error("sharepoint", ex); }
-            page.Apply();
-            Refresh();
-        }
-        use.OnTicked(async on => { if (on != _node.Profile.SharePointEnabled) await Save(); });
-        url.LostKeyboardFocus += async (_, _) => { if (url.Text.Trim() != (_node.Profile.SharePointUrl ?? "")) await Save(); };
-        panel.Children.Add(new WrapPanel { Children = { Ui.Label("アドレス"), url } });
-        panel.Children.Add(use);
-        panel.Children.Add(result);
-        _signIn = Press("サインインの画面を開く", page.ShowWindow);
-        panel.Children.Add(new WrapPanel { Children = { _pageState, _signIn } });
-    }
-
-    private readonly TextBlock _pageState = new() { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
-    private Button? _signIn;
 
     private void AddBroker(StackPanel panel)
     {
@@ -281,13 +230,6 @@ internal sealed class SettingsBuilder(MainWindow owner, NodeHost host, StackPane
 
     private void Refresh()
     {
-        if (_signIn is not null && owner.SharePoint is { } page)
-        {
-            var (text, signIn) = page.Status;
-            _pageState.Text = text;
-            _signIn.Visibility = signIn ? Visibility.Visible : Visibility.Collapsed;
-        }
-        ShowJoinQr();
         var peers = _node.Peers();
         // Rows are not rebuilt while a 解除 waits for its second press.
         var sig = string.Join("|", peers.Select(p => p.DeviceId + p.Connected + p.Endpoint + p.PathReason + p.Receiving + InputText.Error(p.LastError) + MainWindow.OffersNothing(p) + p.Role + _node.IsProgramPeer(p.DeviceId) + _node.DisplaySource));
@@ -336,12 +278,9 @@ internal sealed class SettingsBuilder(MainWindow owner, NodeHost host, StackPane
             {
                 _browserSig = bsig;
                 _browsers.Children.Clear();
-                _addresses.Children.Clear();
                 _certificate.Text = "";
-                if (host.RemoteError is { } error) _addresses.Children.Add(Line(error));
                 if (host.Remote is { } remote)
                 {
-                    _addresses.Children.Add(Line("アドレス: " + string.Join("　", host.RemoteAddresses()), sub: true));
                     if (!string.IsNullOrWhiteSpace(remote.CertificateFingerprint))
                         _certificate.Text = $"ブラウザー用の証明書の指紋: {Group(remote.CertificateFingerprint)}";
                     foreach (var d in devs) _browsers.Children.Add(BrowserRow(remote, d));

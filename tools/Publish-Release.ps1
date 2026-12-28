@@ -17,7 +17,7 @@ try {
     foreach ($name in 'LanCamera.VirtualCamera.dll','LanCamera.Media.dll') {
         if (!(Test-Path (Join-Path $native $name))) {throw "ネイティブビルドが必要です。$name"}
     }
-    $out = Join-Path $root ('.artifacts/v0.1.13/release-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+    $out = Join-Path $root ('.artifacts/v0.1.16/release-' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
     $stage = Join-Path $out 'stage'
     New-Item -ItemType Directory -Path $stage | Out-Null
     foreach ($component in 'Cli','App','Broker') {
@@ -29,7 +29,7 @@ try {
         if (!(Test-Path (Join-Path $stage $name))) { throw "成果物に $name がありません" }
     }
     & ./tools/Build-Installer.ps1 -Stage $stage -Out $out -Sign:$Sign
-    $msi = Join-Path $out 'LanCamera-0.1.13-x64.msi'
+    $msi = Join-Path $out 'LanCamera-0.1.16-x64.msi'
     $thumb = ''
     if ($Sign) {
         $thumb = (Get-AuthenticodeSignature -FilePath $msi).SignerCertificate.Thumbprint
@@ -42,6 +42,8 @@ try {
     }
     & ./tools/Test-Installer.ps1 -MsiPath $msi -Stage $stage -Thumbprint $thumb
     if ($LASTEXITCODE) { throw 'MSI 検査失敗' }
+    & ./tools/New-WebPublisherKit.ps1 -Out $out
+    Copy-Item -LiteralPath ./tools/Start-Preview.ps1 -Destination $out
     Write-Host "Release $out"
 }
 finally { Pop-Location }

@@ -90,6 +90,8 @@ public sealed class CompositionEngine : IDisposable
     }
 
     public event Action<MonitorImage>? PreviewMonitor;
+    public event Action<MonitorImage>? WebPreviewMonitor;
+    private long _webPreviewAt;
     public event Action<MonitorImage>? ProgramMonitor;
     /// <summary>Raised on the render thread with each program frame (borrowed). For tests/inspection.</summary>
     public event Action<VideoFrame>? ProgramFrame;
@@ -294,7 +296,9 @@ public sealed class CompositionEngine : IDisposable
         if (monitors && (CpuSaturated || start < _pressureUntil)) monitors = ++_monitorTick % 3 == 0;
         var active = snap.Program.Inputs.ToHashSet();
         if (snap.TransitionTarget is { } target) active.UnionWith(target.Inputs);
-        if (monitors && PreviewMonitor is not null) active.UnionWith(snap.Preview.Inputs);
+        var webPreview = monitors && !snap.Instant && WebPreviewMonitor is not null &&
+            (_webPreviewAt == 0 || Stopwatch.GetElapsedTime(_webPreviewAt).TotalMilliseconds >= 230) ? WebPreviewMonitor : null;
+        if (monitors && (PreviewMonitor is not null || webPreview is not null)) active.UnionWith(snap.Preview.Inputs);
         UploadInputs(comp, active);
         UploadQr(comp);
         Dictionary<InputRef, int> slots;
@@ -365,10 +369,16 @@ public sealed class CompositionEngine : IDisposable
             comp.RenderBgra(a, b, snap.TransitionMix, programWidth, programHeight, programBuf, programWidth * 4);
             programMonitor(new MonitorImage(programBuf, programWidth, programHeight, snap.StateVersion));
         }
-        if (previewMonitor is not null)
+        if (previewMonitor is not null || webPreview is not null)
         {
             comp.RenderBgra(ToLayers(snap.Preview, slots, monitorShape), null, 0, mw, mh, previewBuf, mw * 4);
-            previewMonitor(new MonitorImage(previewBuf, mw, mh, snap.StateVersion));
+            var image = new MonitorImage(previewBuf, mw, mh, snap.StateVersion);
+            previewMonitor?.Invoke(image);
+            if (webPreview is not null)
+            {
+                _webPreviewAt = Stopwatch.GetTimestamp();
+                webPreview(image);
+            }
         }
     }
 

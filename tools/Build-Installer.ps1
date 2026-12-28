@@ -29,7 +29,7 @@ $wxs = Join-Path $repo 'installer\LanCamera.wxs'
 $wixWork = Join-Path $repo '.artifacts\wix'           # holds .wix\extensions (gitignored)
 $wixVersion = '5.0.2'
 $extensions = @('WixToolset.Firewall.wixext', 'WixToolset.Netfx.wixext')
-$productVersion = '0.1.13'
+$productVersion = '0.1.16'
 
 $Stage = [IO.Path]::GetFullPath($Stage)
 $Out = [IO.Path]::GetFullPath($Out)

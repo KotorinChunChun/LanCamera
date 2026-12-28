@@ -26,20 +26,32 @@ internal sealed class RemotePictures(LanCameraNode node, CompositionEngine compo
 {
     private const int TileWidth = 320, TileHeight = 180, LargeWidth = 960, LargeHeight = 540; // turned for upright pictures
     private readonly object _watchGate = new();
-    private readonly object _programGate = new();
+    private readonly MonitorBuffer _program = new(node);
+    private readonly MonitorBuffer _preview = new(node);
     private readonly object _encodeGate = new();
     private readonly Dictionary<(InputRef, bool), (RemotePicture Picture, RectF Part)> _inputs = [];
-    private RemotePicture? _program;
-    private byte[] _latest = [];
-    private int _width, _height;
-    private long _version;
-    private int _programWatchers, _inputWatchers;
-    private bool _stale; // the last picture is from before a pause
+    private int _programWatchers, _previewWatchers, _inputWatchers;
+    public IDisposable WatchPreview()
+    {
+        lock (_watchGate)
+            if (_previewWatchers++ == 0) composition.WebPreviewMonitor += _preview.Copy;
+        node.AddBrowserView();
+        return new Lease(() =>
+        {
+            node.RemoveBrowserView();
+            lock (_watchGate)
+            {
+                if (--_previewWatchers > 0) return;
+                composition.WebPreviewMonitor -= _preview.Copy;
+                _preview.Reset();
+            }
+        });
+    }
 
     public IDisposable WatchProgram()
     {
         lock (_watchGate)
-            if (_programWatchers++ == 0) composition.ProgramMonitor += OnProgram;
+            if (_programWatchers++ == 0) composition.ProgramMonitor += _program.Copy;
         node.AddBrowserView();
         return new Lease(() =>
         {
@@ -47,8 +59,8 @@ internal sealed class RemotePictures(LanCameraNode node, CompositionEngine compo
             lock (_watchGate)
             {
                 if (--_programWatchers > 0) return;
-                composition.ProgramMonitor -= OnProgram;
-                lock (_programGate) _stale = true;
+                composition.ProgramMonitor -= _program.Copy;
+                _program.Reset();
             }
         });
     }
@@ -76,43 +88,55 @@ internal sealed class RemotePictures(LanCameraNode node, CompositionEngine compo
         public void Dispose() => Interlocked.Exchange(ref _end, null)?.Invoke();
     }
 
-    /// <summary>Render thread: copy only.</summary>
-    private void OnProgram(MonitorImage image)
-    {
-        lock (_programGate)
-        {
-            if (node.SendingStopped) { _stale = true; return; }
-            if (_latest.Length != image.Bgra.Length) _latest = new byte[image.Bgra.Length];
-            Buffer.BlockCopy(image.Bgra, 0, _latest, 0, _latest.Length);
-            (_width, _height) = (image.Width, image.Height);
-            _version++;
-            _stale = false;
-        }
-    }
+    public RemotePicture? Program(long after) => _program.Read(after, 72);
+    public RemotePicture? Preview(long after) => node.Switcher?.Instant == false ? _preview.Read(after, 60) : null;
 
-    public RemotePicture? Program(long after)
+    // The render thread copies only. Each monitor encodes at most once per frame across all viewers.
+    private sealed class MonitorBuffer(LanCameraNode owner)
     {
-        lock (_encodeGate)
+        private readonly object _gate = new(), _encode = new();
+        private MonitorImage? _latest;
+        private RemotePicture? _cached;
+        private long _version;
+
+        public void Reset() { lock (_gate) _latest = null; }
+
+        public void Copy(MonitorImage image)
         {
-            byte[] copy;
-            long version;
-            int w, h;
-            lock (_programGate)
+            lock (_gate)
             {
-                if (node.SendingStopped || _version == 0 || _stale || _version == after) return null;
-                if (_program?.Version == _version) return _program;
-                (copy, version, w, h) = (ArrayPool<byte>.Shared.Rent(_latest.Length), _version, _width, _height);
-                Buffer.BlockCopy(_latest, 0, copy, 0, _latest.Length);
+                if (owner.SendingStopped) { _latest = null; return; }
+                var data = _latest?.Bgra;
+                if (data?.Length != image.Bgra.Length) data = new byte[image.Bgra.Length];
+                image.Bgra.CopyTo(data, 0);
+                _latest = image with { Bgra = data };
+                _version++;
             }
-            try
+        }
+
+        public RemotePicture? Read(long after, int quality)
+        {
+            lock (_encode)
             {
-                var picture = new RemotePicture(version, Jpeg.FromBgra(copy, w * 4, w, h, 72));
-                if (node.SendingStopped) return null;
-                return _program = picture;
-            }
-            finally
-            {
-                ArrayPool<byte>.Shared.Return(copy);
+                MonitorImage image;
+                byte[] copy;
+                long version;
+                lock (_gate)
+                {
+                    if (owner.SendingStopped || _latest is null || after == _version) return null;
+                    if (_cached?.Version == _version) return _cached;
+                    image = _latest;
+                    version = _version;
+                    copy = ArrayPool<byte>.Shared.Rent(image.Bgra.Length);
+                    image.Bgra.CopyTo(copy, 0);
+                }
+                try
+                {
+                    var jpeg = Jpeg.FromBgra(copy, image.Width * 4, image.Width, image.Height, quality);
+                    if (owner.SendingStopped) return null;
+                    return _cached = new RemotePicture(version, jpeg, image.StateVersion);
+                }
+                finally { ArrayPool<byte>.Shared.Return(copy); }
             }
         }
     }

@@ -20,7 +20,7 @@ public sealed partial class RemoteControlHost
     internal const int MaxCameraMessage = 1024 * 1024;
     private const int MaxViewers = 16;
     private const int MaxUnconfirmed = 2;
-    private const byte KindProgram = 0, KindTile = 1, KindLarge = 2;
+    private const byte KindProgram = 0, KindTile = 1, KindLarge = 2, KindPreview = 3;
     private const byte CameraKey = 1, CameraDelta = 2, CameraJpeg = 3;
     private static readonly TimeSpan FastInterval = TimeSpan.FromMilliseconds(70);
     private static readonly TimeSpan TileInterval = TimeSpan.FromMilliseconds(250);
@@ -109,18 +109,20 @@ public sealed partial class RemoteControlHost
         public void Dispose() => Wake.Dispose();
     }
 
-    private sealed record ViewWish(bool Program, bool Tiles, string? Large);
+    private sealed record ViewWish(bool Program, bool Tiles, string? Large, bool Preview);
 
     /// <summary>Holds what is needed for the pictures that are shown now, and nothing else.</summary>
     private sealed class ViewLeases(IRemoteVideoSource video) : IDisposable
     {
-        private IDisposable? _program, _inputs;
+        private IDisposable? _program, _inputs, _preview;
         private string? _watched; // "": all inputs
 
         public void Apply(ViewWish wish)
         {
             if (wish.Program && _program is null) _program = video.WatchProgram();
             else if (!wish.Program) { _program?.Dispose(); _program = null; }
+            if (wish.Preview && _preview is null) _preview = video.WatchPreview();
+            else if (!wish.Preview) { _preview?.Dispose(); _preview = null; }
             var watched = wish.Tiles ? "" : wish.Large;
             if (watched == _watched) return;
             var old = _inputs; // given back last, so that a camera needed again is not closed in between
@@ -132,6 +134,7 @@ public sealed partial class RemoteControlHost
         public void Dispose()
         {
             _program?.Dispose();
+            _preview?.Dispose();
             _inputs?.Dispose();
         }
     }
@@ -149,7 +152,7 @@ public sealed partial class RemoteControlHost
                 try { m = JsonSerializer.Deserialize<ViewMessage>(buffer.AsSpan(0, r.Count), Json); }
                 catch (JsonException) { break; }
                 if (m?.Ack == true && Interlocked.Decrement(ref view.Unconfirmed) < 0) Interlocked.Exchange(ref view.Unconfirmed, 0);
-                if (m?.Large is { } large) view.Wish = new(m.Program ?? true, m.Tiles ?? true, large.Length == 0 ? null : large);
+                if (m?.Large is { } large) view.Wish = new(m.Program ?? true, m.Tiles ?? true, large.Length == 0 ? null : large, m.Preview == true && m.Program == true && large.Length == 0);
                 view.Wake.Release();
             }
         }
@@ -159,7 +162,7 @@ public sealed partial class RemoteControlHost
         await stop.CancelAsync().ConfigureAwait(false);
     }
 
-    private sealed record ViewMessage(bool? Ack, string? Large, bool? Program, bool? Tiles);
+    private sealed record ViewMessage(bool? Ack, string? Large, bool? Program, bool? Tiles, bool? Preview);
 
     private async Task SendViewAsync(WebSocket ws, IRemoteVideoSource video, ViewState view, BrowserRegistry.Entry e, CancellationToken ct)
     {
@@ -199,13 +202,19 @@ public sealed partial class RemoteControlHost
             var key = kind + id;
             var last = sent.GetValueOrDefault(key);
             if (last.Time != 0 && Stopwatch.GetElapsedTime(last.Time) < interval) return null;
-            var p = kind == KindProgram ? video.Program(last.Version) : video.Input(id, kind == KindLarge, last.Version);
+            var p = kind switch
+            {
+                KindProgram => video.Program(last.Version),
+                KindPreview => video.Preview(last.Version),
+                _ => video.Input(id, kind == KindLarge, last.Version),
+            };
             if (p is null) return null;
             sent[key] = (p.Version, Stopwatch.GetTimestamp());
-            return (kind, id, p);
+            return (kind, kind == KindPreview ? p.StateVersion.ToString(System.Globalization.CultureInfo.InvariantCulture) : id, p);
         }
         // While one input is zoomed only its large picture matters.
         if (wish.Large is { } large) return Try(KindLarge, large, FastInterval);
+        if (wish.Preview && Try(KindPreview, "", TileInterval) is { } preview) return preview;
         if (wish.Program && Try(KindProgram, "", FastInterval) is { } program) return program;
         if (!wish.Tiles) return null;
         foreach (var id in inputs.OrderBy(i => sent.GetValueOrDefault(KindTile + i).Time))

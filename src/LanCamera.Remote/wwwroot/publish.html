@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Web映像の受信確認 - LanCamera - v0.1.16</title>
+  <link rel="stylesheet" href="/app.css">
+  <script type="module" src="/publish.js"></script>
+</head>
+<body>
+  <main class="view narrow" id="publisher">
+    <h1>Web映像の受信確認</h1>
+    <p class="names">送信元　<strong id="origin">未接続</strong></p>
+    <p class="names">映像名　<span id="label">―</span></p>
+    <p class="names">受信先　<span id="receiver">―</span></p>
+    <p role="status" id="status">Webアプリから開いてください。</p>
+    <a href="/" id="register" target="_blank" rel="noopener noreferrer" hidden>LanCamera でブラウザーを登録</a>
+    <button id="check" hidden>登録を再確認</button>
+    <div class="pair">
+      <button class="primary" id="allow" disabled>今回の送信を許可</button>
+      <button id="stop">やめる</button>
+    </div>
+    <canvas width="1280" height="720" id="monitor" hidden aria-label="受け付けた映像"></canvas>
+  </main>
+</body>
+</html>
