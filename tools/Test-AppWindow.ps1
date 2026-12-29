@@ -1,6 +1,6 @@
 #requires -Version 7
 <#
-Main window end to end on this PC (v0.1.17): the real App plus one sending test node, loopback only.
+Main window end to end on this PC (v0.1.18): the real App plus one sending test node, loopback only.
 Works through UI Automation patterns (no mouse, no keyboard, no screen capture) with a throwaway profile.
 Usage: pwsh tools/Test-AppWindow.ps1 [-App EXE] [-KeepImage PNG]     Needs a Release build.
 #>
@@ -116,16 +116,28 @@ try {
     $code = Until 'code' { Code }
     Check 'LANのQR・コード・アドレスを出し、デスクトップアプリのQRと横に並ぶ' ($code -and (Shown 'ブラウザーで開くアドレス') -and (Beside '登録用の QR コード' '接続用の QR コード'))
     if ($KeepImage) { Picture (Root) ($KeepImage -replace '\.png$', '-add.png') }
-    Press 'QRコードを再発行'
-    Check '「QRコードを再発行」で新しいコードになり、QRは出たまま' ([bool](Until 'reissued' { (Code) -and (Code) -ne $code -and (Shown '登録用の QR コード') }))
+    Check '手動再発行をなくしコード・URL・PINの右にCopyを表示' (-not (Find 'QRコードを再発行') -and (Shown '登録コードをコピー') -and (Shown 'LAN URLをコピー') -and (Shown 'PINをコピー') -and (Find 'LAN URLをコピー').Current.BoundingRectangle.Left -ge (Find 'ブラウザーで開くアドレス').Current.BoundingRectangle.Right)
+    Press '証明書の確認手順'
+    Check '証明書の確認手順にアドレスと指紋を表示' ([bool](Until 'certificate' { (Shown 'このPCの証明書の指紋（SHA-256）') -and (Shown 'ブラウザーで開くアドレス') }))
+    if ($KeepImage) { Picture (Root) ($KeepImage -replace '\.png$', '-certificate.png') }
+    Press '登録画面に戻る'
+    Check '確認手順から同じコードへ戻る' ([bool](Until 'certificate back' { (Code) -eq $code }))
     $origin = ([uri](Find 'ブラウザーで開くアドレス').GetCurrentPattern([Windows.Automation.ValuePattern]::Pattern).Current.Value).GetLeftPart('Authority')
     foreach ($i in 1..5) { $null = Invoke-WebRequest "$origin/api/pair" -Method Post -ContentType 'application/json' -Headers @{ Origin = $origin } -Body '{"code":"x","label":"x"}' -SkipHttpErrorCheck }
-    Check 'コードを5回間違えられたら止まり、再発行するまで出さない' ((Until 'guarded' { Shown 'コードの間違いが続いたため、受付を終了しました' }) -and -not (Shown '登録用の QR コード') -and -not (Code))
-    Press 'QRコードを再発行'
+    Check 'コードを5回間違えたら受付停止' ((Until 'guarded' { FindLike 'コードの間違いが続いたため、受付を終了しました*' }) -and -not (Shown '登録用の QR コード') -and -not (Code))
+    $oldPin = Until 'PIN' { Pin }
+    $port = if ((Until 'here' { FindLike '画面試験　*ポート *' }).Current.Name -match 'ポート (\d+)') { [int]$Matches[1] }
+    Set-Choice 'デスクトップアプリから 無効'
+    Check 'PCの無効でPINとQRが消える' ([bool](Until 'no desktop' { -not (Pin) -and -not (Shown '接続用の QR コード') }))
+    $refused = try { $null = Send 'pair' @{ host = '127.0.0.1'; port = $port; pin = $oldPin }; '' } catch { $_.Exception.Message }
+    Check '無効にすると直前のPINも拒否する' ($port -and $oldPin -and $refused -ne '')
+    Press '閉じる'
+    Press 'カメラや端末を追加'
     $null = Until 'code again' { Code }
+    Check 'PC受付の無効を保持しLANは再開' ((Chosen 'デスクトップアプリから 無効') -and -not (Pin) -and -not (Get-Content (Join-Path $data 'profile.json') -Raw | ConvertFrom-Json).DesktopPairingEnabled)
+    Set-Choice 'デスクトップアプリから 有効'
 
     $pin = Until 'PIN' { Pin }
-    $port = if ((Until 'here' { FindLike '画面試験　*ポート *' }).Current.Name -match 'ポート (\d+)') { [int]$Matches[1] }
     Check 'デスクトップアプリ用のPIN・QR・残り時間を出す' ($pin -and (Shown '接続用の QR コード') -and (FindLike '残り *分*秒'))
     Press '閉じる'
     $refused = try { $null = Send 'pair' @{ host = '127.0.0.1'; port = $port; pin = $pin }; '' } catch { $_.Exception.Message }

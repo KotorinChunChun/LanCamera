@@ -10,7 +10,7 @@ namespace LanCamera.App;
 [System.Diagnostics.CodeAnalysis.SuppressMessage("Design", "CA1001", Justification = "WPF Application lifetime; disposed in Quit().")]
 public partial class App : Application
 {
-    public const string Version = "v0.1.17";
+    public const string Version = "v0.1.18";
     private Mutex? _single;
     private EventWaitHandle? _showRequest;
     private RegisteredWaitHandle? _showWait;

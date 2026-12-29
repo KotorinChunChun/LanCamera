@@ -50,6 +50,7 @@ public sealed record NodeProfile
     public int RemotePort { get; init; } = 47602;
     public bool DiscoveryEnabled { get; init; } = true;
     public bool RemoteControlEnabled { get; init; }
+    public bool DesktopPairingEnabled { get; init; } = true;
     public List<string> PtzPeers { get; init; } = [];
     public NodeRole? RoleOnRestart { get; init; }
     /// <summary>Display role: the picture fills the screen, also after the next start.</summary>

@@ -62,7 +62,7 @@ internal sealed class AddPage : PairingPage
         var columns = new Grid();
         // Titles, 有効 / 無効 and the codes stand in rows, so that the codes are level. Shown is what the settings say.
         for (var row = 0; row < 4; row++) columns.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        void Column(string title, UIElement content, JoinQr? way = null, Func<bool>? on = null, Action<bool>? set = null)
+        void Column(string title, UIElement content, JoinQr? way, Func<bool> on, Action<bool> set)
         {
             var at = columns.ColumnDefinitions.Count;
             columns.ColumnDefinitions.Add(new ColumnDefinition { MaxWidth = 460 });
@@ -75,16 +75,16 @@ internal sealed class AddPage : PairingPage
             }
             Put(Ui.Heading(title), 0);
             Put(content, 2);
-            if (way is null) return;
-            var use = Ui.OnOff(title, on!(), set!);
+            var use = Ui.OnOff(title, on(), set);
             Put(use.Element, 1);
+            _states.Add(() => use.Show(on()));
+            if (way is null) return;
             // One code at most: the other one goes when this one comes.
             var below = Ui.OnOff($"「＋」に出すQRコード {(way == JoinQr.Lan ? "LAN" : "SharePoint")}", node.Profile.ShownJoinQr == way,
                 show => node.UpdateProfile(p => show ? p with { JoinQr = way, JoinQrOff = false } : p with { JoinQrOff = true }));
             Put(new StackPanel { Children = { Ui.Heading("「＋」に出すQRコード"), below.Element } }, 3);
             _states.Add(() =>
             {
-                use.Show(on());
                 below.Element.IsEnabled = on();
                 below.Show(on() && node.Profile.ShownJoinQr == way);
             });
@@ -99,7 +99,12 @@ internal sealed class AddPage : PairingPage
             _browser = new BrowserPairingPanel(host);
             Column("このPCにLAN経由で直接", _browser, JoinQr.Lan, () => node.Profile.RemoteControlEnabled, async show => { await _browser.SetEnabledAsync(show); Refresh(); });
         }
-        Column("デスクトップアプリから", _wait = new WaitPanel(node, sample));
+        _wait = new WaitPanel(node, sample);
+        Column("デスクトップアプリから", _wait, null, () => node.Profile.DesktopPairingEnabled, enabled =>
+        {
+            node.UpdateProfile(p => p with { DesktopPairingEnabled = enabled });
+            Refresh();
+        });
         Children.Add(columns);
         Refresh();
     }
@@ -142,7 +147,7 @@ internal sealed class SharePointPanel : StackPanel
         Children.Add(_state);
         Children.Add(_signIn);
         Children.Add(Ui.Line("ページのアドレス", sub: true));
-        Children.Add(_url);
+        Children.Add(Ui.WithCopy(_url, "SharePoint URL", () => _url.Text.Trim()));
         Children.Add(_problem);
         Refresh();
     }
@@ -186,6 +191,9 @@ internal sealed class WaitPanel : StackPanel
     private readonly TextBlock _pin = new() { FontSize = 28, FontWeight = FontWeights.SemiBold };
     private readonly TextBlock _left = Ui.Line("", sub: true);
     private readonly TextBlock _oldPin = Ui.Line("");
+    private readonly FrameworkElement _oldRow;
+    private string _currentDigits = "", _previousDigits = "";
+    private bool _enabled;
     private readonly TextBlock _here = Ui.Line("", sub: true);
     private readonly Image _qr = Ui.QrImage("接続用の QR コード");
     private readonly StackPanel _open;
@@ -200,14 +208,16 @@ internal sealed class WaitPanel : StackPanel
     {
         _node = node;
         _sample = sample;
-        _open = new StackPanel { Children = { _qr, _pin, _left, _oldPin, _here } };
-        _again.Click += (_, _) => Begin();
+        _oldRow = Ui.WithCopy(_oldPin, "前の PIN", () => _previousDigits);
+        _open = new StackPanel { Children = { _qr, Ui.WithCopy(_pin, "PIN", () => _currentDigits), _left, _oldRow, _here } };
+        _again.Click += (_, _) => { Begin(); Refresh(); };
         _ended.Children.Add(_result);
         _ended.Children.Add(_receive);
         _ended.Children.Add(_again);
         Children.Add(_open);
         Children.Add(_ended);
-        Begin();
+        _open.Visibility = Visibility.Collapsed;
+        Refresh();
     }
 
     private void Begin()
@@ -216,19 +226,27 @@ internal sealed class WaitPanel : StackPanel
         _drawn = null;
         _open.Visibility = Visibility.Visible;
         _ended.Visibility = Visibility.Collapsed;
-        Refresh();
     }
 
     public void Refresh()
     {
+        if (_enabled != _node.Profile.DesktopPairingEnabled)
+        {
+            _enabled = _node.Profile.DesktopPairingEnabled;
+            if (_enabled) Begin();
+            else Close();
+        }
+        if (!_enabled) return;
         if (_open.Visibility != Visibility.Visible) return;
         var pins = _sample?.Invoke() ?? [.. _window!.Pins.Select(p => (p.Pin, p.ExpiresAt))];
         if (pins.Count == 0) { End(); return; }
-        _pin.Text = "PIN " + Group(pins[0].Pin);
+        _currentDigits = pins[0].Pin;
+        _pin.Text = "PIN " + Group(_currentDigits);
         _pin.Named($"PIN {pins[0].Pin}");
         _left.Text = "残り " + Ui.Left(pins[0].End);
         var old = pins.Count > 1;
-        _oldPin.Visibility = old ? Visibility.Visible : Visibility.Collapsed;
+        _previousDigits = old ? pins[1].Pin : "";
+        _oldRow.Visibility = old ? Visibility.Visible : Visibility.Collapsed;
         if (old)
         {
             _oldPin.Text = $"前の PIN {Group(pins[1].Pin)}　残り {Ui.Left(pins[1].End)}";
@@ -260,6 +278,11 @@ internal sealed class WaitPanel : StackPanel
     public void Close()
     {
         if (_window is { IsOpen: true }) _node.ClosePairing();
+        _window = null;
+        _open.Visibility = _ended.Visibility = Visibility.Collapsed;
+        _qr.Source = null;
+        _currentDigits = _previousDigits = "";
+        _receive.Content = null;
     }
 
     private static string Group(string pin) => $"{pin[..3]} {pin[3..]}";

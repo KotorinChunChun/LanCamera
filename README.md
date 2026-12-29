@@ -2,9 +2,9 @@
 
 LAN 内の PC やスマホのカメラ映像を切り替え、複数の映像を合成できます。
 
-## Windows版 v0.1.17
+## Windows版 v0.1.18
 
-[画像付き操作ガイド](docs/guide.md) ／ [リリース情報](docs/release-v0.1.17.md) ／ [Web映像送信API v1](docs/web-publisher.md)
+[画像付き操作ガイド](docs/guide.md) ／ [リリース情報](docs/release-v0.1.18.md) ／ [Web映像送信API v1](docs/web-publisher.md)
 
 Webアプリ側で [lan-camera.js](sdk/lan-camera.js) を読み込むと、Canvas、video、MediaStream を映像入力として送れます。送信元と受信先を確認画面で許可します。サンプルは `node sdk/serve.mjs` で開けます。
 

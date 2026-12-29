@@ -29,6 +29,31 @@ internal static class Ui
     }
     public static int SecondsLeft(DateTimeOffset end) => Math.Max(0, (int)Math.Ceiling((end - DateTimeOffset.UtcNow).TotalSeconds));
 
+    public static FrameworkElement WithCopy(FrameworkElement field, string label, Func<string> value)
+    {
+        var copy = new Button
+        {
+            Content = "Copy", ToolTip = label + "をコピー", FontSize = 13, Padding = new Thickness(6, 3, 6, 3),
+            Margin = new Thickness(5, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center, MinWidth = 52
+        }.Named(label + "をコピー");
+        var reset = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(1.5) };
+        reset.Tick += (_, _) => { reset.Stop(); copy.Content = "Copy"; };
+        copy.Click += (_, _) =>
+        {
+            reset.Stop();
+            var text = value();
+            try
+            {
+                if (text.Length != 0) Clipboard.SetText(text);
+                copy.Content = text.Length == 0 ? "空欄" : "済み";
+            }
+            catch (System.Runtime.InteropServices.ExternalException) { copy.Content = "失敗"; }
+            reset.Start();
+        };
+        DockPanel.SetDock(copy, Dock.Right);
+        return new DockPanel { Children = { copy, field } };
+    }
+
     /// <summary>「有効」「無効」. The returned action shows a state without setting it.</summary>
     public static (FrameworkElement Element, Action<bool> Show) OnOff(string name, bool on, Action<bool> set)
     {
@@ -130,8 +155,7 @@ internal static class TwoStep
 }
 
 /// <summary>
-/// The QR code, the six digits and the address for a browser on the LAN, always shown while the screen is open. A used or old
-/// code is replaced by itself; after too many wrong codes only by 「QRコードを再発行」, so that nobody can go on guessing.
+/// Used or expired codes rotate automatically. Too many wrong guesses stop this registration session.
 /// </summary>
 internal sealed class BrowserPairingPanel : StackPanel
 {
@@ -144,7 +168,7 @@ internal sealed class BrowserPairingPanel : StackPanel
     private readonly WrapPanel _addresses = new();
     private readonly StackPanel _shown;
     private readonly TextBlock _status = Ui.Line("");
-    private readonly Button _again = new() { Content = "QRコードを再発行", HorizontalAlignment = HorizontalAlignment.Left };
+    private readonly TextBlock _fingerprint = Ui.Line("");
     private RemoteControlHost? _remote;
     private PairingCode? _pairing;
     private string _built = "";
@@ -157,11 +181,27 @@ internal sealed class BrowserPairingPanel : StackPanel
     {
         _host = host;
         _address.Named("ブラウザーで開くアドレス");
-        _shown = new StackPanel { Children = { _qr, _code, _left, _address, _addresses, Ui.Line("証明書の警告が出たら、詳細から接続を続けてください", sub: true) } };
-        _again.Click += (_, _) => { _stopped = false; Say("", true); Issue(); };
+        var registration = new StackPanel { Children = { _qr, Ui.WithCopy(_code, "登録コード", () => _pairing?.Code ?? ""),
+            _left } };
+        var guide = new StackPanel { Visibility = Visibility.Collapsed, Children =
+        {
+            Ui.Line("1. ブラウザーに表示された接続先が上のアドレスと一致するか確認します。"),
+            Ui.Line("2. 接続先の証明書の詳細を開き、SHA-256 の指紋を下の値と照合します。"),
+            Ui.Line("このPCの証明書の指紋（SHA-256）", sub: true), _fingerprint,
+            Ui.Line("3. 両方が一致したら登録画面に戻ります。違う場合や確認できない場合は接続を中止し、管理者に確認してください。")
+        } };
+        var help = new Button { Content = "証明書の確認手順", HorizontalAlignment = HorizontalAlignment.Left };
+        void ShowGuide(bool open)
+        {
+            guide.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
+            registration.Visibility = open ? Visibility.Collapsed : Visibility.Visible;
+            help.Content = open ? "登録画面に戻る" : "証明書の確認手順";
+        }
+        help.Click += (_, _) => ShowGuide(guide.Visibility != Visibility.Visible);
+        _shown = new StackPanel { Children = { registration, Ui.WithCopy(_address, "LAN URL", () => _address.Text), _addresses, guide, help } };
+        _shown.IsVisibleChanged += (_, _) => { if (!_shown.IsVisible) ShowGuide(false); };
         Children.Add(_shown);
         Children.Add(_status);
-        Children.Add(_again);
         Say("", true);
         Refresh();
     }
@@ -191,13 +231,14 @@ internal sealed class BrowserPairingPanel : StackPanel
     private void Show(bool code)
     {
         _shown.Visibility = code ? Visibility.Visible : Visibility.Collapsed;
-        _again.Visibility = code || _stopped ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void Issue()
     {
         if (_host.Remote is not { } remote || _host.RemoteAddresses() is not { Count: > 0 } addresses) return;
         _before = [.. remote.Devices.Select(d => d.Id)];
+        _fingerprint.Text = string.IsNullOrEmpty(remote.CertificateFingerprint)
+            ? "この接続では証明書を使用していません。" : remote.CertificateFingerprint;
         (_remote, _pairing, _goneTicks) = (remote, remote.OpenPairing(Life), 0);
         var built = string.Join(",", addresses);
         if (built != _built)
@@ -254,6 +295,7 @@ internal sealed class BrowserPairingPanel : StackPanel
         if (++_goneTicks < 4) return;
         _stopped = true;
         Say("コードの間違いが続いたため、受付を終了しました", false);
+        _status.Text += "。再開するには追加画面を開き直してください。";
         Show(code: false);
     }
 }

@@ -1,4 +1,4 @@
-// Browser page end to end on this PC (v0.1.17): two test nodes on loopback, headless Edge with its built-in fake camera.
+// Browser page end to end on this PC (v0.1.18): two test nodes on loopback, headless Edge with its built-in fake camera.
 // Usage: node tools/Test-Browser.mjs [--keep-images DIR] [--part 1|2|sdk|screen]
 // Needs a Release build. Uses no external connection, no physical camera and no saved profile.
 import { spawn } from "node:child_process";
