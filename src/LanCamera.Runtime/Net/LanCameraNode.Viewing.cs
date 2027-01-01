@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using LanCamera.Core;
 using LanCamera.Runtime.Media;
 using LanCamera.Runtime.Native;
@@ -30,11 +29,13 @@ public sealed partial class LanCameraNode
 {
     /// <summary>Received inputs shown only for viewing; the compositor has 31 slots in total.</summary>
     private const int MaxViewed = 16;
-    private const int MaxBrowserCameras = 8;
+    public const int MaxBrowserCameras = 8;
     private const int MaxKnown = 512;
     private const string BrowserDevice = "browser-";
 
     private readonly Dictionary<InputRef, BrowserInput> _browserInputs = [];
+    private long _browserDisconnectOrder;
+    private bool _browserLimitHit;
     private readonly HashSet<InputRef> _knownInputs = [];
     private readonly object _saveGate = new();
     private Timer? _saveTimer;
@@ -111,7 +112,7 @@ public sealed partial class LanCameraNode
         frameCount = feed?.FrameCount ?? 0;
         if (feed is null || frameCount == after || feed.LastFrameTimestamp == 0) return null;
         // An input that stopped delivering has no current picture.
-        return Stopwatch.GetElapsedTime(feed.LastFrameTimestamp) > TimeSpan.FromSeconds(1) ? null : feed.AcquireLatest();
+        return CompositionEngine.Fresh(feed, TimeSpan.FromSeconds(1)) ? feed.AcquireLatest() : null;
     }
 
     private IFrameFeed? FeedOf(InputRef input)
@@ -376,6 +377,7 @@ public sealed partial class LanCameraNode
         public ulong Origin { get; } = origin;
         public RemoteInputFeed Feed { get; } = new(input, origin);
         public BrowserCameraLease? Owner { get; set; }
+        public long DisconnectedAt { get; set; }
         public void Dispose() => Feed.Dispose();
     }
 
@@ -391,8 +393,22 @@ public sealed partial class LanCameraNode
     {
         lock (_gate)
             return [.. _browserInputs.Values.OrderBy(b => b.Input.DeviceId, StringComparer.Ordinal).Select(b => new BrowserInputView(b.Input, b.Name, b.Camera, b.Owner is not null,
-                b.Feed.LastFrameTimestamp != 0 && Stopwatch.GetElapsedTime(b.Feed.LastFrameTimestamp) < TimeSpan.FromSeconds(1),
+                CompositionEngine.Fresh(b.Feed, TimeSpan.FromSeconds(1)),
                 b.Feed.FrameCount, b.Feed.CaptureToDecodeMs.P50, b.Feed.DecodeFailures))];
+    }
+
+    // Under _gate. _sceneInputs retains missing/recovering cameras, not just the ones currently drawn.
+    private bool ReusableLocked(BrowserInput b) =>
+        b.Owner is null && !_sceneInputs.Contains(b.Input) && !_wanted.Contains(b.Input) && !_viewedAlone.ContainsKey(b.Input);
+
+    private BrowserInput? ReusableBrowserLocked() => _browserInputs.Values.Where(ReusableLocked).MinBy(b => b.DisconnectedAt);
+
+    public bool BrowserCameraLimitReached
+    {
+        get
+        {
+            lock (_gate) return _browserLimitHit && _browserInputs.Count >= MaxBrowserCameras && ReusableBrowserLocked() is null;
+        }
     }
 
     /// <summary>Attaches the camera of a registered browser. Its frames are marked as received video, so they can be
@@ -401,25 +417,47 @@ public sealed partial class LanCameraNode
     {
         if (Composition is null) return null;
         var input = BrowserInputRef(browserId);
-        BrowserCameraLease lease;
+        BrowserCameraLease? lease = null;
+        BrowserInput? retired = null;
         lock (_gate)
         {
+            if (_stopping) return null;
             if (!_browserInputs.TryGetValue(input, out var b))
             {
-                if (_browserInputs.Count >= MaxBrowserCameras) return null;
-                var used = _browserInputs.Values.Select(x => x.Origin).ToHashSet();
-                var origin = OriginBase(Identity.DeviceId) + 0x2000;
-                while (used.Contains(origin)) origin++;
-                b = new BrowserInput(input, SafeText(label), origin);
-                _browserInputs[input] = b;
-                b.Feed.Turned += () => _ = Task.Run(() => ShowWhole(input));
+                if (_browserInputs.Count >= MaxBrowserCameras && ReusableBrowserLocked() is { } idle)
+                {
+                    // Drop only decoder resources. Never revoke trust, remove a saved scene or forget input names.
+                    _browserInputs.Remove(idle.Input);
+                    Composition.UnregisterFeed(idle.Input);
+                    retired = idle;
+                }
+                if (_browserInputs.Count < MaxBrowserCameras)
+                {
+                    var used = _browserInputs.Values.Select(x => x.Origin).ToHashSet();
+                    var origin = OriginBase(Identity.DeviceId) + 0x2000;
+                    while (used.Contains(origin)) origin++;
+                    b = new BrowserInput(input, SafeText(label), origin);
+                    _browserInputs[input] = b;
+                    b.Feed.Turned += () => _ = Task.Run(() => ShowWhole(input));
+                }
+                _browserLimitHit = b is null;
             }
-            b.Name = SafeText(label);
-            lease = new BrowserCameraLease(this, b.Feed, input, b.Origin, requestKeyframe);
-            b.Owner = lease; // a reconnect takes over; the older connection can no longer push or reset
-            b.Feed.RestartDecoder();
+            if (b is not null)
+            {
+                b.Name = SafeText(label);
+                b.Feed.RestartDecoder();
+                b.Feed.LowRate = false;
+                lease = new BrowserCameraLease(this, b.Feed, input, b.Origin, requestKeyframe);
+                b.Owner = lease; // a reconnect takes over; the older connection can no longer push or reset
+                Composition.RegisterFeed(input, lease.Feed);
+            }
         }
-        Composition.RegisterFeed(input, lease.Feed);
+        if (retired is not null) _ = Task.Run(retired.Dispose);
+        if (lease is null)
+        {
+            Changed?.Invoke();
+            return null;
+        }
         RuntimeLog.Info("browser camera started");
         OnArrived([input], mayGoOnAir);
         Changed?.Invoke();
@@ -443,10 +481,9 @@ public sealed partial class LanCameraNode
         Changed?.Invoke();
     }
 
-    private bool OwnsBrowser(BrowserCameraLease lease)
-    {
-        lock (_gate) return _browserInputs.TryGetValue(lease.Input, out var b) && ReferenceEquals(b.Owner, lease);
-    }
+    // Caller holds _gate until it has finished using the connection's feed.
+    private bool OwnsBrowser(BrowserCameraLease lease) =>
+        _browserInputs.TryGetValue(lease.Input, out var b) && ReferenceEquals(b.Owner, lease);
 
     private void CloseBrowserCamera(BrowserCameraLease lease)
     {
@@ -454,6 +491,8 @@ public sealed partial class LanCameraNode
         {
             if (!_browserInputs.TryGetValue(lease.Input, out var b) || !ReferenceEquals(b.Owner, lease)) return;
             b.Owner = null;
+            b.DisconnectedAt = ++_browserDisconnectOrder;
+            if (ReusableLocked(b)) _browserLimitHit = false;
             b.Feed.Reset(); // 接続待ち instead of a frozen picture; the place in the output is kept
         }
         RuntimeLog.Info("browser camera ended");
@@ -464,8 +503,14 @@ public sealed partial class LanCameraNode
     {
         var input = BrowserInputRef(browserId);
         BrowserInput? b;
-        lock (_gate) _browserInputs.Remove(input, out b);
-        Composition?.UnregisterFeed(input);
+        lock (_gate)
+        {
+            if (_browserInputs.Remove(input, out b))
+            {
+                Composition?.UnregisterFeed(input);
+                _browserLimitHit = false;
+            }
+        }
         ForgetInputs(i => i == input);
         if (b is not null) _ = Task.Run(b.Dispose); // joins the decode thread
         Changed?.Invoke();
@@ -476,12 +521,14 @@ public sealed partial class LanCameraNode
         private readonly LanCameraNode _owner;
         private readonly Action _requestKeyframe;
         private readonly ulong _origin;
+        private readonly long _initialFrames;
         private long _sequence;
         private long _jpegFailures;
 
         public BrowserCameraLease(LanCameraNode owner, RemoteInputFeed feed, InputRef input, ulong origin, Action requestKeyframe)
         {
             (_owner, Feed, Input, _origin, _requestKeyframe) = (owner, feed, input, origin, requestKeyframe);
+            _initialFrames = feed.FrameCount;
             feed.KeyframeNeeded += _requestKeyframe;
         }
 
@@ -490,20 +537,37 @@ public sealed partial class LanCameraNode
 
         public void Describe(string camera) => _owner.NameBrowserCamera(this, SafeText(camera));
 
+        public long DecodedFrames
+        {
+            get
+            {
+                lock (_owner._gate) return _owner.OwnsBrowser(this) ? Feed.FrameCount - _initialFrames : 0;
+            }
+        }
+
+        public void SetLowRate(bool enabled)
+        {
+            lock (_owner._gate)
+                if (_owner.OwnsBrowser(this)) Feed.LowRate = enabled;
+        }
+
         // The browser's clock is not ours: the arrival time stands for the capture time.
         public void PushH264(ReadOnlySpan<byte> accessUnit, bool keyframe)
         {
-            if (_owner.OwnsBrowser(this)) Feed.Push(accessUnit, MediaLibrary.Now100ns(), ++_sequence, keyframe);
+            lock (_owner._gate)
+                if (_owner.OwnsBrowser(this)) Feed.Push(accessUnit, MediaLibrary.Now100ns(), ++_sequence, keyframe);
         }
 
         public void PushJpeg(ReadOnlySpan<byte> jpeg)
         {
-            if (!_owner.OwnsBrowser(this)) return;
+            lock (_owner._gate)
+                if (!_owner.OwnsBrowser(this)) return;
             try
             {
                 using var frame = VideoFrame.FromJpeg(jpeg);
                 frame.SetMeta(MediaLibrary.Now100ns(), ++_sequence, _origin, 0);
-                Feed.PublishDecoded(frame);
+                lock (_owner._gate)
+                    if (_owner.OwnsBrowser(this)) Feed.PublishDecoded(frame);
             }
             catch (NativeMediaException ex)
             {

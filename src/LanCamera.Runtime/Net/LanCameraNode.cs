@@ -873,6 +873,7 @@ public sealed partial class LanCameraNode : IAsyncDisposable
         ArgumentNullException.ThrowIfNull(snap);
         var set = new HashSet<InputRef>(snap.Program.Inputs);
         set.UnionWith(snap.Preview.Inputs);
+        set.UnionWith(snap.Recovering);
         if (snap.TransitionTarget is { } t) set.UnionWith(t.Inputs);
         return set;
     }

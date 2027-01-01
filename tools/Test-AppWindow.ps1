@@ -1,6 +1,6 @@
 #requires -Version 7
 <#
-Main window end to end on this PC (v0.1.18): the real App plus one sending test node, loopback only.
+Main window end to end on this PC (v0.1.19): the real App plus one sending test node, loopback only.
 Works through UI Automation patterns (no mouse, no keyboard, no screen capture) with a throwaway profile.
 Usage: pwsh tools/Test-AppWindow.ps1 [-App EXE] [-KeepImage PNG]     Needs a Release build.
 #>
@@ -222,13 +222,13 @@ try {
     Check '配信先を表示' ([bool](Until 'to' { FindLike '*配信中：別室 へ' }))
     Check '枠にも配信中の札を出す' ([bool](Until 'badge' { Shown '配信中 1台' }))
     if ($KeepImage) { Picture (Root) ($KeepImage -replace '\.png$', '-sending.png') }
-    Press '配信を停止'
-    Check '1回で配信を止める' ([bool](Until 'stopped' { FindLike '*配信停止中' }))
+    Press '端末向け配信を停止'
+    Check '1回で配信を止める' ([bool](Until 'stopped' { FindLike '*端末向け配信を停止中' }))
     Check '停止中は枠も「配信停止中」で、操作できない' ((Until 'badge' { Shown '配信停止中' }) -and -not (Shown '配信中 1台') -and -not (Find '配信 画面試験 自席2（この端末）').Current.IsEnabled)
     $status = Send 'status'
     if ($KeepImage) { Picture (Root) ($KeepImage -replace '\.png$', '-paused.png') }
     Check '相手は「配信オフ」とわかる' ($status.Peers[0].CamerasOff -ge 1)
-    Press '配信を再開'
+    Press '端末向け配信を再開'
 
     # the other side stops: the reason is shown here
     $null = Send 'stop-sending'
@@ -352,7 +352,7 @@ try {
     Check '開き直すと再開する' ([bool](Until 'resumed' { (Capturing) -eq 2 }))
 
     # restart (the output is saved half a second after the last change)
-    Press '配信を停止'
+    Press '端末向け配信を停止'
     Start-Sleep -Milliseconds 700
     $p.Kill(); $null = $p.WaitForExit(5000)
     if ($UpgradeTo) { $App = (Resolve-Path -LiteralPath $UpgradeTo).Path }
@@ -363,8 +363,8 @@ try {
     Check '自動起動で表示前に待ち受けを再開する' ([bool](Until 'listening' { (Send 'status').Peers[0].Connected }))
     $null = (StartApp).WaitForExit(10000)
     $win = Window $p
-    Check '停止したまま再起動しても再開しない' ([bool](Until 'still stopped' { (FindLike '*配信停止中') -and (Shown '配信を再開') }))
-    Press '配信を再開'
+    Check '停止したまま再起動しても再開しない' ([bool](Until 'still stopped' { (FindLike '*端末向け配信を停止中') -and (Shown '端末向け配信を再開') }))
+    Press '端末向け配信を再開'
     Check '再起動後に使用と配信を復元' ([bool](Until 'restored' { (Used '別室 X1') -and -not (Used '別室 X2') -and (IsOn '配信 画面試験 自席2（この端末）') }))
     Check '確認の設定も残る' ([bool](Until 'confirm kept' { Shown '反映' }))
 
@@ -418,7 +418,7 @@ try {
     Check '切り替えた後、登録した相手とつながり直す' ([bool](Until 'reconnected' { (Send 'status').Peers[0].Connected }))
     $null = Send 'select' @{ input = "$((Send 'status').DeviceId)/test-1" }
     $null = Until 'program' { $null = Send 'cut'; (Send 'status').Program }
-    Check '表示機は許可されるまで、することを案内する' ((Until 'told' { Shown '受信機で「本番の映像を送る」をオンにしてください' }) -and (Shown '受信機の本番') -and -not (Shown 'カメラや端末を追加') -and -not (Shown '配信を停止') -and -not (Shown 'シーンを保存'))
+    Check '表示機は許可されるまで、することを案内する' ((Until 'told' { Shown '受信機で「本番の映像を送る」をオンにしてください' }) -and (Shown '受信機の本番') -and -not (Shown 'カメラや端末を追加') -and -not (Shown '端末向け配信を停止') -and -not (Shown 'シーンを保存'))
     $null = Send 'program-to' @{ deviceId = $me; on = $true }
     Check '許可すると受信機の本番を映す' ((Until 'live' { FindLike '出力*遅延*' }) -and (Shown '接続先：別室') -and (Send 'status').Program.Count -eq 1)
     Start-Sleep -Milliseconds 800

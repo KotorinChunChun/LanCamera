@@ -40,6 +40,10 @@ internal sealed class FakeCamera(Action requestKeyframe) : IBrowserCamera
     public readonly List<(char Kind, int Length)> Received = [];
     public Action RequestKeyframe { get; } = requestKeyframe;
     public volatile bool Closed;
+    public volatile int Decoded;
+    public long DecodedFrames => Decoded;
+    public volatile bool LowRate;
+    public void SetLowRate(bool enabled) => LowRate = enabled;
     public void PushH264(ReadOnlySpan<byte> accessUnit, bool keyframe) { lock (Received) Received.Add((keyframe ? 'K' : 'D', accessUnit.Length)); }
     public void PushJpeg(ReadOnlySpan<byte> jpeg) { lock (Received) Received.Add(('J', jpeg.Length)); }
     public volatile string? Name;
@@ -222,6 +226,35 @@ public class VideoSocketTests
         await ws.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, null, CancellationToken.None);
         await SendAsync(newer, 1, 1);
         await Until(() => target.Cameras.Count == 2 && target.Cameras[1].Count == 1 && target.Cameras[0].Closed && !target.Cameras[1].Closed);
+    }
+
+    [Fact]
+    public async Task Camera_feedback_counts_decodes_only_and_is_scoped_to_the_socket()
+    {
+        using var dir = new TempDir();
+        var target = new TestTarget(dir.Path);
+        await using var host = await Harness.StartAsync(target, dir.Path);
+        using var phone = await Harness.PairedPhoneAsync(host);
+        using var other = await Harness.PairedPhoneAsync(host);
+        using var ws = await OpenAsync(phone, "ws/camera");
+        await SendAsync(ws, """{"feedback":true,"fps":1,"lenses":[]}""");
+        await SendAsync(ws, 3, 1);
+        await Until(() => target.Cameras.Count == 1 && target.Cameras[0].Count == 1 && target.Cameras[0].LowRate);
+        using var another = await OpenAsync(other, "ws/camera");
+        await SendAsync(another, """{"feedback":true,"lenses":[]}""");
+        await Until(() => target.Cameras.Count == 2);
+        target.Cameras[1].Decoded = 7;
+        Assert.Equal("decoded:7", Encoding.UTF8.GetString((await ReceiveAsync(another)).Data));
+        // Even with a packet queued and another device decoding, only the keyframe request should arrive.
+        target.Cameras[0].RequestKeyframe();
+        Assert.Equal("keyframe", Encoding.UTF8.GetString((await ReceiveAsync(ws)).Data));
+        target.Cameras[0].Decoded = 1;
+        Assert.Equal("decoded:1", Encoding.UTF8.GetString((await ReceiveAsync(ws)).Data));
+        await SendAsync(ws, """{"feedback":true,"fps":30,"lenses":[]}""");
+        await Until(() => !target.Cameras[0].LowRate);
+        await Task.Delay(550);
+        target.Cameras[0].RequestKeyframe();
+        Assert.Equal("keyframe", Encoding.UTF8.GetString((await ReceiveAsync(ws)).Data));
     }
 
     [Fact]

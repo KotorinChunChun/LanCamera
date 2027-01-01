@@ -178,8 +178,15 @@ public sealed class CompositionEngine : IDisposable
         IFrameFeed? feed;
         lock (_gate) feed = _feeds.TryGetValue(input, out var e) ? e.Feed : null;
         if (feed is null) return false;
+        return Fresh(feed, _options.StaleAfter);
+    }
+
+    internal static bool Fresh(IFrameFeed feed, TimeSpan limit)
+    {
+        // A 1 fps presentation has no jitter budget with the normal one-second cutoff.
+        if (feed is RemoteInputFeed { LowRate: true }) limit += TimeSpan.FromMilliseconds(300);
         var last = feed.LastFrameTimestamp;
-        return last != 0 && Stopwatch.GetElapsedTime(last) < _options.StaleAfter;
+        return last != 0 && Stopwatch.GetElapsedTime(last) < limit;
     }
 
     public CompositionStats Stats()
@@ -392,9 +399,7 @@ public sealed class CompositionEngine : IDisposable
             var (slot, feed) = entry;
             live[slot] = true;
             if (!active.Contains(input)) continue;
-            var last = feed.LastFrameTimestamp;
-            var stale = last == 0 || Stopwatch.GetElapsedTime(last) > _options.StaleAfter;
-            if (stale)
+            if (!Fresh(feed, _options.StaleAfter))
             {
                 if (_uploaded[slot].Present || _uploaded[slot] == default)
                 {

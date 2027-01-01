@@ -1,6 +1,7 @@
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Data;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using LanCamera.Core;
@@ -38,14 +39,26 @@ internal static class Ui
         }.Named(label + "をコピー");
         var reset = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromSeconds(1.5) };
         reset.Tick += (_, _) => { reset.Stop(); copy.Content = "Copy"; };
+        if (field is TextBox box)
+        {
+            void Sync()
+            {
+                reset.Stop();
+                copy.Content = "Copy";
+                copy.IsEnabled = !string.IsNullOrWhiteSpace(value());
+            }
+            box.TextChanged += (_, _) => Sync();
+            Sync();
+        }
         copy.Click += (_, _) =>
         {
             reset.Stop();
             var text = value();
+            if (string.IsNullOrWhiteSpace(text)) return;
             try
             {
-                if (text.Length != 0) Clipboard.SetText(text);
-                copy.Content = text.Length == 0 ? "空欄" : "済み";
+                Clipboard.SetText(text);
+                copy.Content = "済み";
             }
             catch (System.Runtime.InteropServices.ExternalException) { copy.Content = "失敗"; }
             reset.Start();
@@ -86,9 +99,23 @@ internal static class Ui
     /// <summary>A place for a QR code: as wide as its column, up to the size that is easy to read.</summary>
     public static Image QrImage(string name)
     {
-        var image = new Image { MaxWidth = 260, MaxHeight = 260, Stretch = Stretch.Uniform, HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 4, 0, 6) }.Named(name);
+        var image = new Image { MaxWidth = 260, Stretch = Stretch.Uniform, HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 4, 0, 6) }.Named(name);
+        image.SetBinding(FrameworkElement.MaxHeightProperty, new Binding(nameof(ScrollViewer.ActualHeight))
+        {
+            RelativeSource = new RelativeSource(RelativeSourceMode.FindAncestor, typeof(ScrollViewer), 1),
+            Converter = new QrHeight(), Mode = BindingMode.OneWay, FallbackValue = 260d
+        });
         RenderOptions.SetBitmapScalingMode(image, BitmapScalingMode.NearestNeighbor);
         return image;
+    }
+
+    // Leave enough room for the address and the certificate button even in a 900x600 window.
+    private sealed class QrHeight : IValueConverter
+    {
+        public object Convert(object value, Type targetType, object parameter, System.Globalization.CultureInfo culture) =>
+            value is double height ? Math.Clamp(height - 260, 168, 260) : 260d;
+        public object ConvertBack(object value, Type targetType, object parameter, System.Globalization.CultureInfo culture) =>
+            Binding.DoNothing;
     }
 
     /// <summary>Black on white with the four-module margin that readers need, whatever the theme.</summary>
@@ -165,6 +192,7 @@ internal sealed class BrowserPairingPanel : StackPanel
     private readonly TextBlock _code = new() { FontSize = 28, FontWeight = FontWeights.SemiBold };
     private readonly TextBlock _left = Ui.Line("", sub: true);
     private readonly TextBox _address = new() { IsReadOnly = true, TextWrapping = TextWrapping.Wrap };
+    private readonly TextBox _guideAddress = new() { IsReadOnly = true, TextWrapping = TextWrapping.Wrap };
     private readonly WrapPanel _addresses = new();
     private readonly StackPanel _shown;
     private readonly TextBlock _status = Ui.Line("");
@@ -176,34 +204,50 @@ internal sealed class BrowserPairingPanel : StackPanel
     private HashSet<string> _before = [];
     private int _goneTicks;
     private bool _stopped;
+    private readonly bool _sample;
+    public StackPanel Guide { get; }
+    public Button Help { get; } = new() { Content = "証明書の確認手順", HorizontalAlignment = HorizontalAlignment.Left };
+    public bool ShowingCode => _shown.Visibility == Visibility.Visible;
 
-    public BrowserPairingPanel(NodeHost host)
+    public BrowserPairingPanel(NodeHost host, Action openGuide, bool sample)
     {
         _host = host;
+        _sample = sample;
         _address.Named("ブラウザーで開くアドレス");
-        var registration = new StackPanel { Children = { _qr, Ui.WithCopy(_code, "登録コード", () => _pairing?.Code ?? ""),
-            _left } };
-        var guide = new StackPanel { Visibility = Visibility.Collapsed, Children =
+        _guideAddress.Named("ブラウザーで開くアドレス");
+        _fingerprint.FontFamily = new FontFamily("Consolas");
+        _fingerprint.FontSize = 20;
+        Guide = new StackPanel { Children =
         {
-            Ui.Line("1. ブラウザーに表示された接続先が上のアドレスと一致するか確認します。"),
-            Ui.Line("2. 接続先の証明書の詳細を開き、SHA-256 の指紋を下の値と照合します。"),
+            Ui.Heading("1. 接続先を確認"),
+            Ui.Line("ブラウザーに表示された接続先が次のアドレスと一致するか確認します。"),
+            Ui.WithCopy(_guideAddress, "LAN URL", () => _guideAddress.Text),
+            Ui.Heading("2. 証明書を照合"),
+            Ui.Line("ブラウザーで証明書の詳細を開き、SHA-256 の指紋を先頭から64桁すべて照合します。"),
             Ui.Line("このPCの証明書の指紋（SHA-256）", sub: true), _fingerprint,
-            Ui.Line("3. 両方が一致したら登録画面に戻ります。違う場合や確認できない場合は接続を中止し、管理者に確認してください。")
+            Ui.Heading("3. 登録画面に戻る"),
+            Ui.Line("両方が一致したら左上の「登録画面に戻る」を押します。"),
+            Ui.Line("違う場合や確認できない場合は接続を中止し、管理者に確認してください。")
         } };
-        var help = new Button { Content = "証明書の確認手順", HorizontalAlignment = HorizontalAlignment.Left };
-        void ShowGuide(bool open)
+        Help.Click += (_, _) => openGuide();
+        _shown = new StackPanel { Children =
         {
-            guide.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
-            registration.Visibility = open ? Visibility.Collapsed : Visibility.Visible;
-            help.Content = open ? "登録画面に戻る" : "証明書の確認手順";
-        }
-        help.Click += (_, _) => ShowGuide(guide.Visibility != Visibility.Visible);
-        _shown = new StackPanel { Children = { registration, Ui.WithCopy(_address, "LAN URL", () => _address.Text), _addresses, guide, help } };
-        _shown.IsVisibleChanged += (_, _) => { if (!_shown.IsVisible) ShowGuide(false); };
+            _qr, Ui.WithCopy(_code, "登録コード", () => _pairing?.Code ?? ""), _left,
+            Ui.WithCopy(_address, "LAN URL", () => _address.Text), _addresses, Help
+        } };
         Children.Add(_shown);
         Children.Add(_status);
         Say("", true);
-        Refresh();
+        if (_sample)
+        {
+            // Documentation image only. No working pairing link, live code or local address.
+            _address.Text = _guideAddress.Text = "https://192.0.2.10:47602/";
+            _code.Text = "コード 123456";
+            _left.Text = "残り 9分42秒";
+            _qr.Source = Ui.Draw(QrCode.Encode("LANCAMERA:sample"));
+            SetFingerprint("0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF");
+        }
+        else Refresh();
     }
 
     public async Task SetEnabledAsync(bool on)
@@ -233,12 +277,20 @@ internal sealed class BrowserPairingPanel : StackPanel
         _shown.Visibility = code ? Visibility.Visible : Visibility.Collapsed;
     }
 
+    private void SetFingerprint(string hash)
+    {
+        static string Row(string line) => string.Join(" ", line.Chunk(8).Select(group => new string(group)));
+        _fingerprint.Text = hash.Length == 64
+            ? Row(hash[..32]) + "\n" + Row(hash[32..])
+            : "この接続では証明書を使用していません。";
+        _fingerprint.Named(hash.Length == 64 ? hash : _fingerprint.Text);
+    }
+
     private void Issue()
     {
         if (_host.Remote is not { } remote || _host.RemoteAddresses() is not { Count: > 0 } addresses) return;
         _before = [.. remote.Devices.Select(d => d.Id)];
-        _fingerprint.Text = string.IsNullOrEmpty(remote.CertificateFingerprint)
-            ? "この接続では証明書を使用していません。" : remote.CertificateFingerprint;
+        SetFingerprint(remote.CertificateFingerprint);
         (_remote, _pairing, _goneTicks) = (remote, remote.OpenPairing(Life), 0);
         var built = string.Join(",", addresses);
         if (built != _built)
@@ -262,7 +314,7 @@ internal sealed class BrowserPairingPanel : StackPanel
     private void Select(Uri address)
     {
         _selected = address;
-        _address.Text = address.ToString();
+        _address.Text = _guideAddress.Text = address.ToString();
         foreach (Button b in _addresses.Children) b.BorderBrush = Ui.Res((string)b.Content == address.Host ? "Accent" : "Line");
         if (_pairing is { } p) _qr.Source = Ui.Draw(QrCode.Encode(NodeHost.RegistrationLink(address, p.Code)));
     }
@@ -276,6 +328,7 @@ internal sealed class BrowserPairingPanel : StackPanel
 
     public void Refresh()
     {
+        if (_sample) return;
         if (!_host.Node.Profile.RemoteControlEnabled) { Close(); Show(code: false); return; }
         var addresses = _host.RemoteAddresses();
         if (_host.Remote is not { } remote || addresses.Count == 0)

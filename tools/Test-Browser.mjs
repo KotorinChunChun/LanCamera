@@ -1,4 +1,4 @@
-// Browser page end to end on this PC (v0.1.18): two test nodes on loopback, headless Edge with its built-in fake camera.
+// Browser page end to end on this PC (v0.1.19): two test nodes on loopback, headless Edge with its built-in fake camera.
 // Usage: node tools/Test-Browser.mjs [--keep-images DIR] [--part 1|2|sdk|screen]
 // Needs a Release build. Uses no external connection, no physical camera and no saved profile.
 import { spawn } from "node:child_process";
@@ -258,6 +258,8 @@ try {
     await phone.eval(`navigator.mediaDevices.getDisplayMedia = async () => makeScreen(); document.getElementById('shareDisplay').click()`);
     const s = await until("screen on receiver", async () => (await status()).Browsers.find(b => b.Receiving && b.Camera === "画面共有" && b.Frames > 6), 15000);
     check("縦長の共有画面を復号し、カメラ選択と自己プレビューを隠す", s.Receiving && await phone.eval(`!${shown("offer")} && !${shown("deviceRow")} && !${shown("selfFrame")} && ${shown("stop")} && cameraCalls === 0`));
+    await until("screen receipt", () => phone.eval("document.getElementById('camMsg').textContent.includes('受信PCで確認済み')"));
+    check("共有画面の送信端末でも復号を確認", await phone.eval("document.getElementById('live').dataset.stage === 'confirmed'"));
     await phone.shot("screen-live");
     await phone.eval("clearInterval(redraw)");
     await sleep(1550);
@@ -269,8 +271,41 @@ try {
     await phone.eval(`shared.getVideoTracks()[0].dispatchEvent(new Event("ended"))`);
     await until("track ended", async () => !(await status()).Browsers[0].Connected);
     check("OS側での終了で解放", await phone.eval(`shared.getVideoTracks()[0].readyState === 'ended' && !${shown("live")}`));
-    await phone.eval(`window.VideoEncoder=undefined; window.MediaStreamTrackProcessor=undefined; document.getElementById('shareDisplay').click()`);
+    await phone.eval(`(() => {
+      window.VideoEncoder = undefined;
+      window.MediaStreamTrackProcessor = undefined;
+      const send = WebSocket.prototype.send;
+      WebSocket.prototype.send = function(data) {
+        if (this.url.includes("/ws/camera")) {
+          window.testCamera = this;
+          this.pictures = (this.pictures || 0) + Number(typeof data !== "string");
+        }
+        return send.call(this, data);
+      };
+      document.getElementById("shareDisplay").click();
+    })()`);
     await until("screen on JPEG", async () => (await status()).Browsers[0].Receiving && await phone.eval(`document.getElementById('camMsg').textContent.includes('画面共有中')`));
+    // Deliver an old JPEG late, after the replacement camera socket has opened but before any new picture.
+    await phone.eval(`(() => {
+      window.oldCamera = testCamera;
+      window.held = [];
+      window.toBlobOriginal = HTMLCanvasElement.prototype.toBlob;
+      HTMLCanvasElement.prototype.toBlob = function (callback, ...args) {
+        return toBlobOriginal.call(this, blob => {
+          if (held === null) { callback(blob); return; }
+          held.push(() => callback(blob));
+          if (testCamera === oldCamera) oldCamera.close();
+        }, ...args);
+      };
+    })()`);
+    await until("JPEG reconnect", () => phone.eval("held.length > 0 && oldCamera !== testCamera && testCamera.readyState === 1"), 10000);
+    await phone.eval("held.shift()()");
+    await sleep(300);
+    const late = await phone.eval("({ pictures: testCamera.pictures, stage: document.getElementById('live').dataset.stage })");
+    check("再接続前のJPEGを新接続へ送らず受信済みにしない", late.pictures === 0 && late.stage !== "confirmed", JSON.stringify(late));
+    await phone.eval("HTMLCanvasElement.prototype.toBlob = toBlobOriginal; held.forEach(deliver => deliver()); held = null");
+    await until("fresh receipt", () => phone.eval("testCamera.pictures > 0 && document.getElementById('live').dataset.stage === 'confirmed'"));
+    check("再接続後の新しい映像を受信PCで復号", (await status()).Browsers[0].Receiving);
     await phone.eval(click("#stop"));
     await until("screen stopped", async () => !(await status()).Browsers[0].Connected);
     check("JPEG代替経路と明示停止", await phone.eval("shared.getVideoTracks()[0].readyState === 'ended' && cameraCalls === 0"));

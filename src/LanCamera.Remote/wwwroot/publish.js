@@ -2,12 +2,15 @@
 const $ = id => document.getElementById(id);
 const hello = "lancamera.publish.v1", canvas = $("monitor"), ctx = canvas.getContext("2d", { alpha: false });
 let port, socket, timer, encoder, closing = false, busy = false, wantKey = true, keyAt = 0, jpeg = false;
-let lastFrame = 0, approved = false, registration;
+let lastFrame = 0, approved = false, registration, delivery, fps;
 function status(message) { $("status").textContent = message; }
 function stop(error = "") {
   if (closing) return;
   closing = true;
   clearInterval(timer);
+  delivery?.stop();
+  $("delivery").hidden = true;
+  $("status").removeAttribute("data-stage");
   if (encoder && encoder.state !== "closed") encoder.close();
   socket?.close();
   if (port) { port.postMessage(error ? { error } : "stop"); port.close(); }
@@ -52,6 +55,7 @@ window.addEventListener("message", function handshake(e) {
   const u = new URL(e.origin);
   if (!(u.protocol === "https:" || u.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname))) return;
   window.removeEventListener("message", handshake);
+  fps = e.data.fps === 1 ? 1 : undefined;
   $("origin").textContent = e.origin;
   $("label").textContent = String(e.data.name || "").replace(/[\p{Cc}\p{Cf}]/gu, "").trim().slice(0, 40) || "Web映像";
   const pair = new MessageChannel();
@@ -81,7 +85,15 @@ $("allow").onclick = async () => {
     socket = new WebSocket(url);
     socket.onopen = () => {
       if (closing) { socket.close(); return; }
-      socket.send(JSON.stringify({ lenses: [{ id: "1", name: $("label").textContent }], lens: "1" }));
+      socket.send(JSON.stringify({ lenses: [{ id: "1", name: $("label").textContent }], lens: "1", feedback: true, fps }));
+      delivery = cameraDelivery((progress, text, details) => {
+        if (closing) return;
+        if ($("status").textContent !== text) status(text);
+        $("status").dataset.stage = progress.stage;
+        $("delivery").hidden = false;
+        $("delivery").textContent = details;
+        port.postMessage({ progress });
+      });
       $("stop").textContent = "送信を停止";
       $("stop").className = "stop";
       $("allow").hidden = true;
@@ -93,9 +105,13 @@ $("allow").onclick = async () => {
       }, 1000);
       port.postMessage("start");
     };
-    socket.onmessage = e => { if (e.data === "keyframe") wantKey = true; };
+    socket.onmessage = e => {
+      if (closing) return;
+      if (e.data === "keyframe") wantKey = true;
+      else delivery?.receipt(e.data);
+    };
     socket.onclose = e => stop(e.code === 4001 ? "別の画面が送信を開始しました" :
-      e.code === 4002 ? "受信台数の上限です" : "接続が終了しました。登録とカメラ許可を確認してください");
+      e.code === 4002 ? "受信PCの映像枠が満杯です。不要な送信を停止し、本番・プレビューから外して再度開始してください。" : "接続が終了しました。登録とカメラ許可を確認してください");
   } catch { stop("登録とカメラ許可を再確認してください"); }
 };
 
@@ -106,7 +122,8 @@ function push(kind, payload) {
   msg[0] = kind;
   msg.set(payload, 1);
   socket.send(msg);
-  if (canvas.hidden) { canvas.hidden = false; status("送信中"); }
+  canvas.hidden = false;
+  delivery.sent();
 }
 function encode(now) {
   if (!encoder) {
@@ -135,7 +152,9 @@ async function receive(bitmap) {
   busy = true;
   try {
     const now = lastFrame = performance.now();
-    if (socket.bufferedAmount > 262144 || (jpeg && now - jpegAt < 66)) return;
+    delivery.input();
+    if (socket.bufferedAmount > 262144) { wantKey = true; return; }
+    if (jpeg && now - jpegAt < 66) return;
     const scale = Math.min(canvas.width / bitmap.width, canvas.height / bitmap.height);
     const w = Math.round(bitmap.width * scale), h = Math.round(bitmap.height * scale);
     ctx.fillStyle = "#000";

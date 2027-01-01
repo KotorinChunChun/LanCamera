@@ -50,17 +50,38 @@ export async function testPublisher({ B, browser, status, until, check, sleep, i
         return b?.Receiving && b.Frames > started.Frames + 5 && b;
       });
       check(mode + " 別オリジンから映像を復号", live.Refused === 0, live.Frames + "枚");
+      const stage = name => evaluate("document.getElementById('status').dataset.stage === " + JSON.stringify(name));
+      await until(mode + " receiver receipt", () => stage("confirmed"));
+      check(mode + " 復号成功の通知と件数", await evaluate("/復号 [1-9]/.test(document.getElementById('delivery').textContent)"));
       if (mode === "canvas") {
         await until("named input", async () => (await active())?.Camera === "時計");
         check("映像名が受信PCに届く", true);
-        const initial = await active(), start = Date.now();
-        await sleep(2500);
-        const updated = await active();
-        const fps = (updated.Frames - initial.Frames) * 1000 / (Date.now() - start);
-        check("時計が継続して更新される", fps > 0 && updated.Refused === 0, fps.toFixed(1) + "fps");
+        const initial = await active(), start = performance.now();
+        let updated = initial, last = start, maxGap = 0;
+        // Sample the receiver's decoded counter. Gaps include the polling interval.
+        while (performance.now() - start < 2500) {
+          await sleep(12);
+          const next = await active(), now = performance.now();
+          maxGap = Math.max(maxGap, now - last);
+          if (next.Frames > updated.Frames) last = now;
+          updated = next;
+        }
+        const fps = (updated.Frames - initial.Frames) * 1000 / (performance.now() - start);
+        check("時計が継続して更新される", fps >= 10 && maxGap < 1000 && updated.Refused === 0,
+          fps.toFixed(1) + "fps、復号更新の最大観測間隔 " + Math.round(maxGap) + "ms");
         check("送信元には受信機Cookieを渡さない", await app.eval("!document.cookie.includes('lancamera')"));
+        await until("SDK receipt", () => app.eval("document.getElementById('result').textContent === '受信PCで確認済み'"));
+        check("送信元の表示も受信確認済み", true);
         await app.shot("publisher-sending");
         if (images) writeFileSync(join(images, "approval.png"), Buffer.from((await browser.send("Page.captureScreenshot", { format:"png" }, sessionId)).data, "base64"));
+        // Simulate a send queue on the isolated popup only. No change to the PC's network.
+        await evaluate("window.queueDescriptor = Object.getOwnPropertyDescriptor(WebSocket.prototype, 'bufferedAmount'); Object.defineProperty(WebSocket.prototype, 'bufferedAmount', { configurable: true, get: () => 262145 }); true");
+        await until("send blocked", () => stage("waiting"), 6000);
+        await until("SDK blocked", () => app.eval("document.getElementById('result').textContent.startsWith('送信待ち')"));
+        check("滞留時は送信元と確認画面が送信待ちに変わる", !(await active()).Receiving);
+        await evaluate("Object.defineProperty(WebSocket.prototype, 'bufferedAmount', window.queueDescriptor); delete window.queueDescriptor");
+        await until("send recovered", () => stage("confirmed"));
+        check("滞留解消後に復号を再確認", (await active()).Receiving);
         await app.eval("document.getElementById('stop').click()");
       } else if (mode === "video") await evaluate("document.getElementById('stop').click()");
       else await roles("Control");

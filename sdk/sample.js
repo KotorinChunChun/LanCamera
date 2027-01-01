@@ -21,7 +21,12 @@ start.onclick = () => {
       onState({ state, reason }) {
         start.hidden = !["error", "stopped"].includes(state);
         stop.hidden = !start.hidden;
-        result.textContent = reason || ({ connecting:"接続中", approval:"受信確認画面で許可を待っています", sending:"送信中", stopped:"停止しました" })[state];
+        result.textContent = reason || ({ connecting:"接続中", approval:"受信確認画面で許可を待っています", sending:"送信中・受信未確認", stopped:"停止しました" })[state];
+      },
+      onProgress({ stage, seconds }) {
+        const text = { starting:"映像を待っています", sending:"送信中・受信未確認", confirmed:"受信PCで確認済み",
+          waiting:"送信待ち " + seconds + "秒", unconfirmed:"受信確認待ち " + seconds + "秒" }[stage];
+        if (result.textContent !== text) result.textContent = text;
       }
     });
   } catch (e) { result.textContent = e instanceof TypeError ? "受信PCのアドレスを確認してください" : e.message; }

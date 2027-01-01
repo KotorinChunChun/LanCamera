@@ -23,7 +23,7 @@ internal sealed class TrayIcon : IDisposable
         menu.Items.Add("表示", null, (_, _) => show());
         var screen = menu.Items.Add("画面共有を停止", null, (_, _) => stopScreen());
         menu.Opening += (_, _) => screen.Visible = node.Sources.Sources.Any(s => s.Descriptor.Origin == Core.InputOrigin.ScreenCapture);
-        if (!node.IsDisplay) menu.Items.Add("配信を今すぐ停止", null, (_, _) => stop());
+        if (!node.IsDisplay) menu.Items.Add("端末向け配信を今すぐ停止", null, (_, _) => stop());
         menu.Items.Add("終了", null, (_, _) => quit());
         _icon = new NotifyIcon { Icon = _idle, Visible = true, Text = "LanCamera", ContextMenuStrip = menu };
         _icon.DoubleClick += (_, _) => show();
@@ -47,7 +47,7 @@ internal sealed class TrayIcon : IDisposable
         if (capturing.Any(s => s.Descriptor.Origin == Core.InputOrigin.ScreenCapture)) parts.Add("画面共有中");
         if (peers > 0) parts.Add($"配信中 {peers}台へ");
         if (browser) parts.Add("ブラウザーに配信中");
-        if (!_node.IsDisplay && _node.SendingStopped) parts.Add("配信停止中");
+        if (!_node.IsDisplay && _node.SendingStopped) parts.Add("端末向け配信を停止中");
         if (meeting) parts.Add("会議アプリ使用中");
         if (capturing.Count > 0) parts.Add($"撮影中 {capturing.Count}台");
         var text = "LanCamera " + (parts.Count > 0 ? string.Join(" / ", parts) : "待機中");

@@ -264,6 +264,10 @@ public sealed partial class RemoteControlHost : IAsyncDisposable
                 res.Headers["Permissions-Policy"] = "camera=(), display-capture=(), microphone=(), geolocation=()";
                 await ServeResourceAsync(ctx, "publish.html", "text/html; charset=utf-8").ConfigureAwait(false);
                 return;
+            case "/delivery.js":
+                if (!RequireGet(ctx)) return;
+                await ServeResourceAsync(ctx, "delivery.js", "text/javascript; charset=utf-8").ConfigureAwait(false);
+                return;
             case "/publish.js":
                 if (!RequireGet(ctx)) return;
                 await ServeResourceAsync(ctx, "publish.js", "text/javascript; charset=utf-8").ConfigureAwait(false);

@@ -6,12 +6,13 @@ function allowed(url) {
 }
 
 /** Call directly from a click. The caller owns all tracks. */
-export function publish({ receiver, source, name = "Web映像", fps = 30, onState = () => {} }) {
+export function publish({ receiver, source, name = "Web映像", fps = 30, onState = () => {}, onProgress }) {
   const dest = new URL(receiver);
   if (!allowed(dest) || dest.username || dest.password || dest.pathname !== "/" || dest.search || dest.hash ||
       !allowed(location) || !window.isSecureContext) throw new TypeError("送信元と受信先のURLを確認してください");
   if (!Number.isInteger(fps) || fps < 1 || fps > 30) throw new RangeError("fps は1〜30の整数です");
   if (typeof onState !== "function") throw new TypeError("onState が関数ではありません");
+  if (onProgress !== undefined && typeof onProgress !== "function") throw new TypeError("onProgress が関数ではありません");
   const stream = source instanceof MediaStream;
   if (stream && !source.getVideoTracks().some(t => t.readyState === "live")) throw new TypeError("映像トラックがありません");
   if (!stream && !(source instanceof HTMLVideoElement || source instanceof HTMLCanvasElement))
@@ -20,7 +21,8 @@ export function publish({ receiver, source, name = "Web映像", fps = 30, onStat
   const frame = stream ? document.createElement("video") : source;
   const popup = window.open(new URL("/publish", dest).href, "_blank", "popup,width=520,height=520");
   if (!popup) throw new Error("送信確認画面を開けません。ポップアップを許可してください");
-  let port, timer, busy = false, closed = false, running = false, previous = -Infinity, lastReply = 0;
+  const period = 1000 / fps;
+  let port, timer, busy = false, closed = false, running = false, nextDue = 0, lastReply = 0;
   const started = performance.now();
   function notify(state, reason = "") {
     try { onState({ state, reason }); } catch (e) { console.error(e); }
@@ -40,11 +42,13 @@ export function publish({ receiver, source, name = "Web映像", fps = 30, onStat
   function leave() { stop(); }
   async function sendFrame() {
     const now = performance.now();
-    if (busy || !running || now - previous < 1000 / fps - 1) return;
+    if (closed || busy || !running || now + 1 < nextDue) return;
     const video = frame instanceof HTMLVideoElement;
     if (video && frame.readyState < 2) return;
     if (!(video ? frame.videoWidth && frame.videoHeight : frame.width && frame.height)) return;
-    previous = now;
+    // Keep the schedule through small timer jitter. After a stall start a new
+    // schedule at the latest frame, never repay missed ticks in a burst.
+    nextDue = Math.max(nextDue + period, now + period - 5);
     busy = true;
     let bitmap;
     try {
@@ -63,6 +67,13 @@ export function publish({ receiver, source, name = "Web映像", fps = 30, onStat
     port.onmessage = async ({ data }) => {
       if (closed) return;
       if (data === "ack") { busy = false; lastReply = performance.now(); }
+      else if (running && onProgress && data?.progress) {
+        const { stage, seconds, input, sent, decoded } = data.progress;
+        if (!["starting", "sending", "confirmed", "waiting", "unconfirmed"].includes(stage) ||
+            ![seconds, input, sent, decoded].every(n => Number.isSafeInteger(n) && n >= 0) ||
+            decoded > sent || sent > input || (stage === "confirmed" && !decoded)) return;
+        try { onProgress({ stage, seconds, input, sent, decoded }); } catch (e) { console.error(e); }
+      }
       else if (data === "stop") stop();
       else if (data?.error) stop(String(data.error));
       else if (data === "start" && !running) {
@@ -74,7 +85,8 @@ export function publish({ receiver, source, name = "Web映像", fps = 30, onStat
           if (closed) return;
         }
         lastReply = performance.now();
-        timer = setInterval(sendFrame, Math.ceil(1000 / fps));
+        nextDue = lastReply + period;
+        timer = setInterval(sendFrame, Math.ceil(period));
         notify("sending");
       }
     };
@@ -87,7 +99,7 @@ export function publish({ receiver, source, name = "Web映像", fps = 30, onStat
     if (popup.closed) { stop(); return; }
     if (!port) {
       if (performance.now() - started > 30000) { stop("受信先のURL、証明書、ポップアップの設定を確認してください"); return; }
-      popup.postMessage({ type: HELLO, name: label }, dest.origin);
+      popup.postMessage({ type: HELLO, name: label, fps }, dest.origin);
     } else if (running) {
       if (stream && !source.getVideoTracks().some(t => t.readyState === "live")) stop("映像トラックが終了しました");
       else if (performance.now() - lastReply > 15000) stop("映像を送信できませんでした");

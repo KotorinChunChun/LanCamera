@@ -2,9 +2,9 @@
 
 LAN 内の PC やスマホのカメラ映像を切り替え、複数の映像を合成できます。
 
-## Windows版 v0.1.18
+## Windows版 v0.1.19
 
-[画像付き操作ガイド](docs/guide.md) ／ [リリース情報](docs/release-v0.1.18.md) ／ [Web映像送信API v1](docs/web-publisher.md)
+[画像付き操作ガイド](docs/guide.md) ／ [リリース情報](docs/release-v0.1.19.md) ／ [Web映像送信API v1](docs/web-publisher.md)
 
 Webアプリ側で [lan-camera.js](sdk/lan-camera.js) を読み込むと、Canvas、video、MediaStream を映像入力として送れます。送信元と受信先を確認画面で許可します。サンプルは `node sdk/serve.mjs` で開けます。
 
@@ -20,7 +20,7 @@ Windows 11 x64 で [KotorinToys](https://github.com/KotorinChunChun/KotorinToys)
 
 1. LanCamera を開きます。初回は接続されたカメラの撮影が始まります。次回からは前回の設定を復元します。
 2. カメラの「単一」「追加」で出力に含める映像を選びます。別の端末を接続するには「＋」を開くか、設定の「接続」から接続します。
-3. 別の PC に映像を送る場合は、送信側で対象カメラの「配信」を有効にします。配信を止めるにはトレイメニューの「配信を今すぐ停止」を選びます。
+3. 別の PC に映像を送る場合は、送信側で対象カメラの「配信」を有効にします。トレイメニューの「端末向け配信を今すぐ停止」で他の端末への送信を止められます。会議映像は会議アプリ側で停止します。
 4. 仮想カメラを導入済みの場合は、会議アプリのカメラ一覧で LanCamera を選びます。
 
 ## ウィンドウや画面をカメラとして使う

@@ -15,6 +15,7 @@ namespace LanCamera.App;
 internal abstract class PairingPage : StackPanel
 {
     public string Title { get; private set; } = "";
+    public virtual string? BackLabel => null;
     public event Action? TitleChanged;
 
     protected void Head(string title)
@@ -53,13 +54,16 @@ internal sealed class AddPage : PairingPage
     private readonly WaitPanel _wait;
     private readonly SharePointPanel? _page;
     private readonly List<Action> _states = [];
+    private readonly Grid _columns = new();
+    private bool _inGuide;
+    public override string? BackLabel => _inGuide ? "登録画面に戻る" : null;
 
     /// <param name="sample">Verification aid: made-up PINs instead of a real window.</param>
     public AddPage(NodeHost host, SharePointPage? page, Func<IReadOnlyList<(string, DateTimeOffset)>>? sample = null)
     {
         Head(ScreenName);
         var node = host.Node;
-        var columns = new Grid();
+        var columns = _columns;
         // Titles, 有効 / 無効 and the codes stand in rows, so that the codes are level. Shown is what the settings say.
         for (var row = 0; row < 4; row++) columns.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         void Column(string title, UIElement content, JoinQr? way, Func<bool> on, Action<bool> set)
@@ -96,7 +100,7 @@ internal sealed class AddPage : PairingPage
         }
         if (host.ReceivesPhones)
         {
-            _browser = new BrowserPairingPanel(host);
+            _browser = new BrowserPairingPanel(host, () => ShowGuide(true), sample is not null && node.Profile.TestProfile);
             Column("このPCにLAN経由で直接", _browser, JoinQr.Lan, () => node.Profile.RemoteControlEnabled, async show => { await _browser.SetEnabledAsync(show); Refresh(); });
         }
         _wait = new WaitPanel(node, sample);
@@ -109,10 +113,29 @@ internal sealed class AddPage : PairingPage
         Refresh();
     }
 
+    // Only the view changes. Both registration sessions keep their original lifetime and attempt limits.
+    private void ShowGuide(bool open)
+    {
+        if (_browser is null || _inGuide == open) return;
+        _inGuide = open;
+        Children.Clear();
+        Children.Add(open ? _browser.Guide : _columns);
+        Head(open ? "証明書の確認手順" : ScreenName);
+        if (!open) _browser.Help.Focus();
+    }
+
+    public override bool GoBack()
+    {
+        if (!_inGuide) return false;
+        ShowGuide(false);
+        return true;
+    }
+
     public override void Refresh()
     {
         _page?.Refresh();
         _browser?.Refresh();
+        if (_inGuide && _browser?.ShowingCode != true) ShowGuide(false);
         _wait.Refresh();
         foreach (var show in _states) show();
     }
@@ -254,7 +277,7 @@ internal sealed class WaitPanel : StackPanel
         }
         var port = _node.ControlEndPoint?.Port;
         var addresses = NodeHost.LanAddresses(_node.Profile);
-        _here.Text = addresses.Count == 0 ? "ネットワークに接続されていません"
+        _here.Text = _sample is not null ? "会議室PC　192.0.2.10" : addresses.Count == 0 ? "ネットワークに接続されていません"
             : $"{_node.Profile.Name}　{string.Join("　", addresses)}{(port is null or 47600 ? "" : $"　ポート {port}")}";
         var link = _window is null ? "LANCAMERA:sample" : _node.PairingLinkText(_window);
         if (link == _drawn) return;

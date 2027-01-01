@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Diagnostics;
+using System.Globalization;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
@@ -241,10 +242,18 @@ public sealed partial class RemoteControlHost
         private readonly SemaphoreSlim _signal = new(0);
         private int _keyframe;
         private int _closeCode;
+        private volatile bool _feedback;
         private string? _ask;
         private volatile LensState _lenses = new([], null, null, null);
 
         public LensState Lenses => _lenses;
+
+        public void EnableFeedback()
+        {
+            if (_feedback) return;
+            _feedback = true;
+            Signal();
+        }
 
         /// <summary>The page told its lenses. False when nothing changed.</summary>
         public bool Report(IReadOnlyList<RemoteLens> lenses, string? current, string? failed)
@@ -293,15 +302,18 @@ public sealed partial class RemoteControlHost
         }
 
         /// <summary>The only sender on this socket.</summary>
-        public async Task RunAsync(WebSocket ws)
+        public async Task RunAsync(WebSocket ws, IBrowserCamera? camera)
         {
             var message = "keyframe"u8.ToArray();
             var ct = Stop.Token;
+            long reported = 0;
             try
             {
                 while (true)
                 {
-                    await _signal.WaitAsync(ct).ConfigureAwait(false);
+                    // One writer per socket. Sample successful decodes, never acknowledge an enqueued packet.
+                    if (_feedback) await _signal.WaitAsync(500, ct).ConfigureAwait(false);
+                    else await _signal.WaitAsync(ct).ConfigureAwait(false);
                     while (_signal.Wait(0, CancellationToken.None)) { } // several requests, one keyframe
                     if (Volatile.Read(ref _closeCode) is var code and not 0)
                     {
@@ -310,10 +322,15 @@ public sealed partial class RemoteControlHost
                     }
                     var lens = Interlocked.Exchange(ref _ask, null);
                     var keyframe = Interlocked.Exchange(ref _keyframe, 0) != 0;
-                    if (lens is null && !keyframe) continue;
                     if (lens is not null) await ws.SendAsync(Encoding.UTF8.GetBytes("lens:" + lens).AsMemory(), WebSocketMessageType.Text, true, ct).ConfigureAwait(false);
                     if (keyframe) await ws.SendAsync(message.AsMemory(), WebSocketMessageType.Text, true, ct).ConfigureAwait(false);
-                    await Task.Delay(200, ct).ConfigureAwait(false);
+                    if (_feedback && camera is not null && camera.DecodedFrames is var count && count > reported)
+                    {
+                        var receipt = Encoding.UTF8.GetBytes("decoded:" + count.ToString(CultureInfo.InvariantCulture));
+                        await ws.SendAsync(receipt.AsMemory(), WebSocketMessageType.Text, true, ct).ConfigureAwait(false);
+                        reported = count;
+                    }
+                    if (lens is not null || keyframe) await Task.Delay(200, ct).ConfigureAwait(false);
                 }
             }
             catch (Exception ex) when (ex is OperationCanceledException or WebSocketException or IOException)
@@ -327,7 +344,7 @@ public sealed partial class RemoteControlHost
     /// <param name="Wanted">Asked for by a controller and not answered yet.</param>
     private sealed record LensState(IReadOnlyList<RemoteLens> Lenses, string? Current, string? Wanted, string? Failed);
 
-    private sealed record LensMessage(IReadOnlyList<RemoteLens?>? Lenses, string? Lens, string? Failed);
+    private sealed record LensMessage(IReadOnlyList<RemoteLens?>? Lenses, string? Lens, string? Failed, bool Feedback = false, int? Fps = null);
 
     private const int MaxLenses = 16, MaxLensMessage = 8 * 1024;
 
@@ -368,6 +385,11 @@ public sealed partial class RemoteControlHost
         try { m = JsonSerializer.Deserialize<LensMessage>(text, Json); }
         catch (JsonException) { return; }
         if (m?.Lenses is not { Count: <= MaxLenses } told) return;
+        if (m.Feedback)
+        {
+            slot.EnableFeedback();
+            camera?.SetLowRate(m.Fps == 1);
+        }
         static bool IsId(string? id) => id is { Length: > 0 and <= 8 } && id.All(char.IsAsciiDigit);
         var lenses = new List<RemoteLens>();
         foreach (var l in told)
@@ -404,7 +426,7 @@ public sealed partial class RemoteControlHost
                 mayGoOnAir: e.Person is null || _browsers.RolesOf(e).Roles.HasFlag(BrowserRoles.Control));
             if (camera is null) slot.Close(CloseFull);
             else _log?.LogInformation("remote: camera device={Device} result={Result}", Short(e.Id), "Started");
-            var sending = slot.RunAsync(ws);
+            var sending = slot.RunAsync(ws, camera);
             try
             {
                 await ReceiveCameraAsync(ws, camera, slot, linked.Token).ConfigureAwait(false);

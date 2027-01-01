@@ -3,8 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Web映像の受信確認 - LanCamera - v0.1.18</title>
+  <title>Web映像の受信確認 - LanCamera - v0.1.19</title>
   <link rel="stylesheet" href="/app.css">
+  <script src="/delivery.js" defer></script>
   <script type="module" src="/publish.js"></script>
 </head>
 <body>
@@ -14,6 +15,7 @@
     <p class="names">映像名　<span id="label">―</span></p>
     <p class="names">受信先　<span id="receiver">―</span></p>
     <p role="status" id="status">Webアプリから開いてください。</p>
+    <p id="delivery" class="delivery" hidden></p>
     <a href="/" id="register" target="_blank" rel="noopener noreferrer" hidden>LanCamera でブラウザーを登録</a>
     <button id="check" hidden>登録を再確認</button>
     <div class="pair">

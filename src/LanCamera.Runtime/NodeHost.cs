@@ -358,6 +358,7 @@ public sealed class NodeHost : IAsyncDisposable
             ActiveInputs = _node.ActiveInputs.Select(i => i.ToString()),
             Remote = _node.RemoteInputs(),
             Browsers = _node.BrowserInputs(),
+            _node.BrowserCameraLimitReached,
             snap?.Instant,
             snap?.Pending,
             Layout = snap?.Program.Layout.ToString(),

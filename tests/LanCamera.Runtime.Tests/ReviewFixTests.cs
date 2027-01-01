@@ -23,6 +23,14 @@ public class ReviewFixTests
     }
 
     [Fact]
+    public void Recovering_browser_keeps_its_slot()
+    {
+        var returning = LanCameraNode.BrowserInputRef("returning");
+        var snap = new SwitcherSnapshot(1, SceneOf(B), 1, SceneOf(A), 1, null, 0, null) { Recovering = [returning] };
+        Assert.Contains(returning, LanCameraNode.SceneInputs(snap));
+    }
+
+    [Fact]
     public void Program_input_stays_a_scene_input_when_preview_no_longer_uses_it()
     {
         // Unticking removes the input from the explicit list and from the preview, never from program.

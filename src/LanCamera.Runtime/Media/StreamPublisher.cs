@@ -346,6 +346,7 @@ public sealed class RemoteInputFeed : IFrameFeed, IDisposable
     public long DecodeFailures { get; private set; }
     public long QueueOverflows { get; private set; }
     public bool WaitingKeyframe { get { lock (_gate) return _waitKeyframe; } }
+    internal volatile bool LowRate;
     public CodecDescription? Codec => _decoder?.Description;
     public (double P50, double P95, double Max, int Count) CaptureToDecodeMs => _latencyMs.Summary();
 
@@ -440,8 +441,11 @@ public sealed class RemoteInputFeed : IFrameFeed, IDisposable
                     var decoderEpoch = epoch;
                     _decoder.FrameDecoded += f =>
                     {
-                        if (Interlocked.Read(ref _epoch) != decoderEpoch) return; // stale frame after Reset
-                        Publish(f);
+                        lock (_gate)
+                        {
+                            if (_disposed || _epoch != decoderEpoch) return;
+                            Publish(f); // Finish before another browser takes its initial frame count.
+                        }
                         _latencyMs.Add((MediaLibrary.Now100ns() - f.Capture100ns) / 10_000.0);
                     };
                     _decoderEpoch = epoch;

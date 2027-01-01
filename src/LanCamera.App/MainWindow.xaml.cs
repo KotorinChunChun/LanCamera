@@ -308,13 +308,18 @@ public partial class MainWindow : Window
         if (_node.SendingBrowserVideo) sentTo.Add("ブラウザー");
         // Red means that somebody receives it. Capturing for the own window is not.
         CaptureState.Text = (capturing > 0 ? $"撮影中 {capturing}台　" : "") +
-            (_node.SendingStopped ? "配信停止中" : sentTo.Count > 0 ? $"● 配信中：{string.Join("、", sentTo)} へ" : "");
+            (_node.SendingStopped ? "端末向け配信を停止中" : sentTo.Count > 0 ? $"● 配信中：{string.Join("、", sentTo)} へ" : "");
         if (_node.SendingStateSaveFailed) CaptureState.Text += "　保存失敗・再起動時は要確認";
         CaptureState.Foreground = (Brush)FindResource(_node.SendingStopped || _node.SendingStateSaveFailed ? "Warn" : sentTo.Count > 0 ? "Program" : "SubText");
-        StopButton.Content = _node.SendingStopped ? "配信を再開" : "配信を停止";
+        StopButton.Content = _node.SendingStopped ? "端末向け配信を再開" : "端末向け配信を停止";
+        StopButton.ToolTip = _node.SendingStopped ? "端末向け配信を再開します。画面共有には再度選択が必要です。"
+            : "PC・ブラウザー向けの配信とこのPCの画面共有を停止します。会議映像は会議アプリ側で停止してください。";
         StopButton.Visibility = _node.SendingStopped || sentTo.Count > 0 || _host.Remote is not null || _node.Sources.Sources.Any(s => s.Usable && s.Descriptor.ExplicitlyAllowed) ? Visibility.Visible : Visibility.Collapsed;
         if (Message.Text.Length > 0 && DateTime.UtcNow - _messageAt > TimeSpan.FromSeconds(6)) Message.Text = "";
         var inputs = _node.Inputs();
+        BrowserLimit.Visibility = _node.BrowserCameraLimitReached ? Visibility.Visible : Visibility.Collapsed;
+        if (BrowserLimit.Visibility == Visibility.Visible)
+            BrowserLimit.Text = $"ブラウザー映像は{LanCameraNode.MaxBrowserCameras}枠使用中です。不要な送信を停止し、本番・プレビューから外して再接続してください。";
         if (snap is not null)
         {
             SyncFade(snap);
@@ -693,9 +698,18 @@ public partial class MainWindow : Window
         OpenOverlay(page.Title);
         _page = page;
         _back = back;
-        page.TitleChanged += () => OverlayTitle.Text = page.Title;
-        OverlayBack.Visibility = back is null ? Visibility.Collapsed : Visibility.Visible;
+        void UpdateHeader()
+        {
+            if (page != _page) return;
+            OverlayTitle.Text = page.Title;
+            OverlayBack.Content = page.BackLabel ?? "戻る";
+            OverlayBack.Visibility = back is null && page.BackLabel is null ? Visibility.Collapsed : Visibility.Visible;
+            OverlayScroll.ScrollToTop();
+            if (page.BackLabel is not null) OverlayBack.Focus();
+        }
+        page.TitleChanged += UpdateHeader;
         OverlayBody.Children.Add(page);
+        UpdateHeader();
         _overlayRefresh = page.Refresh;
     }
 
@@ -756,10 +770,26 @@ public partial class MainWindow : Window
             OnStopSending(this, new RoutedEventArgs());
             Select(inputs[1]);
             await Shot("selected");
+            OnMeetingMode(this, new RoutedEventArgs());
+            await Shot("meeting", 0.5);
+            _node.SetConfirmBeforeProgram(true);
+            Select(inputs[0]);
+            await Shot("meeting-planned", 0.5);
+            Select(inputs[1]);
+            await Shot("meeting-cancel", 0.5);
+            Select(inputs[0]);
+            Take(Transition.Cut);
+            await Shot("meeting-taken", 0.5);
+            OnStopSending(this, new RoutedEventArgs());
+            await Shot("meeting-stop", 0.5);
+            OnStopSending(this, new RoutedEventArgs());
+            _node.SetConfirmBeforeProgram(false);
+            OnMeetingMode(this, new RoutedEventArgs());
             // Test profiles never search the network: two made-up PCs show how the list looks.
             static DiscoveredDevice Made(string name) => new("sample-" + name, name, new System.Net.IPEndPoint(System.Net.IPAddress.Loopback, 47600), false, DateTimeOffset.UtcNow);
             ShowAdd();
             await Shot("add");
+            if (_host.RemoteAddresses().Count > 0) await SnapshotGuideAsync(dir, Shot);
             void Back() => ShowSettings("接続");
             ShowConnect(Back, null, () => [Made("会議室PC"), Made("受付PC")]);
             await Shot("connect");
@@ -772,8 +802,17 @@ public partial class MainWindow : Window
             await Shot("connect-scan");
             await _host.EnableRemoteAsync();
             var now = DateTimeOffset.UtcNow;
-            ShowPage(new AddPage(_host, SharePoint, () => [("482915", now.AddSeconds(582)), ("307164", now.AddSeconds(282))]), Back);
+            ShowPage(new AddPage(_host, SharePoint, () => [("482915", now.AddSeconds(582))]), Back);
             await Shot("add-all");
+            var help = PageControls(OverlayBody).OfType<Button>().FirstOrDefault(b => b.Content as string == "証明書の確認手順");
+            help?.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            if (help is not null)
+            {
+                var size = (Width, Height);
+                (Width, Height) = (900, 600);
+                await Shot("certificate-example", 0.35);
+                (Width, Height) = size;
+            }
             OnCloseOverlay(this, new RoutedEventArgs());
         }
         OnSettings(this, new RoutedEventArgs());
@@ -784,6 +823,66 @@ public partial class MainWindow : Window
         }
         OnCloseOverlay(this, new RoutedEventArgs());
         File.WriteAllText(Path.Combine(dir, "placement.txt"), $"Left={Left} Top={Top} Width={Width} Height={Height} State={WindowState}");
+    }
+
+    private static IEnumerable<FrameworkElement> PageControls(FrameworkElement parent)
+    {
+        foreach (var child in LogicalTreeHelper.GetChildren(parent).OfType<FrameworkElement>())
+        {
+            yield return child;
+            foreach (var element in PageControls(child)) yield return element;
+        }
+    }
+
+    // Run only inside the synthetic snapshot scenario. Exercise the real buttons without touching the clipboard.
+    private async Task SnapshotGuideAsync(string dir, Func<string, double, Task> shot)
+    {
+        var size = (Width, Height);
+        var controls = PageControls(OverlayBody).ToList();
+        var code = controls.OfType<TextBlock>().FirstOrDefault(t => t.Text.StartsWith("コード ", StringComparison.Ordinal));
+        if (code is null) return;
+        var original = code.Text;
+        Button? Copy(string label) => controls.OfType<Button>().FirstOrDefault(b =>
+            System.Windows.Automation.AutomationProperties.GetName(b) == label + "をコピー");
+        var emptyDisabled = Copy("SharePoint URL")?.IsEnabled == false;
+        var pageAddress = controls.OfType<TextBox>().FirstOrDefault(t =>
+            System.Windows.Automation.AutomationProperties.GetName(t) == "SharePoint のページのアドレス");
+        var editUpdates = false;
+        if (pageAddress is { Text.Length: 0 } && Copy("SharePoint URL") is { } pageCopy)
+        {
+            pageAddress.Text = "https://example.invalid/";
+            editUpdates = pageCopy.IsEnabled;
+            pageAddress.Text = "   ";
+            editUpdates &= !pageCopy.IsEnabled;
+            pageAddress.Text = "";
+        }
+        var addressEnabled = Copy("LAN URL")?.IsEnabled == true;
+        var help = controls.OfType<Button>().Single(b => b.Content as string == "証明書の確認手順");
+        Width = 900;
+        Height = 600;
+        await shot("add-small", 0.4);
+        var helpVisible = help.TranslatePoint(new Point(0, help.ActualHeight), OverlayScroll).Y <= OverlayScroll.ActualHeight;
+        help.BringIntoView();
+        await Task.Delay(100);
+        help.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        await shot("certificate-small", 0.4);
+        var bottom = OverlayBack.TranslatePoint(new Point(0, OverlayBack.ActualHeight), this).Y;
+        var backVisible = OverlayBack.IsVisible && bottom > 0 && bottom < ActualHeight && OverlayScroll.VerticalOffset == 0;
+        var displayed = PageControls(OverlayBody).OfType<TextBlock>().Select(t => t.Text)
+            .FirstOrDefault(text => text.Replace(" ", "").Replace("\n", "").Length == 64 &&
+                text.All(c => char.IsAsciiHexDigit(c) || char.IsWhiteSpace(c))) ?? "";
+        var hash = string.Concat(displayed.Where(char.IsAsciiHexDigit));
+        var port = _host.RemoteAddresses().FirstOrDefault(a => a.IsLoopback)?.Port;
+        OverlayBack.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        await shot("add-returned", 0.35);
+        var sameCode = code.IsVisible && original == code.Text;
+        File.WriteAllText(Path.Combine(dir, "pairing-checks.json"), System.Text.Json.JsonSerializer.Serialize(new
+        {
+            Width, Height, bottom, helpVisible, backVisible, sameCode, emptyDisabled, editUpdates, addressEnabled, port, hash,
+            grouped = displayed.Split([' ', '\n']).Count(s => s.Length == 8) == 8,
+            matches = hash.Length == 64 && hash == _host.Remote?.CertificateFingerprint
+        }));
+        (Width, Height) = size;
     }
 
     private void SaveVisual(string path)

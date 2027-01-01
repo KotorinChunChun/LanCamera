@@ -51,6 +51,12 @@ public interface IBrowserCamera : IDisposable
     void PushH264(ReadOnlySpan<byte> accessUnit, bool keyframe);
     void PushJpeg(ReadOnlySpan<byte> jpeg);
 
+    /// <summary>Pictures actually decoded for this socket. Never includes an earlier sender's frames.</summary>
+    long DecodedFrames => 0;
+
+    /// <summary>Explicit one-frame-per-second SDK input. Ordinary cameras keep their normal timeout.</summary>
+    void SetLowRate(bool enabled) { }
+
     /// <summary>The name of the camera that is sent now.</summary>
     void Describe(string camera) { }
 }

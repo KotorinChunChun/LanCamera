@@ -296,14 +296,112 @@ public sealed class OutputAndBrowserTests : IDisposable
     }
 
     [Fact]
+    public async Task Browser_receipts_ignore_invalid_frames_and_previous_connections()
+    {
+        await using var n = await StartAsync(p => p with { AutoUseReceived = false });
+        using var first = n.OpenBrowserCamera("a", "one", () => { })!;
+        first.PushJpeg([0xFF, 0xD8, 1, 2, 3]);
+        Assert.Equal(0, first.DecodedFrames);
+        first.SetLowRate(true);
+        first.PushJpeg(Picture());
+        Assert.Equal(1, first.DecodedFrames);
+        using var next = n.OpenBrowserCamera("a", "two", () => { })!;
+        first.PushJpeg(Picture());
+        first.SetLowRate(true);
+        Assert.False(next.Feed.LowRate);
+        Assert.Equal(0, next.DecodedFrames);
+        next.PushJpeg(Picture());
+        Assert.Equal(1, next.DecodedFrames);
+        Assert.Equal(0, first.DecodedFrames);
+    }
+
+    [Fact]
+    public async Task Only_one_fps_sources_get_a_small_freshness_margin()
+    {
+        await using var n = await StartAsync(p => p with { AutoUseReceived = false });
+        using var normal = n.OpenBrowserCamera("n", "camera", () => { })!;
+        using var slow = n.OpenBrowserCamera("s", "clock", () => { })!;
+        slow.SetLowRate(true);
+        var jpeg = Picture();
+        normal.PushJpeg(jpeg);
+        slow.PushJpeg(jpeg);
+        await Task.Delay(1080);
+        Assert.False(n.Composition!.IsReady(normal.Input));
+        Assert.True(n.Composition.IsReady(slow.Input));
+        Assert.True(n.BrowserInputs().Single(i => i.Input == slow.Input).Receiving);
+        using var still = n.AcquireView(slow.Input, 0, out _);
+        Assert.NotNull(still);
+        await Task.Delay(300);
+        Assert.False(n.Composition.IsReady(slow.Input));
+    }
+
+    [Fact]
+    public async Task Browser_slots_reuse_idle_decoders_without_forgetting_scenes_or_ids()
+    {
+        await using var n = await StartAsync(p => p with { AutoUseReceived = false, ConfirmBeforeProgram = true });
+        var first = LanCameraNode.BrowserInputRef("b0");
+        var saved = new Scene("saved", "保存", LayoutKind.Single, Layouts.Build(LayoutKind.Single, [first]), Transition.Cut);
+        n.Scenes.Upsert(saved);
+        var jpeg = Picture();
+        for (var i = 0; i < 10; ++i)
+        {
+            using var cam = n.OpenBrowserCamera("b" + i, "phone", () => { })!;
+            Assert.NotNull(cam);
+            cam.PushJpeg(jpeg);
+            Assert.Equal(1, cam.DecodedFrames);
+            Assert.InRange(n.BrowserInputs().Count, 1, 8);
+        }
+        Assert.DoesNotContain(first, n.Composition!.Inputs);
+        Assert.Equal(first, Assert.Single(Assert.Single(n.Scenes.Scenes).Inputs));
+        Assert.True(n.Switcher!.Execute(new RecallSceneCommand("back", CommandSource.Desktop, saved.Id)).Ok);
+        using var again = n.OpenBrowserCamera("b0", "phone", () => { })!;
+        Assert.Equal(first, again.Input);
+        Assert.Equal(0, again.DecodedFrames);
+        again.PushJpeg(jpeg);
+        Assert.True(n.Composition.IsReady(first));
+        Assert.Equal(first, Assert.Single(n.Switcher.Snapshot().Preview.Inputs));
+    }
+
+    [Fact]
+    public async Task Browser_recycling_preserves_program_transition_preview_and_a_watched_input()
+    {
+        await using var n = await StartAsync(p => p with { AutoUseReceived = false, ConfirmBeforeProgram = true });
+        var sw = n.Switcher!;
+        var jpeg = Picture();
+        for (var i = 0; i < 8; i++)
+        {
+            using var cam = n.OpenBrowserCamera("b" + i, "phone", () => { })!;
+            if (i > 2) continue;
+            cam.PushJpeg(jpeg);
+            Assert.True(sw.Execute(new SelectCameraCommand("select" + i, CommandSource.Desktop, cam.Input)).Ok);
+            if (i == 0) Assert.True(sw.Execute(new TakeCommand("cut", CommandSource.Desktop, Transition.Cut)).Ok);
+            if (i == 1) Assert.True(sw.Execute(new TakeCommand("fade", CommandSource.Desktop, new Transition(TransitionKind.Fade, 5000))).Ok);
+        }
+        using var watching = n.BeginViewing(LanCameraNode.BrowserInputRef("b3"));
+        using var ninth = n.OpenBrowserCamera("b8", "phone", () => { })!;
+        Assert.NotNull(ninth);
+        var slots = n.BrowserInputs().Select(b => b.Input).ToArray();
+        Assert.Equal(8, slots.Length);
+        for (var i = 0; i <= 3; i++) Assert.Contains(LanCameraNode.BrowserInputRef("b" + i), slots);
+        Assert.DoesNotContain(LanCameraNode.BrowserInputRef("b4"), slots);
+        Assert.NotNull(sw.Snapshot().TransitionTarget);
+        using var back = n.OpenBrowserCamera("b0", "phone", () => { })!;
+        back.PushJpeg(jpeg);
+        Assert.True(n.Composition!.IsReady(back.Input));
+    }
+
+    [Fact]
     public async Task Number_of_browser_cameras_is_limited()
     {
         await using var n = await StartAsync();
         var open = Enumerable.Range(0, 8).Select(i => n.OpenBrowserCamera("b" + i, "x", () => { })!).ToList();
         Assert.All(open, Assert.NotNull);
         Assert.Null(n.OpenBrowserCamera("b8", "x", () => { }));
+        Assert.True(n.BrowserCameraLimitReached);
+        Assert.Equal(8, n.BrowserInputs().Count(i => i.Connected));
         Assert.Equal(4, n.Switcher!.Snapshot().Preview.Inputs.Count()); // the fifth and later are only listed
         n.RemoveBrowser("b0");
+        Assert.False(n.BrowserCameraLimitReached);
         Assert.NotNull(n.OpenBrowserCamera("b8", "x", () => { }));
     }
 

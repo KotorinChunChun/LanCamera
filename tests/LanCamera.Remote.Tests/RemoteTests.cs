@@ -640,7 +640,7 @@ public sealed class RemotePairingAndStorageTests
         Assert.StartsWith(RemoteControlHost.InsecureCookieName + "=", phone.LastSetCookie, StringComparison.Ordinal);
         using var res = await phone.Http.GetAsync("/");
         var html = await res.Content.ReadAsStringAsync();
-        Assert.Contains("ブラウザー操作 - LanCamera - v0.1.18", html, StringComparison.Ordinal);
+        Assert.Contains("ブラウザー操作 - LanCamera - v0.1.19", html, StringComparison.Ordinal);
         Assert.Contains("default-src 'none'", res.Headers.GetValues("Content-Security-Policy").Single(), StringComparison.Ordinal);
     }
 
@@ -651,7 +651,7 @@ public sealed class RemotePairingAndStorageTests
         var target = new TestTarget(dir.Path);
         await using var host = await Harness.StartAsync(target, dir.Path);
         using var phone = new Phone(host);
-        foreach (var path in new[] { "/", "/app.js", "/app.css" })
+        foreach (var path in new[] { "/", "/app.js", "/delivery.js", "/app.css" })
         {
             using var res = await phone.Http.GetAsync(path);
             Assert.Equal(HttpStatusCode.OK, res.StatusCode);

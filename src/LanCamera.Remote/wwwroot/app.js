@@ -909,13 +909,39 @@ function lanCameraPage(env) {
     canvas.width = LONG; canvas.height = SHORT;
     const ctx = canvas.getContext("2d", { alpha: false });
     let stream = null, session = 0, ws = null, encoder = null, reader = null, wake = null;
-    let wantKey = true, lastKey = 0, lastFrame = 0, jpegBusy = false, h264 = false, devices = [], sent = 0;
+    let wantKey = true, lastKey = 0, lastFrame = 0, jpegBusy = false, h264 = false, devices = [], delivery;
     let live = false, changing = false, queued = null; // live: from start to stop, also while the lens changes
     let display = false, picking = false, heartbeat = 0;
     const canDisplay = () => window.isSecureContext && typeof navigator.mediaDevices?.getDisplayMedia === "function";
     const displayHint = $("displayHelp").textContent;
 
-    function say(text, ok) { $("camMsg").textContent = text || ""; $("camMsg").className = ok ? "msg ok" : "msg"; }
+    let errorUntil = 0;
+    function say(text, ok) {
+      errorUntil = text && !ok ? performance.now() + 4000 : 0;
+      $("camMsg").textContent = text || "";
+      $("camMsg").className = ok ? "msg ok" : "msg";
+    }
+    function clearDelivery() {
+      resetEncoding();
+      delivery?.stop();
+      delivery = null;
+      $("camDelivery").hidden = true;
+      $("live").removeAttribute("data-stage");
+      $("live").textContent = "接続待ち";
+    }
+    function progress({ stage }, text, details) {
+      const waiting = stage === "waiting" || stage === "unconfirmed";
+      $("live").dataset.stage = stage;
+      $("live").textContent = waiting ? (stage === "waiting" ? "送信待ち" : "未確認") :
+        display ? "画面共有中" : stage === "starting" ? "準備中" : "送信中";
+      const message = display && !waiting ? "画面共有中（音声なし）・" + text : text;
+      if (performance.now() >= errorUntil && $("camMsg").textContent !== message) {
+        $("camMsg").textContent = message;
+        $("camMsg").className = waiting ? "msg" : stage === "confirmed" ? "msg confirmed" : "msg ok";
+      }
+      $("camDelivery").hidden = false;
+      $("camDelivery").textContent = details;
+    }
     function controls() {
       const on = !!stream;
       $("start").hidden = on || picking;
@@ -925,7 +951,7 @@ function lanCameraPage(env) {
       $("displayHelp").textContent = !window.isSecureContext ? "画面共有には HTTPS で接続してください。" :
         canDisplay() ? displayHint : "このブラウザーでは画面を共有できません。対応する Safari または PC のブラウザーで開いてください。";
       $("stop").textContent = display ? "画面共有を停止" : picking ? "選択を取り消す" : "送信を停止";
-      $("live").textContent = display ? "画面共有中" : "送信中";
+      if (!delivery) $("live").textContent = display ? "画面共有中" : "接続待ち";
       $("endDisplay").hidden = !display;
       $("displayAir").hidden = !display || !state?.selfOnAir;
       $("start").textContent = known ? "送信を開始" : "カメラを許可する";
@@ -1232,12 +1258,12 @@ function lanCameraPage(env) {
     function tell(failed) {
       if (!ws || ws.readyState !== 1 || !stream) return;
       if (display) {
-        ws.send(JSON.stringify({ lenses: [{ id: "0", name: "画面共有" }], lens: "0" }));
+        ws.send(JSON.stringify({ feedback: true, lenses: [{ id: "0", name: "画面共有" }], lens: "0" }));
         return;
       }
       const now = currentId();
       ws.send(JSON.stringify({ lenses: usable().slice(0, 16).map((d) => ({ id: numberOf(d.deviceId), name: nameOf(d) })),
-        lens: now ? numberOf(now) : null, failed: failed || null }));
+        lens: now ? numberOf(now) : null, failed: failed || null, feedback: true }));
     }
 
     /** Another lens without ending the connection. The new one is opened first; where only one can be open, the old one is closed and tried again. */
@@ -1302,17 +1328,26 @@ function lanCameraPage(env) {
       const s = ws = new WebSocket(socketUrl("/ws/camera"));
       s.binaryType = "arraybuffer";
       let opened = false;
-      s.onopen = () => { if (ws !== s) return; opened = true; wantKey = true; sent = 0; say("接続しました", true); tell(); };
+      s.onopen = () => {
+        if (ws !== s) return;
+        opened = true;
+        wantKey = true;
+        delivery = cameraDelivery(progress);
+        say("接続しました", true);
+        tell();
+      };
       s.onmessage = (e) => {
         if (ws !== s) return;
         if (e.data === "keyframe") wantKey = true;
         else if (typeof e.data === "string" && e.data.startsWith("lens:")) changeTo(e.data.slice(5));
+        else delivery?.receipt(e.data);
       };
       s.onclose = async (e) => {
         if (ws !== s) return;
         ws = null;
+        clearDelivery();
         if (e.code === 4001) { stop(); say("別の画面で送信を始めたため、ここでは停止しました"); return; }
-        if (e.code === 4002) { stop(); say("PCで受け取れるブラウザーのカメラが上限に達しています"); return; }
+        if (e.code === 4002) { stop(); say("受信PCの映像枠が満杯です。不要な送信を停止し、本番・プレビューから外してから再度開始してください。"); return; }
         say("再接続中…");
         const generation = session;
         if (!opened) await load(); // registration or permission may have changed
@@ -1350,7 +1385,9 @@ function lanCameraPage(env) {
     function frame(source, w, h) {
       const now = performance.now();
       if (display && stream.getVideoTracks()[0].muted) return;
-      if (!w || !h || !ws || ws.readyState !== 1 || ws.bufferedAmount > 256 * 1024) return;
+      if (!w || !h || !ws || ws.readyState !== 1 || !delivery) return;
+      delivery.input();
+      if (ws.bufferedAmount > 256 * 1024) { wantKey = true; return; }
       if (now - lastFrame < (h264 ? 28 : 66)) return;
       if (h264 ? encoder && encoder.encodeQueueSize > 2 : jpegBusy) return;
       lastFrame = now;
@@ -1373,25 +1410,25 @@ function lanCameraPage(env) {
       if (h264) encode(now); else picture();
     }
     function push(type, bytes) {
-      if (!ws || ws.readyState !== 1) return;
+      if (!ws || ws.readyState !== 1 || !delivery) return;
+      if (bytes.byteLength >= 1048576 || ws.bufferedAmount > 256 * 1024) { wantKey = true; return; }
       const m = new Uint8Array(bytes.byteLength + 1);
       m[0] = type;
       m.set(bytes, 1);
       ws.send(m);
-      if (sent++ === 0) say(display ? "画面共有中（音声なし）" : "送信中", true);
+      delivery.sent();
     }
     function encode(now) {
       try {
         if (!encoder || encoder.state === "closed") {
-          const mine = session;
-          encoder = new VideoEncoder({
+          const active = encoder = new VideoEncoder({
             output: (chunk) => {
-              if (mine !== session) return;
+              if (encoder !== active) return;
               const data = new Uint8Array(chunk.byteLength);
               chunk.copyTo(data);
               push(chunk.type === "key" ? KEY : DELTA, data);
             },
-            error: () => { if (mine === session) { h264 = false; encoder = null; } }, // go on with pictures
+            error: () => { if (encoder === active) { h264 = false; encoder = null; } }, // go on with pictures
           });
           encoder.configure(config());
           wantKey = true;
@@ -1402,20 +1439,27 @@ function lanCameraPage(env) {
         try { encoder.encode(f, { keyFrame }); } finally { f.close(); }
       } catch {
         h264 = false;
-        encoder = null;
+        resetEncoding();
       }
     }
+    // Camera changes and WebSocket reconnects are independent. Neither may inherit in-flight frames.
+    function resetEncoding() {
+      if (encoder && encoder.state !== "closed") encoder.close();
+      encoder = null;
+      jpegBusy = false;
+    }
     function picture() {
-      const mine = session;
+      const mine = session, channel = ws;
+      const current = () => channel === ws && mine === session;
       jpegBusy = true;
       canvas.toBlob(async (blob) => {
         try {
-          if (blob && mine === session) {
+          if (blob && current()) {
             const bytes = new Uint8Array(await blob.arrayBuffer());
-            if (mine === session) push(JPEG, bytes);
+            if (current()) push(JPEG, bytes);
           }
         }
-        finally { jpegBusy = false; }
+        finally { if (current()) jpegBusy = false; }
       }, "image/jpeg", 0.75);
     }
 
@@ -1432,8 +1476,7 @@ function lanCameraPage(env) {
       display = picking = false;
       if (reader) reader.cancel().catch(() => { });
       reader = null;
-      if (encoder && encoder.state !== "closed") encoder.close();
-      encoder = null;
+      resetEncoding();
       if (stream) stream.getTracks().forEach((t) => t.stop());
       stream = null;
       lens.close();
@@ -1444,6 +1487,7 @@ function lanCameraPage(env) {
       queued = null;
       release();
       if (ws) { const s = ws; ws = null; s.close(); }
+      clearDelivery();
       video.srcObject = null;
       sleep();
       say("");

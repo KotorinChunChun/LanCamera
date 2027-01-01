@@ -17,6 +17,7 @@ internal sealed class SettingsBuilder(MainWindow owner, NodeHost host, StackPane
     private readonly StackPanel _cameras = new();
     private readonly StackPanel _paths = new();
     private readonly TextBlock _certificate = Ui.Line("", sub: true);
+    private readonly TextBlock _output = Ui.Line("");
     private string _peerSig = "-";
     private string _camSig = "-";
     private StackPanel? _browsers;
@@ -43,7 +44,8 @@ internal sealed class SettingsBuilder(MainWindow owner, NodeHost host, StackPane
             basic.Children.Add(Check("他の端末から届いたカメラを自動で追加する", _node.Profile.AutoUseReceived, on => _node.UpdateProfile(p => p with { AutoUseReceived = on })));
         }
         basic.Children.Add(Ui.Heading("会議アプリへの出力"));
-        basic.Children.Add(Line(VirtualCameraText()));
+        basic.Children.Add(_output);
+        AddInstallations(basic);
 
         // ---- 接続
         void Back() => owner.ShowSettings("接続");
@@ -188,6 +190,23 @@ internal sealed class SettingsBuilder(MainWindow owner, NodeHost host, StackPane
         panel.Children.Add(new WrapPanel { Children = { broker, Ui.Label("接続先のアドレス"), url, save } });
         panel.Children.Add(result);
     }
+    private static void AddInstallations(StackPanel panel)
+    {
+        var info = InstallationStatus.Read();
+        if (!info.Multiple && !info.CameraFileMissing && !info.Incomplete) return;
+        panel.Children.Add(Ui.Line($"起動中　{App.Version}（{info.RunningFrom}）"));
+        if (info.Multiple)
+            panel.Children.Add(Ui.Line($"インストール済み　KotorinToys管理版 {info.ManagedVersion}　／　MSI版 {info.MsiVersion}"));
+        if (info.CameraPath is not null) panel.Children.Add(Ui.Line($"仮想カメラの登録先　{info.CameraPath}", sub: true));
+        var warning = info.CameraFileMissing ? "仮想カメラの登録先にファイルがありません。会議の前にインストール状態を確認してください。"
+            : info.Incomplete ? "一部の起動先や仮想カメラの登録先を確認できませんでした。"
+            : info.CameraInMsiFolder ? "仮想カメラはMSI版のファイルを使います。MSI版を残し、管理版はKotorinToysから開いてください。"
+            : "管理版はKotorinToysから開いてください。2つの版を同時に起動しないでください。";
+        var notice = Ui.Line(warning);
+        notice.Foreground = Ui.Res("Warn");
+        panel.Children.Add(notice);
+    }
+
     private string VirtualCameraText()
     {
         if (_node.Profile.TestProfile) return "試験用のため会議アプリには出力しません";
@@ -195,7 +214,7 @@ internal sealed class SettingsBuilder(MainWindow owner, NodeHost host, StackPane
         if (stats?.OutputOwnerBusy == true) return "別の端末が出力を使用中です";
         return _node.VirtualCameraStatus switch
         {
-            "active" => $"仮想カメラ「LanCamera」稼働中（{stats?.OutputWidth}×{stats?.OutputHeight}）",
+            "active" => $"仮想カメラ「LanCamera」{(stats?.ConsumerActive == true ? "使用中" : "利用可能")}（{stats?.OutputWidth}×{stats?.OutputHeight}）",
             "not-registered" => "仮想カメラが未登録です",
             "error" => "仮想カメラを開始できませんでした",
             _ => "出力しない",
@@ -230,6 +249,7 @@ internal sealed class SettingsBuilder(MainWindow owner, NodeHost host, StackPane
 
     private void Refresh()
     {
+        _output.Text = VirtualCameraText();
         var peers = _node.Peers();
         // Rows are not rebuilt while a 解除 waits for its second press.
         var sig = string.Join("|", peers.Select(p => p.DeviceId + p.Connected + p.Endpoint + p.PathReason + p.Receiving + InputText.Error(p.LastError) + MainWindow.OffersNothing(p) + p.Role + _node.IsProgramPeer(p.DeviceId) + _node.DisplaySource));

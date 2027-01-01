@@ -155,3 +155,7 @@ canvas, video { object-fit: contain; }
 #publisher strong { color: #7dd3fc; direction: ltr; unicode-bidi: isolate; }
 #publisher #status { color: #fde68a; }
 #publisher canvas { aspect-ratio: 16/9; height: auto; border-radius: 6px; }
+.delivery { color: #b8cada; font-variant-numeric: tabular-nums; font-size: 16px; margin: 0; }
+#publisher #status[data-stage="confirmed"], .msg.confirmed { color: #68e8c7; }
+.live[data-stage="waiting"], .live[data-stage="unconfirmed"] { background: #844100; }
+@media (max-width: 479px) { .delivery { display: none; } }
